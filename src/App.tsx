@@ -2292,6 +2292,7 @@ export default function App() {
               if (!regime) return null;
               const { isBullish, taiexPrice, taiexMa20, biasPct, suggestionText } = regime;
               const isBrake = Boolean(screenerData?.isBearMarketBrake || regime?.isBearMarketBrake);
+              const isNotStabilized = Boolean(regime?.isMarketNotStabilized);
               return (
                 <div
                   className={`p-4 sm:p-5 rounded-3xl border shadow-xl transition-all ${
@@ -2322,6 +2323,11 @@ export default function App() {
                           >
                             大盤多空位階總開關
                           </span>
+                          {isNotStabilized && (
+                            <span className="text-[10px] px-2 py-0.5 rounded-full bg-amber-500/25 border border-amber-400/60 text-amber-200 font-bold tracking-wide">
+                              🛑 未出量止跌・空手觀望
+                            </span>
+                          )}
                           {isBrake && (
                             <span className="text-[10px] px-2 py-0.5 rounded-full bg-rose-500/25 border border-rose-500/60 text-rose-200 font-mono font-bold tracking-wide">
                               BEAR BRAKE ACTIVE
@@ -2645,17 +2651,37 @@ export default function App() {
                     ))}
                   </div>
                 ) : displayedMomentumStocks.length === 0 ? (
-                  <div className="p-12 text-center rounded-3xl bg-slate-900/50 border border-slate-800 text-slate-400">
-                    <Target className="w-10 h-10 text-slate-600 mx-auto mb-3" />
-                    <p className="text-base font-medium text-slate-300">
-                      {screenerTab === 'matched'
-                        ? '目前無完全符合動能發散之標的，請持續保持波段耐心觀望。'
-                        : '查無符合搜尋條件之標的。'}
-                    </p>
-                    <p className="text-xs text-slate-500 mt-1">
-                      趨勢操作鐵律：寧可錯過、不可做錯；耐心等待均線多頭、量增突破與法人買超同向。
-                    </p>
-                  </div>
+                  (() => {
+                    const activeRegime = screenerData?.marketRegime || marketData?.marketRegime;
+                    const isNotStabilized = Boolean(activeRegime?.isMarketNotStabilized);
+                    if (screenerTab === 'matched' && isNotStabilized) {
+                      return (
+                        <div className="p-10 sm:p-12 text-center rounded-3xl bg-gradient-to-b from-rose-950/50 via-slate-900/90 to-slate-950 border border-rose-500/50 shadow-xl">
+                          <ShieldAlert className="w-12 h-12 text-rose-400 mx-auto mb-3" />
+                          <p className="text-lg sm:text-xl font-black text-rose-200 tracking-tight">
+                            🛑 大盤尚未出量止跌，空手觀望
+                          </p>
+                          <p className="text-xs sm:text-sm text-slate-300 mt-2 max-w-xl mx-auto leading-relaxed">
+                            {activeRegime?.bearBrakeReason ||
+                              '目前加權指數處於空頭架構且缺乏出量止跌訊號，系統嚴格執行風控紀律、不硬選標的，請耐心等待帶量站穩關鍵均線再行進場。'}
+                          </p>
+                        </div>
+                      );
+                    }
+                    return (
+                      <div className="p-12 text-center rounded-3xl bg-slate-900/50 border border-slate-800 text-slate-400">
+                        <Target className="w-10 h-10 text-slate-600 mx-auto mb-3" />
+                        <p className="text-base font-medium text-slate-300">
+                          {screenerTab === 'matched'
+                            ? '目前無完全符合動能發散之標的，請持續保持波段耐心觀望。'
+                            : '查無符合搜尋條件之標的。'}
+                        </p>
+                        <p className="text-xs text-slate-500 mt-1">
+                          趨勢操作鐵律：寧可錯過、不可做錯；耐心等待均線多頭、量增突破與法人買超同向。
+                        </p>
+                      </div>
+                    );
+                  })()
                 ) : (
                   <div className="grid grid-cols-1 xl:grid-cols-2 gap-4 lg:gap-5">
                     {displayedMomentumStocks.map((stock) => {
@@ -3171,15 +3197,35 @@ export default function App() {
                 ) : (
                   <>
                     {displayedTurnaroundStocks.length === 0 ? (
-                      <div className="p-12 text-center rounded-3xl bg-slate-900/60 border border-slate-800 text-slate-400">
-                        <Compass className="w-12 h-12 text-indigo-400/50 mx-auto mb-3" />
-                        <p className="text-lg font-bold text-slate-200">
-                          今日無符合低基期轉型之安全買點標的
-                        </p>
-                        <p className="text-xs text-slate-400 mt-2 max-w-lg mx-auto leading-relaxed">
-                          系統遵循嚴格量化紀律（可操作買點需達買入評分 &ge; 50 分、近一年位階 &le; 35% 低檔、單月營收 YoY &ge; 8% 且累計營收 YoY &gt; 0%、5日均量 &ge; 2,000張），絕不濫竽充數。
-                        </p>
-                      </div>
+                      (() => {
+                        const activeRegime = turnaroundData?.marketRegime || marketData?.marketRegime;
+                        const isNotStabilized = Boolean(activeRegime?.isMarketNotStabilized);
+                        if (screenerTab === 'matched' && isNotStabilized) {
+                          return (
+                            <div className="p-10 sm:p-12 text-center rounded-3xl bg-gradient-to-b from-rose-950/50 via-slate-900/90 to-slate-950 border border-rose-500/50 shadow-xl">
+                              <ShieldAlert className="w-12 h-12 text-rose-400 mx-auto mb-3" />
+                              <p className="text-lg sm:text-xl font-black text-rose-200 tracking-tight">
+                                🛑 大盤尚未出量止跌，空手觀望
+                              </p>
+                              <p className="text-xs sm:text-sm text-slate-300 mt-2 max-w-xl mx-auto leading-relaxed">
+                                {activeRegime?.bearBrakeReason ||
+                                  '大盤尚未出現出量止跌訊號，系統不硬選低基期買進標的，避免逆勢接刀；下方基本面觀察池僅供追蹤籌碼。'}
+                              </p>
+                            </div>
+                          );
+                        }
+                        return (
+                          <div className="p-12 text-center rounded-3xl bg-slate-900/60 border border-slate-800 text-slate-400">
+                            <Compass className="w-12 h-12 text-indigo-400/50 mx-auto mb-3" />
+                            <p className="text-lg font-bold text-slate-200">
+                              今日無符合低基期轉型之安全買點標的
+                            </p>
+                            <p className="text-xs text-slate-400 mt-2 max-w-lg mx-auto leading-relaxed">
+                              系統遵循嚴格量化紀律（可操作買點需達買入評分 &ge; 50 分、近一年位階 &le; 35% 低檔、單月營收 YoY &ge; 8% 且累計營收 YoY &gt; 0%、5日均量 &ge; 2,000張），絕不濫竽充數。
+                            </p>
+                          </div>
+                        );
+                      })()
                     ) : (
                       <div className="grid grid-cols-1 xl:grid-cols-2 gap-4 lg:gap-5">
                         {displayedTurnaroundStocks.map((stock) => renderTurnaroundCard(stock))}
@@ -3196,7 +3242,7 @@ export default function App() {
                         >
                           <div className="flex flex-wrap items-center gap-2.5">
                             <span className="text-sm sm:text-base font-black text-slate-200">
-                              ⏳ 基本面觀察池（等待止跌，點擊{isWatchPoolExpanded ? '收合' : '展開'} {displayedTurnaroundWatchPool.length} 檔）
+                              ⏳ 基本面觀察池（{(turnaroundData?.marketRegime?.isMarketNotStabilized || marketData?.marketRegime?.isMarketNotStabilized) ? '大盤未止跌・僅供觀察' : '等待止跌'}，點擊{isWatchPoolExpanded ? '收合' : '展開'} {displayedTurnaroundWatchPool.length} 檔）
                             </span>
                             <span className="text-[11px] px-2.5 py-0.5 rounded-full bg-slate-800 border border-slate-700 text-slate-400 font-mono">
                               40~49 分・籌碼 &ge; 20 分

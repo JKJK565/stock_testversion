@@ -41,7 +41,11 @@ export interface MarketRegime {
   taiexMa20: number;
   taiexMa5?: number;
   taiexPrevMa5?: number;
+  taiexChangePct?: number;
+  taiexVolumeRatio5d?: number | null;
   isBearMarketBrake?: boolean;
+  isMarketNotStabilized?: boolean;
+  marketHoldCashMessage?: string;
   bearBrakeReason?: string;
   biasPct: number;
   suggestionText: string;
