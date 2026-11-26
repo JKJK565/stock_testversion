@@ -1604,120 +1604,129 @@ export default function App() {
             </div>
           )}
 
-          {/* Anchors (動態戰術即時進場點) */}
-          <div className="mt-3.5 p-3.5 rounded-2xl bg-slate-950/90 border border-slate-800/80 space-y-2.5">
-            <div className="text-[11px] font-semibold flex flex-wrap items-center justify-between gap-1.5">
-              <div className="flex items-center gap-2">
-                <span className="text-indigo-300 font-bold">💎 價值轉型低階錨定 (盈虧比 1:2)</span>
-                {stock.entryTacticLabel && (
-                  <span
-                    className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${
-                      stock.entryTactic === 'BEARISH_BROKEN'
-                        ? 'bg-rose-500/20 border-rose-500/50 text-rose-300'
-                        : stock.entryTactic === 'EARLY_REBOUND'
-                        ? 'bg-emerald-500/20 border-emerald-400/60 text-emerald-300'
-                        : stock.entryTactic === 'BREAKOUT_BUY'
-                        ? 'bg-rose-500/15 border-rose-500/40 text-rose-300'
-                        : stock.entryTactic === 'WAIT_PULLBACK'
-                        ? 'bg-amber-500/15 border-amber-500/40 text-amber-300'
-                        : 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
-                    }`}
-                  >
-                    {stock.entryTactic === 'EARLY_REBOUND' ? '🌱 早期反彈觀察' : stock.entryTacticLabel}
-                  </span>
+          {/* Anchors (動態戰術即時進場點：嚴格依 turnaroundTier 統一上下半部文案) */}
+          {(() => {
+            const tier = stock.turnaroundTier;
+            const isRightBuy = tier === 'RIGHT_BUY';
+            const isLeftProbe = tier === 'LEFT_PROBE';
+            const isWatchPool = tier === 'WATCH_POOL' || (!isRightBuy && !isLeftProbe && stock.entryTactic === 'BEARISH_BROKEN');
+
+            const badgeClass = isWatchPool
+              ? 'bg-rose-500/20 border-rose-500/50 text-rose-300'
+              : isLeftProbe
+              ? 'bg-amber-500/20 border-amber-500/50 text-amber-300'
+              : 'bg-emerald-500/20 border-emerald-500/50 text-emerald-300';
+
+            const badgeLabel = isWatchPool
+              ? '🚫 破線走弱・觀望嚴禁接刀'
+              : isLeftProbe
+              ? '🟡 左側試單點（僅限 1/3 倉位）'
+              : '🟢 右側正式買點';
+
+            const entryBoxClass = isWatchPool
+              ? 'bg-rose-950/40 border-rose-500/50 text-rose-200'
+              : isLeftProbe
+              ? 'bg-amber-950/40 border-amber-500/50 text-amber-200'
+              : stock.entryTactic === 'BREAKOUT_BUY'
+              ? 'bg-rose-950/40 border-rose-500/50 text-rose-200'
+              : stock.entryTactic === 'WAIT_PULLBACK'
+              ? 'bg-amber-950/40 border-amber-500/50 text-amber-200'
+              : 'bg-emerald-950/40 border-emerald-500/50 text-emerald-200';
+
+            const entryTitle = isWatchPool
+              ? '🚫 無安全買點 (破線)'
+              : isLeftProbe
+              ? '🟡 現價附近 1/3 試單'
+              : stock.entryTactic === 'BREAKOUT_BUY'
+              ? '🎯 突破確認價'
+              : stock.entryTactic === 'WAIT_PULLBACK'
+              ? '⚠️ 建議回檔價 (5MA)'
+              : '⏳ 建議低接價 (5MA/20MA)';
+
+            const defenseTitle = isLeftProbe
+              ? '建議防守價 (近5日低/-7%)'
+              : isWatchPool
+              ? '建議防守價 (當周低)'
+              : '建議防守價 (20MA-3%/-8%)';
+
+            const targetTitle = isLeftProbe
+              ? '第一目標反壓 (20MA)'
+              : isWatchPool
+              ? '反彈壓力價 (20MA)'
+              : '目標獲利價';
+
+            const resolvedActionNote = isLeftProbe
+              ? '雖處 20MA 下方，但今日已止跌且有法人逆勢承接，可 1/3 倉位試單並嚴守近低停損。'
+              : stock.entryActionNote;
+
+            return (
+              <div className="mt-3.5 p-3.5 rounded-2xl bg-slate-950/90 border border-slate-800/80 space-y-2.5">
+                <div className="text-[11px] font-semibold flex flex-wrap items-center justify-between gap-1.5">
+                  <div className="flex items-center gap-2">
+                    <span className="text-indigo-300 font-bold">💎 價值轉型低階錨定 (盈虧比 1:2)</span>
+                    <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${badgeClass}`}>
+                      {badgeLabel}
+                    </span>
+                  </div>
+                  <span className="text-slate-500 font-mono text-[10px]">近一年位階 {stock.positionPct}%</span>
+                </div>
+
+                <div className="grid grid-cols-3 gap-2 text-center text-xs">
+                  <div className={`p-2 rounded-xl border ${entryBoxClass}`}>
+                    <div className="text-[10px] font-medium text-slate-300">{entryTitle}</div>
+                    <div
+                      className={`font-extrabold mt-0.5 ${
+                        isWatchPool ? 'text-rose-400 text-xs sm:text-sm' : 'text-white text-base'
+                      }`}
+                    >
+                      {isWatchPool ? '觀望無買點' : `$${(stock.suggestedEntryPrice ?? stock.price).toFixed(1)}`}
+                    </div>
+                  </div>
+
+                  <div className="p-2 rounded-xl bg-amber-950/40 border border-amber-900/60">
+                    <div className="text-[10px] text-amber-400 font-medium">{defenseTitle}</div>
+                    <div className="font-extrabold text-base text-amber-300 mt-0.5">
+                      ${stock.stopLossPrice.toFixed(1)}
+                    </div>
+                  </div>
+
+                  <div className="p-2 rounded-xl bg-purple-950/40 border border-purple-900/60">
+                    <div className="text-[10px] text-purple-400 font-medium">{targetTitle}</div>
+                    <div className="font-extrabold text-base text-purple-300 mt-0.5">
+                      $
+                      {(
+                        stock.targetPrice ??
+                        (isLeftProbe && stock.ma20
+                          ? stock.ma20
+                          : Number((stock.price * 1.35).toFixed(1)))
+                      ).toFixed(1)}
+                    </div>
+                  </div>
+                </div>
+
+                {(stock.trailingStopLabel || stock.positionSizingHint) && (
+                  <div className="text-[11px] text-amber-200/95 bg-amber-950/30 border border-amber-500/30 rounded-xl px-2.5 py-1.5 flex flex-wrap items-center justify-between gap-2">
+                    <span>
+                      🛡️ {stock.trailingStopLabel || '移動防線'}
+                      {stock.positionSizingHint ? `｜${stock.positionSizingHint}` : ''}
+                    </span>
+                    {stock.trailingStopPrice !== undefined && stock.trailingStopPrice > 0 && (
+                      <span className="font-mono font-bold text-amber-300 whitespace-nowrap">
+                        硬停損 ${stock.trailingStopPrice.toFixed(1)}
+                      </span>
+                    )}
+                  </div>
+                )}
+
+                {resolvedActionNote && (
+                  <div className="text-[11px] text-indigo-300/90 bg-indigo-950/30 border border-indigo-900/40 rounded-xl px-2.5 py-1.5 flex items-start gap-1.5">
+                    <Sparkles className="w-3.5 h-3.5 text-indigo-400 flex-shrink-0 mt-0.5" />
+                    <span>{resolvedActionNote}</span>
+                  </div>
                 )}
               </div>
-              <span className="text-slate-500 font-mono text-[10px]">近一年位階 {stock.positionPct}%</span>
-            </div>
-
-            <div className="grid grid-cols-3 gap-2 text-center text-xs">
-              <div
-                className={`p-2 rounded-xl border ${
-                  stock.entryTactic === 'BEARISH_BROKEN'
-                    ? 'bg-rose-950/40 border-rose-500/50 text-rose-200'
-                    : stock.entryTactic === 'EARLY_REBOUND'
-                    ? 'bg-emerald-950/40 border-emerald-400/60 text-emerald-200'
-                    : stock.entryTactic === 'BREAKOUT_BUY'
-                    ? 'bg-rose-950/40 border-rose-500/50 text-rose-200'
-                    : stock.entryTactic === 'WAIT_PULLBACK'
-                    ? 'bg-amber-950/40 border-amber-500/50 text-amber-200'
-                    : 'bg-emerald-950/40 border-emerald-500/50 text-emerald-200'
-                }`}
-              >
-                <div className="text-[10px] font-medium text-slate-300">
-                  {stock.entryTactic === 'BEARISH_BROKEN'
-                    ? '🚫 無安全買點 (破線)'
-                    : stock.entryTactic === 'EARLY_REBOUND'
-                    ? '🌱 早期反彈低接 (5MA)'
-                    : stock.entryTactic === 'BREAKOUT_BUY'
-                    ? '🎯 突破確認價'
-                    : stock.entryTactic === 'WAIT_PULLBACK'
-                    ? '⚠️ 建議回檔價 (5MA)'
-                    : '⏳ 建議低接價 (5MA/20MA)'}
-                </div>
-                <div
-                  className={`font-extrabold mt-0.5 ${
-                    stock.entryTactic === 'BEARISH_BROKEN' ? 'text-rose-400 text-xs sm:text-sm' : 'text-white text-base'
-                  }`}
-                >
-                  {stock.entryTactic === 'BEARISH_BROKEN'
-                    ? '觀望無買點'
-                    : `$${(stock.suggestedEntryPrice ?? stock.price).toFixed(1)}`}
-                </div>
-              </div>
-
-              <div className="p-2 rounded-xl bg-amber-950/40 border border-amber-900/60">
-                <div className="text-[10px] text-amber-400 font-medium">
-                  {stock.entryTactic === 'EARLY_REBOUND' || stock.entryTactic === 'BEARISH_BROKEN'
-                    ? '建議防守價 (當周低)'
-                    : '建議防守價 (20MA)'}
-                </div>
-                <div className="font-extrabold text-base text-amber-300 mt-0.5">
-                  ${stock.stopLossPrice.toFixed(1)}
-                </div>
-              </div>
-
-              <div className="p-2 rounded-xl bg-purple-950/40 border border-purple-900/60">
-                <div className="text-[10px] text-purple-400 font-medium">
-                  {stock.entryTactic === 'EARLY_REBOUND'
-                    ? '第一目標反壓 (20MA)'
-                    : stock.entryTactic === 'BEARISH_BROKEN'
-                    ? '反彈壓力價 (20MA)'
-                    : '目標獲利價'}
-                </div>
-                <div className="font-extrabold text-base text-purple-300 mt-0.5">
-                  $
-                  {(
-                    stock.targetPrice ??
-                    (stock.entryTactic === 'EARLY_REBOUND' && stock.ma20
-                      ? stock.ma20
-                      : Number((stock.price * 1.35).toFixed(1)))
-                  ).toFixed(1)}
-                </div>
-              </div>
-            </div>
-
-            {(stock.trailingStopLabel || stock.positionSizingHint) && (
-              <div className="text-[11px] text-amber-200/95 bg-amber-950/30 border border-amber-500/30 rounded-xl px-2.5 py-1.5 flex flex-wrap items-center justify-between gap-2">
-                <span>
-                  🛡️ {stock.trailingStopLabel || '移動防線'}
-                  {stock.positionSizingHint ? `｜${stock.positionSizingHint}` : ''}
-                </span>
-                {stock.trailingStopPrice !== undefined && stock.trailingStopPrice > 0 && (
-                  <span className="font-mono font-bold text-amber-300 whitespace-nowrap">
-                    硬停損 ${stock.trailingStopPrice.toFixed(1)}
-                  </span>
-                )}
-              </div>
-            )}
-
-            {stock.entryActionNote && (
-              <div className="text-[11px] text-indigo-300/90 bg-indigo-950/30 border border-indigo-900/40 rounded-xl px-2.5 py-1.5 flex items-start gap-1.5">
-                <Sparkles className="w-3.5 h-3.5 text-indigo-400 flex-shrink-0 mt-0.5" />
-                <span>{stock.entryActionNote}</span>
-              </div>
-            )}
-          </div>
+            );
+          })()}
         </div>
 
         {/* Action Button & Time/Volume */}

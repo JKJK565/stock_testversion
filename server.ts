@@ -1,15 +1,18 @@
 import 'dotenv/config';
 import express, { Request, Response } from 'express';
-import { createServer as createViteServer } from 'vite';
 import path from 'path';
 import fs from 'fs';
-import { GoogleGenAI } from '@google/genai';
 import { createClient, SupabaseClient } from '@supabase/supabase-js';
 import cron from 'node-cron';
 
 const app = express();
 // Port 3000 is required by the AI Studio environment; avoid port 8080 which is reserved for Nginx.
 const PORT = (() => {
+  const eqArg = process.argv.find((a) => a.startsWith('--port='));
+  if (eqArg) {
+    const p = parseInt(eqArg.slice('--port='.length), 10);
+    if (!isNaN(p) && p > 0 && p !== 8080) return p;
+  }
   const argIdx = process.argv.indexOf('--port');
   if (argIdx !== -1 && process.argv[argIdx + 1]) {
     const p = parseInt(process.argv[argIdx + 1], 10);
@@ -32,8 +35,14 @@ process.on('unhandledRejection', (reason) => {
 
 app.use(express.json());
 
-// Initialize Google GenAI
-const ai = new GoogleGenAI();
+// Lazy-initialize Google GenAI on demand so startup is instant and never emits warnings when GEMINI_API_KEY is unset
+let aiClientPromise: Promise<any> | null = null;
+async function getAiClient() {
+  if (!aiClientPromise) {
+    aiClientPromise = import('@google/genai').then(({ GoogleGenAI }) => new GoogleGenAI());
+  }
+  return aiClientPromise;
+}
 
 // Supabase Configuration: read from environment variables (supporting standard & alternative aliases)
 const SUPABASE_URL = (
@@ -2804,6 +2813,8 @@ ${industryNewsStr}
   let generatedMarkdown = '';
   let usedModel = 'gemini-3.8-flash';
 
+  const ai = await getAiClient();
+
   for (const modelName of candidateModels) {
     // 優先嘗試啟用 Google Search 聯網工具
     try {
@@ -3725,8 +3736,8 @@ async function getCachedOrFreshTrustBuys(forceRefresh = false): Promise<CachedTr
  */
 async function fetchRealtimeBatchQuotes(
   codes: string[]
-): Promise<Map<string, { price: number; open?: number; prevClose: number; volumeLots: number; time: string; name: string }>> {
-  const map = new Map<string, { price: number; open?: number; prevClose: number; volumeLots: number; time: string; name: string }>();
+): Promise<Map<string, { price: number; open?: number; low?: number; prevClose: number; volumeLots: number; time: string; name: string }>> {
+  const map = new Map<string, { price: number; open?: number; low?: number; prevClose: number; volumeLots: number; time: string; name: string }>();
   const uniqueCodes = Array.from(new Set(codes.filter((c) => /^[1-9][0-9]{3}$/.test(c))));
   if (uniqueCodes.length === 0) return map;
 
@@ -3743,6 +3754,7 @@ async function fetchRealtimeBatchQuotes(
             const d = await safeParseJsonResponse(res, `Fugle-Quote-${code}`);
             const price = Number(d?.lastPrice || d?.closePrice || d?.avgPrice || 0);
             const open = Number(d?.openPrice || 0) || undefined;
+            const low = Number(d?.lowPrice || 0) || undefined;
             const prevClose = Number(d?.previousClose || price);
             const volumeLots = Math.round(Number(d?.total?.tradeVolume || 0));
             const time = d?.lastUpdated
@@ -3752,6 +3764,7 @@ async function fetchRealtimeBatchQuotes(
               map.set(code, {
                 price,
                 open,
+                low,
                 prevClose: prevClose > 0 ? prevClose : price,
                 volumeLots,
                 time,
@@ -3784,6 +3797,7 @@ async function fetchRealtimeBatchQuotes(
                 if (meta) {
                   const regularPrice = Number(meta.regularMarketPrice || 0);
                   const openPrice = Number(meta.regularMarketOpen || 0) || undefined;
+                  const dayLow = Number(meta.regularMarketDayLow || 0) || undefined;
                   const prevClose = Number(meta.chartPreviousClose || meta.previousClose || regularPrice);
                   const volumeLots = Math.round((Number(meta.regularMarketVolume) || 0) / 1000);
                   const time = meta.regularMarketTime
@@ -3796,6 +3810,7 @@ async function fetchRealtimeBatchQuotes(
                     map.set(code, {
                       price: regularPrice,
                       open: openPrice,
+                      low: dayLow,
                       prevClose: prevClose > 0 ? prevClose : regularPrice,
                       volumeLots,
                       time,
@@ -3817,8 +3832,8 @@ async function fetchRealtimeBatchQuotes(
 
 async function fetchBatchTWSEMisQuotes(
   codes: string[]
-): Promise<Map<string, { price: number; open?: number; prevClose: number; volumeLots: number; time: string; name: string }>> {
-  const map = new Map<string, { price: number; open?: number; prevClose: number; volumeLots: number; time: string; name: string }>();
+): Promise<Map<string, { price: number; open?: number; low?: number; prevClose: number; volumeLots: number; time: string; name: string }>> {
+  const map = new Map<string, { price: number; open?: number; low?: number; prevClose: number; volumeLots: number; time: string; name: string }>();
   const validCodes = Array.from(new Set(codes.filter((c) => /^[1-9][0-9]{3}$/.test(c))));
   if (validCodes.length === 0) return map;
 
@@ -3835,6 +3850,7 @@ async function fetchBatchTWSEMisQuotes(
             const d = await safeParseJsonResponse(res, `Fugle-Quote-${code}`);
             const price = Number(d?.lastPrice || d?.closePrice || d?.avgPrice || 0);
             const open = Number(d?.openPrice || 0) || undefined;
+            const low = Number(d?.lowPrice || 0) || undefined;
             const prevClose = Number(d?.previousClose || price);
             const volumeLots = Math.round(Number(d?.total?.tradeVolume || 0));
             const time = d?.lastUpdated
@@ -3844,6 +3860,7 @@ async function fetchBatchTWSEMisQuotes(
               map.set(code, {
                 price,
                 open,
+                low,
                 prevClose: prevClose > 0 ? prevClose : price,
                 volumeLots,
                 time,
@@ -3907,12 +3924,14 @@ async function fetchBatchTWSEMisQuotes(
             else p = parseFloat(m.y);
 
             const openVal = m.o && m.o !== '-' && !isNaN(parseFloat(m.o)) ? parseFloat(m.o) : undefined;
+            const lowVal = m.l && m.l !== '-' && !isNaN(parseFloat(m.l)) ? parseFloat(m.l) : undefined;
             const prevClose = parseFloat(m.y || '0');
             const volumeLots = parseInt(m.v || '0', 10);
             if (p > 0) {
               map.set(m.c, {
                 price: p,
                 open: openVal,
+                low: lowVal,
                 prevClose: prevClose > 0 ? prevClose : p,
                 volumeLots,
                 time: m.t || '',
@@ -5117,13 +5136,18 @@ async function fetchStock5dInstMap(
 
 /**
  * 輔助：評估低基期價值轉型策略三大買點分級 (RIGHT_BUY / LEFT_PROBE / WATCH_POOL)
+ * v3.6.3：收緊 LEFT_PROBE 即時止跌門檻，凡當日大跌 <= -3%、長黑破開盤 -2%、或未守住近5日低點且未站上 5MA，強制降級為 WATCH_POOL
  */
 function classifyTurnaroundTier(params: {
   curPrice: number;
+  openPrice?: number;
+  todayLow?: number;
+  changePercent: number;
   ma5: number;
   ma20: number;
   closes: number[];
   lows: number[];
+  hasTodayInHistory?: boolean;
   isLowBase: boolean;
   isProfitable: boolean;
   isRevGrowing: boolean;
@@ -5141,7 +5165,24 @@ function classifyTurnaroundTier(params: {
   isTurnaroundMatched: boolean;
   isSafeBottom: boolean;
 } {
-  const { curPrice, ma5, ma20, closes, lows, isLowBase, isProfitable, isRevGrowing, isLiquidityPass, isAtrPass, foreignNet5d, trustNet5d } = params;
+  const {
+    curPrice,
+    openPrice,
+    todayLow,
+    changePercent,
+    ma5,
+    ma20,
+    closes,
+    lows,
+    hasTodayInHistory,
+    isLowBase,
+    isProfitable,
+    isRevGrowing,
+    isLiquidityPass,
+    isAtrPass,
+    foreignNet5d,
+    trustNet5d,
+  } = params;
 
   // 20MA 5日斜率 >= -0.3% (走平或翻揚)
   const ma20_5dAgo =
@@ -5151,12 +5192,24 @@ function classifyTurnaroundTier(params: {
   const ma20SlopePct = ma20_5dAgo > 0 ? (ma20 - ma20_5dAgo) / ma20_5dAgo : 0;
   const isMa20FlatOrRising5d = ma20SlopePct >= -0.003;
 
-  // 止跌訊號：連續 2 日不破前低 或 站上 5MA
-  const notBreakingPriorLow2d =
-    lows.length >= 3 &&
-    lows[lows.length - 1] >= lows[lows.length - 3] &&
-    lows[lows.length - 2] >= lows[lows.length - 3];
-  const isStabilized = curPrice >= ma5 || notBreakingPriorLow2d;
+  // 計算今日最低點與前 5 日低點（排除今日本身以檢驗是否跌破近 5 日低點）
+  const effectiveTodayLow =
+    todayLow !== undefined && todayLow > 0 ? Math.min(todayLow, curPrice) : curPrice;
+  const priorLowsSlice = hasTodayInHistory ? lows.slice(-6, -1) : lows.slice(-5);
+  const prior5dLow =
+    priorLowsSlice.length > 0 ? Math.min(...priorLowsSlice) : effectiveTodayLow;
+  const recent5dLow = Math.min(prior5dLow, effectiveTodayLow);
+
+  // v3.6.3 強制降級條款（正在殺盤或長黑出貨，嚴禁標為 LEFT_PROBE）：
+  // 1) 當日大跌超過 3% (changePercent <= -3.0)
+  // 2) 當日開高走低長黑超過 2% (curPrice < openPrice * 0.98)
+  // 3) 沒有守住「今日最低點 >= 近 5 日低點」且沒有守住「現價 >= 5MA」（至少要當日止跌不破近5日低 或 站回 5MA）
+  const isCrashToday = changePercent <= -3.0;
+  const isLongBlackCandle = openPrice !== undefined && openPrice > 0 && curPrice < openPrice * 0.98;
+  const holdsPrior5dLow = effectiveTodayLow >= prior5dLow;
+  const isAboveMa5 = curPrice >= ma5;
+  const isStabilized = !isCrashToday && !isLongBlackCandle && (holdsPrior5dLow || isAboveMa5);
+
   const hasInstSupport = foreignNet5d > 0 || trustNet5d > 0;
   const coreFundamentalsPass = isLowBase && isProfitable && isRevGrowing && isLiquidityPass && isAtrPass;
 
@@ -5178,14 +5231,14 @@ function classifyTurnaroundTier(params: {
 
   if (coreFundamentalsPass && curPrice < ma20 && hasInstSupport && isStabilized) {
     // 第二級：🟡 左側低接試單（1/3 倉位）
-    const low5d = lows.length >= 5 ? Math.min(...lows.slice(-5)) : curPrice * 0.93;
+    const low5d = recent5dLow > 0 ? recent5dLow : curPrice * 0.93;
     const hardStop =
       low5d > 0 && low5d < curPrice
         ? Number(Math.max(low5d, curPrice * 0.93).toFixed(1))
         : Number((curPrice * 0.93).toFixed(1));
     return {
       turnaroundTier: 'LEFT_PROBE',
-      turnaroundTierLabel: '🟡 左側低接試單・1/3 倉位',
+      turnaroundTierLabel: '🟡 左側試單點（僅限 1/3 倉位）',
       holdingPeriodLabel: '🌱 中波段發酵 4~8 週（1/3 試單）',
       trailingStopLabel: `近5日低 ($${low5d.toFixed(1)}) / -7% 硬停損`,
       trailingStopPrice: hardStop,
@@ -5208,6 +5261,79 @@ function classifyTurnaroundTier(params: {
   };
 }
 
+/**
+ * 依據 turnaroundTier 統一決定價值轉型卡片之進場戰術、買點、停損與行動建議文案，避免上下半部自相矛盾
+ */
+function calculateTurnaroundEntryTactic(params: {
+  turnaroundTier: TurnaroundTier;
+  trailingStopPrice: number;
+  trailingStopLabel: string;
+  price: number;
+  ma5: number;
+  ma10: number;
+  ma20: number;
+  weeklyLow: number;
+  changePercent: number;
+  bias20ma: number;
+  isBullishMa: boolean;
+  isVolumeExpanding: boolean;
+  revenueYoY?: number;
+}): {
+  entryTactic: EntryTactic;
+  entryTacticLabel: string;
+  suggestedEntryPrice: number;
+  entryActionNote: string;
+  stopLossPrice: number;
+  targetPrice: number;
+} {
+  const baseTactic = calculateEntryTactic({
+    price: params.price,
+    ma5: params.ma5,
+    ma10: params.ma10,
+    ma20: params.ma20,
+    weeklyLow: params.weeklyLow,
+    changePercent: params.changePercent,
+    bias20ma: params.bias20ma,
+    isBullishMa: params.isBullishMa,
+    isVolumeExpanding: params.isVolumeExpanding,
+    revenueYoY: params.revenueYoY,
+  });
+
+  if (params.turnaroundTier === 'RIGHT_BUY') {
+    const safeTactic: EntryTactic =
+      baseTactic.entryTactic === 'BEARISH_BROKEN' ? 'PULLBACK_BUY' : baseTactic.entryTactic;
+    return {
+      entryTactic: safeTactic,
+      entryTacticLabel: '🟢 右側正式買點',
+      suggestedEntryPrice: baseTactic.suggestedEntryPrice,
+      entryActionNote: `現價 ($${params.price.toFixed(1)}) 站穩 20MA ($${params.ma20.toFixed(1)}) 且均線走平翻揚，可依安全買點區間分批佈局，嚴守 ${params.trailingStopLabel}。`,
+      stopLossPrice: params.trailingStopPrice,
+      targetPrice: baseTactic.targetPrice,
+    };
+  }
+
+  if (params.turnaroundTier === 'LEFT_PROBE') {
+    return {
+      entryTactic: 'EARLY_REBOUND',
+      entryTacticLabel: '🟡 左側試單點（僅限 1/3 倉位）',
+      suggestedEntryPrice: Number(params.price.toFixed(1)),
+      entryActionNote: '雖處 20MA 下方，但今日已止跌且有法人逆勢承接，可 1/3 倉位試單並嚴守近低停損。',
+      stopLossPrice: params.trailingStopPrice,
+      targetPrice: Number(Math.max(params.ma20, params.price * 1.15).toFixed(1)),
+    };
+  }
+
+  // WATCH_POOL：破線未止跌，統一顯示觀望嚴禁接刀
+  return {
+    entryTactic: 'BEARISH_BROKEN',
+    entryTacticLabel: '🚫 破線走弱・觀望嚴禁接刀',
+    suggestedEntryPrice: Number(params.price.toFixed(1)),
+    entryActionNote: `⚠️ 現價 ($${params.price.toFixed(1)}) 尚未止跌或跌破 20MA ($${params.ma20.toFixed(1)})，嚴禁逆勢摸底接刀，等待止跌或站回均線再行評估。`,
+    stopLossPrice: baseTactic.stopLossPrice,
+    targetPrice: Number(params.ma20.toFixed(1)),
+  };
+}
+
 async function scanTurnaroundFallback(todayTaipeiDate: string, isIntraday: boolean): Promise<TurnaroundStockItem[]> {
   console.log('[Turnaround Scanner] 啟動海外機房備援快篩 (Yahoo 1Y K線並行過濾 + FinMind 個股真實營收/財報)...');
   const taiexChangePercent = await getTaiexChangePercent();
@@ -5227,6 +5353,7 @@ async function scanTurnaroundFallback(todayTaipeiDate: string, isIntraday: boole
             const adjcloseArr = result?.indicators?.adjclose?.[0]?.adjclose;
             if (!quote || !quote.close) continue;
 
+            const opens: number[] = [];
             const closes: number[] = [];
             const highs: number[] = [];
             const lows: number[] = [];
@@ -5239,6 +5366,7 @@ async function scanTurnaroundFallback(todayTaipeiDate: string, isIntraday: boole
                   adjcloseArr && typeof adjcloseArr[i] === 'number' && !isNaN(adjcloseArr[i]) && adjcloseArr[i] > 0
                     ? adjcloseArr[i]
                     : null;
+                opens.push(typeof quote.open?.[i] === 'number' && quote.open[i] > 0 ? quote.open[i] : c);
                 closes.push(adj !== null ? adj : c);
                 highs.push(typeof quote.high?.[i] === 'number' ? quote.high[i] : c);
                 lows.push(typeof quote.low?.[i] === 'number' ? quote.low[i] : c);
@@ -5251,6 +5379,8 @@ async function scanTurnaroundFallback(todayTaipeiDate: string, isIntraday: boole
             if (closes.length < 50) continue;
 
             const curPrice = Number(closes[closes.length - 1].toFixed(2));
+            const openPrice = Number((opens[opens.length - 1] || curPrice).toFixed(2));
+            const todayLow = Number((lows[lows.length - 1] || curPrice).toFixed(2));
             const prevClose = Number((closes[closes.length - 2] || curPrice).toFixed(2));
             const yearHigh = Math.max(...highs, curPrice);
             const yearLow = Math.min(...lows, curPrice);
@@ -5280,6 +5410,8 @@ async function scanTurnaroundFallback(todayTaipeiDate: string, isIntraday: boole
               code,
               name,
               curPrice,
+              openPrice,
+              todayLow,
               prevClose,
               yearHigh,
               yearLow,
@@ -5412,10 +5544,14 @@ async function scanTurnaroundFallback(todayTaipeiDate: string, isIntraday: boole
 
       const tierInfo = classifyTurnaroundTier({
         curPrice: item.curPrice,
+        openPrice: item.openPrice,
+        todayLow: item.todayLow,
+        changePercent,
         ma5,
         ma20: item.ma20,
         closes: kCloses,
         lows: item.klines.lows,
+        hasTodayInHistory: true,
         isLowBase,
         isProfitable,
         isRevGrowing,
@@ -5437,7 +5573,10 @@ async function scanTurnaroundFallback(todayTaipeiDate: string, isIntraday: boole
         plusDI > minusDI &&
         item.curPrice >= item.ma20;
 
-      const tactic = calculateEntryTactic({
+      const tactic = calculateTurnaroundEntryTactic({
+        turnaroundTier: tierInfo.turnaroundTier,
+        trailingStopPrice: tierInfo.trailingStopPrice,
+        trailingStopLabel: tierInfo.trailingStopLabel,
         price: item.curPrice,
         ma5,
         ma10,
@@ -5474,13 +5613,9 @@ async function scanTurnaroundFallback(todayTaipeiDate: string, isIntraday: boole
         isEarlyRebound: tierInfo.turnaroundTier !== 'WATCH_POOL' && tactic.entryTactic === 'EARLY_REBOUND',
       });
 
-      const stopLossPrice = tierInfo.trailingStopPrice;
-      const targetPrice =
-        tierInfo.turnaroundTier === 'LEFT_PROBE'
-          ? Number(Math.max(item.ma20, item.curPrice * 1.15).toFixed(1))
-          : tactic.targetPrice;
-      const suggestedEntryPrice =
-        tierInfo.turnaroundTier === 'LEFT_PROBE' ? Number(item.curPrice.toFixed(1)) : tactic.suggestedEntryPrice;
+      const stopLossPrice = tactic.stopLossPrice;
+      const targetPrice = tactic.targetPrice;
+      const suggestedEntryPrice = tactic.suggestedEntryPrice;
       const { industryTheme, isPriorityWhiteList } = getStockIndustryTheme(item.code, item.name);
 
       const maStatus = !item.isAboveMa20
@@ -5499,8 +5634,8 @@ async function scanTurnaroundFallback(todayTaipeiDate: string, isIntraday: boole
         tierInfo.turnaroundTier === 'RIGHT_BUY'
           ? `🟢 右側正式買點 [${tierInfo.holdingPeriodLabel}]：位階 ${item.positionPct}%、單月營收 +${revenueYoY}%${cumStr}、站穩 20MA 翻揚，嚴守 ${tierInfo.trailingStopLabel}`
           : tierInfo.turnaroundTier === 'LEFT_PROBE'
-          ? `🟡 左側低接試單 [${tierInfo.positionSizingHint} / ${tierInfo.holdingPeriodLabel}]：位階 ${item.positionPct}% 且法人近5日買超 (外資 ${inst5d.foreignNet5d >= 0 ? '+' : ''}${inst5d.foreignNet5d} / 投信 ${inst5d.trustNet5d >= 0 ? '+' : ''}${inst5d.trustNet5d}張)，嚴守 ${tierInfo.trailingStopLabel}`
-          : `⏳ 基本面觀察池：位階 ${item.positionPct}%、單月營收 +${revenueYoY}%${cumStr}，等待止跌或站上 20MA 再進場`;
+          ? `🟡 左側試單點 [${tierInfo.positionSizingHint} / ${tierInfo.holdingPeriodLabel}]：雖處 20MA 下方，但今日已止跌且法人近5日逆勢承接 (外資 ${inst5d.foreignNet5d >= 0 ? '+' : ''}${inst5d.foreignNet5d} / 投信 ${inst5d.trustNet5d >= 0 ? '+' : ''}${inst5d.trustNet5d}張)，嚴守 ${tierInfo.trailingStopLabel}`
+          : `⏳ 基本面觀察池：位階 ${item.positionPct}%、單月營收 +${revenueYoY}%${cumStr}，尚未止跌，嚴禁接刀，等待止跌或站上 20MA 再進場`;
 
       return {
         symbol: item.code,
@@ -5543,7 +5678,7 @@ async function scanTurnaroundFallback(todayTaipeiDate: string, isIntraday: boole
         suggestedEntryPrice,
         entryTactic: tactic.entryTactic,
         entryTacticLabel: tactic.entryTacticLabel,
-        entryActionNote: tierInfo.turnaroundTier === 'WATCH_POOL' ? '⏳ 基本面達標但尚未止跌/站回均線，等待止跌或站上 20MA 再進場。' : tactic.entryActionNote,
+        entryActionNote: tactic.entryActionNote,
         buyRatingScore: buyRating.score,
         buyRatingLevel: buyRating.level,
         buyRatingLabel: buyRating.label,
@@ -5630,7 +5765,7 @@ async function scanTurnaroundStocks(): Promise<TurnaroundStockItem[]> {
   const realQuotes = await fetchBatchTWSEMisQuotes(topCandidateCodes);
 
   const qualifiedCandidates: Array<
-    MarketRevenueSnapshot & { price: number; prevClose: number; volumeLots: number; time: string }
+    MarketRevenueSnapshot & { price: number; open?: number; low?: number; prevClose: number; volumeLots: number; time: string }
   > = [];
 
   for (const item of filteredCandidates) {
@@ -5639,6 +5774,8 @@ async function scanTurnaroundStocks(): Promise<TurnaroundStockItem[]> {
     qualifiedCandidates.push({
       ...item,
       price: quote.price,
+      open: quote.open,
+      low: quote.low,
       prevClose: quote.prevClose,
       volumeLots: quote.volumeLots,
       time: quote.time,
@@ -5753,12 +5890,23 @@ async function scanTurnaroundStocks(): Promise<TurnaroundStockItem[]> {
       const isRevGrowing = cached.revenueYoY >= 8.0 && isCumRevPositive;
 
       const inst5d = inst5dMap.get(item.code) || { foreignNet5d: 0, trustNet5d: 0 };
+      const todayLow =
+        item.low !== undefined && item.low > 0
+          ? Math.min(item.low, curPrice)
+          : hasToday && cached.lows.length > 0
+          ? Math.min(cached.lows[cached.lows.length - 1], curPrice)
+          : curPrice;
+
       const tierInfo = classifyTurnaroundTier({
         curPrice,
+        openPrice: item.open,
+        todayLow,
+        changePercent,
         ma5,
         ma20,
         closes: cached.closes,
         lows: cached.lows,
+        hasTodayInHistory: hasToday,
         isLowBase,
         isProfitable,
         isRevGrowing,
@@ -5771,7 +5919,10 @@ async function scanTurnaroundStocks(): Promise<TurnaroundStockItem[]> {
       const ma10 = calculateMovingAverage(cached.closes, 10, curPrice, isIntraday, cached.lastDataDate, todayTaipeiDate);
       const bias20ma = ma20 > 0 ? Number((((curPrice - ma20) / ma20) * 100).toFixed(1)) : 0;
       const isBullishMa = ma5 > ma10 && ma10 > ma20;
-      const weeklyLow = cached.lows && cached.lows.length >= 5 ? Math.min(...cached.lows.slice(-5)) : curPrice * 0.95;
+      const weeklyLow =
+        cached.lows && cached.lows.length >= 5
+          ? Math.min(...cached.lows.slice(-5), todayLow)
+          : Math.min(curPrice * 0.95, todayLow);
       const priceAboveMa5 = curPrice >= ma5;
       const isVolumeExpanding = volumeAvg5d > 0 && curVolumeLots >= volumeAvg5d * 1.3;
       const volumeRatio = volumeAvg5d > 0 ? Number((curVolumeLots / volumeAvg5d).toFixed(2)) : 1.0;
@@ -5791,7 +5942,10 @@ async function scanTurnaroundStocks(): Promise<TurnaroundStockItem[]> {
         plusDI > minusDI &&
         curPrice >= ma20;
 
-      const tactic = calculateEntryTactic({
+      const tactic = calculateTurnaroundEntryTactic({
+        turnaroundTier: tierInfo.turnaroundTier,
+        trailingStopPrice: tierInfo.trailingStopPrice,
+        trailingStopLabel: tierInfo.trailingStopLabel,
         price: curPrice,
         ma5,
         ma10,
@@ -5850,17 +6004,13 @@ async function scanTurnaroundStocks(): Promise<TurnaroundStockItem[]> {
       if (tierInfo.turnaroundTier === 'RIGHT_BUY') {
         actionNote = `🟢 右側正式買點 [${tierInfo.holdingPeriodLabel}]：位階 ${positionPct}%、單月營收 +${cached.revenueYoY}%${cumStr}、站穩 20MA(${ma20}元) 翻揚，嚴守 ${tierInfo.trailingStopLabel} [ATR% ${atrPct}%]`;
       } else if (tierInfo.turnaroundTier === 'LEFT_PROBE') {
-        actionNote = `🟡 左側低接試單 [${tierInfo.positionSizingHint} / ${tierInfo.holdingPeriodLabel}]：位階 ${positionPct}% 且法人近5日逆勢買超 (外資 ${inst5d.foreignNet5d >= 0 ? '+' : ''}${inst5d.foreignNet5d} / 投信 ${inst5d.trustNet5d >= 0 ? '+' : ''}${inst5d.trustNet5d}張)，嚴守 ${tierInfo.trailingStopLabel} [ATR% ${atrPct}%]`;
+        actionNote = `🟡 左側試單點 [${tierInfo.positionSizingHint} / ${tierInfo.holdingPeriodLabel}]：雖處 20MA 下方，但今日已止跌且法人近5日逆勢承接 (外資 ${inst5d.foreignNet5d >= 0 ? '+' : ''}${inst5d.foreignNet5d} / 投信 ${inst5d.trustNet5d >= 0 ? '+' : ''}${inst5d.trustNet5d}張)，嚴守 ${tierInfo.trailingStopLabel} [ATR% ${atrPct}%]`;
       } else {
-        actionNote = `⏳ 基本面觀察池：位階 ${positionPct}%、單月營收 +${cached.revenueYoY}%${cumStr}，等待止跌或站上 20MA 再進場 [ATR% ${atrPct}%]`;
+        actionNote = `⏳ 基本面觀察池：位階 ${positionPct}%、單月營收 +${cached.revenueYoY}%${cumStr}，尚未止跌，嚴禁接刀，等待止跌或站上 20MA 再進場 [ATR% ${atrPct}%]`;
       }
 
-      const targetPrice =
-        tierInfo.turnaroundTier === 'LEFT_PROBE'
-          ? Number(Math.max(ma20, curPrice * 1.15).toFixed(1))
-          : tactic.targetPrice;
-      const suggestedEntryPrice =
-        tierInfo.turnaroundTier === 'LEFT_PROBE' ? Number(curPrice.toFixed(1)) : tactic.suggestedEntryPrice;
+      const targetPrice = tactic.targetPrice;
+      const suggestedEntryPrice = tactic.suggestedEntryPrice;
 
       const turnaroundItem: TurnaroundStockItem = {
         symbol: item.code,
@@ -5904,15 +6054,12 @@ async function scanTurnaroundStocks(): Promise<TurnaroundStockItem[]> {
         trustNet5d: inst5d.trustNet5d,
         foreignNet5d: inst5d.foreignNet5d,
         catalyst,
-        stopLossPrice: tierInfo.trailingStopPrice,
+        stopLossPrice: tactic.stopLossPrice,
         targetPrice,
         suggestedEntryPrice,
         entryTactic: tactic.entryTactic,
         entryTacticLabel: tactic.entryTacticLabel,
-        entryActionNote:
-          tierInfo.turnaroundTier === 'WATCH_POOL'
-            ? '⏳ 基本面達標但尚未止跌/站回均線，等待止跌或站上 20MA 再進場。'
-            : tactic.entryActionNote,
+        entryActionNote: tactic.entryActionNote,
         buyRatingScore: buyRating.score,
         buyRatingLevel: buyRating.level,
         buyRatingLabel: buyRating.label,
@@ -7160,6 +7307,8 @@ ${stockLines}
   ];
   let generatedMarkdown = '';
   let usedModel = 'gemini-2.5-pro';
+
+  const ai = await getAiClient();
 
   for (const m of candidateModels) {
     try {
@@ -8966,67 +9115,55 @@ function setupQuantCronSchedulers() {
 
 // Start Server and Mount Vite
 async function startServer() {
-  // 啟動定時自動排程 (09:00 大盤操盤早報、21:30 自選深層籌碼健診戰報)
-  try {
-    setupQuantCronSchedulers();
-  } catch (err) {
-    console.warn('[Cron] Scheduler registration warning:', err);
-  }
-
-  // 啟動時異步健全全台股字典映射（不阻塞伺服器監聽）
-  initTaiwanStockInfo().catch((e) => console.error('[StockInfo] Init error:', e));
-
-  // 啟動時異步驗證 Supabase 資料庫連線狀態（不阻塞伺服器監聽）
-  if (supabase) {
-    supabase
-      .from('user_settings')
-      .select('initial_capital')
-      .limit(1)
-      .then(
-        ({ error }) => {
-          if (error) {
-            console.warn('[Supabase Connection Test] Connected, query note:', error.message);
-          } else {
-            console.log('[Supabase Connection Test] ✅ Successfully connected and verified with Supabase cloud database!');
-          }
-        },
-        (err: any) => {
-          console.warn('[Supabase Connection Test] Exception testing Supabase:', err?.message || err);
-        }
-      );
-  }
-
   if (process.env.NODE_ENV !== 'production') {
     let viteHandler: any = null;
-    const viteInitPromise = createViteServer({
-      server: {
-        middlewareMode: true,
-        hmr: false,
-        ws: false,
-      },
-      appType: 'spa',
-    })
-      .then((vite) => {
-        viteHandler = vite.middlewares;
-        console.log('[Vite] Dev middleware initialized (hmr/ws disabled)');
-      })
-      .catch((err) => {
-        console.error('[Vite] Failed to initialize dev middleware, falling back to dist:', err?.message || err);
-        const distPath = path.resolve(process.cwd(), 'dist');
-        if (fs.existsSync(distPath)) {
-          app.use(express.static(distPath));
-        }
-      });
+    let viteInitPromise: Promise<void> | null = null;
+
+    const ensureVite = () => {
+      if (!viteInitPromise) {
+        viteInitPromise = import('vite')
+          .then(({ createServer: createViteServer }) =>
+            createViteServer({
+              server: {
+                middlewareMode: true,
+                hmr: false,
+                ws: false,
+              },
+              appType: 'spa',
+            })
+          )
+          .then((vite) => {
+            viteHandler = vite.middlewares;
+            console.log('[Vite] Dev middleware initialized (hmr/ws disabled)');
+          })
+          .catch((err) => {
+            console.error('[Vite] Failed to initialize dev middleware, falling back to dist:', err?.message || err);
+            const distPath = path.resolve(process.cwd(), 'dist');
+            if (fs.existsSync(distPath)) {
+              app.use(express.static(distPath));
+            }
+          });
+      }
+      return viteInitPromise;
+    };
 
     app.use(async (req, res, next) => {
       if (req.path.startsWith('/api/')) return next();
       if (!viteHandler) {
-        await viteInitPromise;
+        await ensureVite();
       }
       if (viteHandler) {
         return viteHandler(req, res, next);
       }
       next();
+    });
+
+    app.listen(PORT, '0.0.0.0', () => {
+      console.log(`[Quant Server] Server listening on port ${PORT}`);
+      // Start Vite and background tasks right after port is bound so health checks pass immediately
+      setImmediate(() => {
+        ensureVite();
+      });
     });
   } else {
     const distPath = path.resolve(process.cwd(), 'dist');
@@ -9037,10 +9174,40 @@ async function startServer() {
       }
       res.sendFile(path.join(distPath, 'index.html'));
     });
+
+    app.listen(PORT, '0.0.0.0', () => {
+      console.log(`[Quant Server] Server listening on port ${PORT}`);
+    });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`[Quant Server] Server listening on port ${PORT}`);
+  // Defer cron schedulers, stock dictionary refresh, and Supabase check until after listen is invoked
+  setImmediate(() => {
+    try {
+      setupQuantCronSchedulers();
+    } catch (err) {
+      console.warn('[Cron] Scheduler registration warning:', err);
+    }
+
+    initTaiwanStockInfo().catch((e) => console.error('[StockInfo] Init error:', e));
+
+    if (supabase) {
+      supabase
+        .from('user_settings')
+        .select('initial_capital')
+        .limit(1)
+        .then(
+          ({ error }) => {
+            if (error) {
+              console.warn('[Supabase Connection Test] Connected, query note:', error.message);
+            } else {
+              console.log('[Supabase Connection Test] ✅ Successfully connected and verified with Supabase cloud database!');
+            }
+          },
+          (err: any) => {
+            console.warn('[Supabase Connection Test] Exception testing Supabase:', err?.message || err);
+          }
+        );
+    }
   });
 }
 

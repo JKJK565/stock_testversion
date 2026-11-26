@@ -47,8 +47,7 @@ export default defineConfig(() => {
           navigateFallbackDenylist: [/^\/api\//],
         },
         devOptions: {
-          enabled: true,
-          type: 'module',
+          enabled: false,
         },
       }),
     ],
@@ -60,6 +59,7 @@ export default defineConfig(() => {
     server: {
       hmr: false as const,
       ws: false as const,
+      allowedHosts: true as const,
     },
   };
 });
