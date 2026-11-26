@@ -1131,7 +1131,7 @@ export default function App() {
     return [...list].sort((a, b) => (b.buyRatingScore ?? 0) - (a.buyRatingScore ?? 0));
   }, [turnaroundData, screenerTab, matchesTurnaroundCommonFilters]);
 
-  // Filtered Turnaround WATCH_POOL (基本面觀察池：40 <= buyRatingScore < 50 且 籌碼分 >= 20，移至下方預設收合)
+  // Filtered Turnaround WATCH_POOL (基本面觀察池：buyRatingScore >= 40 且 籌碼分 >= 20，保留 >= 50 分但盤中降級標的，移至下方預設收合)
   const displayedTurnaroundWatchPool = useMemo(() => {
     if (!turnaroundData) return [];
     const list = turnaroundData.allStocks.filter((s) => {
@@ -1139,7 +1139,7 @@ export default function App() {
       if (s.turnaroundTier !== 'WATCH_POOL') return false;
       const score = s.buyRatingScore ?? 0;
       const chip = s.buyRatingBreakdown?.chip ?? 0;
-      return score >= 40 && score < 50 && chip >= 20;
+      return score >= 40 && chip >= 20;
     });
     return [...list].sort((a, b) => (b.buyRatingScore ?? 0) - (a.buyRatingScore ?? 0));
   }, [turnaroundData, matchesTurnaroundCommonFilters]);
@@ -3232,7 +3232,7 @@ export default function App() {
                       </div>
                     )}
 
-                    {/* ⏳ 基本面觀察池 (WATCH_POOL)：40 <= buyRatingScore < 50 且 籌碼分 >= 20，預設收合 */}
+                    {/* ⏳ 基本面觀察池 (WATCH_POOL)：buyRatingScore >= 40 且 籌碼分 >= 20，預設收合 */}
                     {displayedTurnaroundWatchPool.length > 0 && (
                       <div className="mt-6 rounded-3xl bg-slate-900/70 border border-slate-800 overflow-hidden shadow-md">
                         <button
@@ -3245,7 +3245,7 @@ export default function App() {
                               ⏳ 基本面觀察池（{(turnaroundData?.marketRegime?.isMarketNotStabilized || marketData?.marketRegime?.isMarketNotStabilized) ? '大盤未止跌・僅供觀察' : '等待止跌'}，點擊{isWatchPoolExpanded ? '收合' : '展開'} {displayedTurnaroundWatchPool.length} 檔）
                             </span>
                             <span className="text-[11px] px-2.5 py-0.5 rounded-full bg-slate-800 border border-slate-700 text-slate-400 font-mono">
-                              40~49 分・籌碼 &ge; 20 分
+                              評分 &ge; 40 分・籌碼 &ge; 20 分
                             </span>
                           </div>
                           <span className="text-slate-400 flex items-center gap-1 text-xs font-semibold flex-shrink-0">

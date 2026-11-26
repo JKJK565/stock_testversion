@@ -91,6 +91,7 @@ export interface MarketIndexItem {
   high?: number;
   low?: number;
   volume?: number; // 億元
+  tradeValue?: number; // 今日累計成交金額 (元，來自 Fugle IX0001/IX0043 total.tradeValue)
   updateTime: string;
 }
 
@@ -1545,6 +1546,10 @@ async function fetchFugleTaiwanIndex(
     const rawLow = Number(d.lowPrice);
     const low = !isNaN(rawLow) && rawLow > 0 ? Number(rawLow.toFixed(2)) : undefined;
 
+    const rawTradeValue = Number(d?.total?.tradeValue);
+    const tradeValue = !isNaN(rawTradeValue) && rawTradeValue > 0 ? rawTradeValue : undefined;
+    const volume = tradeValue !== undefined ? Number((tradeValue / 1e8).toFixed(1)) : undefined;
+
     let updateTime = '';
     if (typeof d.lastUpdated === 'number' && d.lastUpdated > 0) {
       // Fugle MarketData v1.0 lastUpdated may be in microseconds (> 1e14) or milliseconds
@@ -1570,6 +1575,8 @@ async function fetchFugleTaiwanIndex(
       prevClose: Number(prevClose.toFixed(2)),
       high,
       low,
+      volume,
+      tradeValue,
       updateTime,
     };
   } catch (err: any) {
@@ -2180,7 +2187,10 @@ function getCachedMorningBriefing(todayTaipeiDate: string): MorningBriefingRespo
  * 優先採用 FinMind TaiwanStockPrice (data_id=TAIEX) 官方結算日K線（解決 Yahoo 09:00 常滯後抓到 T-2 舊點位之問題），
  * 若失敗則降級使用 Yahoo Finance %5ETWII 日K線。
  */
-async function fetchTaiexKeyLevels(currentPrice?: number): Promise<{
+async function fetchTaiexKeyLevels(
+  currentPrice?: number,
+  intradayTradeValueTwd?: number
+): Promise<{
   ma5: number;
   prevMa5: number;
   ma10: number;
@@ -2197,7 +2207,8 @@ async function fetchTaiexKeyLevels(currentPrice?: number): Promise<{
   const todayTaipeiDate = getTaipeiDateString();
   const computeLevelsFromBars = (
     bars: { close: number; high: number; low: number; volume?: number; dateStr: string }[],
-    metaPrice?: number
+    metaPrice?: number,
+    volumeUnit: 'TWD' | 'SHARES' = 'SHARES'
   ) => {
     const liveTodayPrice =
       currentPrice && currentPrice > 0
@@ -2241,7 +2252,6 @@ async function fetchTaiexKeyLevels(currentPrice?: number): Promise<{
 
     // 計算最新量能與近 5 日均量比（用於量價結構與出量止跌判別）
     const validVolBars = bars.filter((b) => typeof b.volume === 'number' && !isNaN(b.volume) && b.volume > 0);
-    const latestVolume = validVolBars.length > 0 ? validVolBars[validVolBars.length - 1].volume! : 0;
     const settledVolBars = validVolBars.filter((b) => !b.dateStr || b.dateStr < todayTaipeiDate);
     const vol5Slice = (settledVolBars.length >= 3 ? settledVolBars : validVolBars).slice(-5);
     const avg5dVolume =
@@ -2249,18 +2259,50 @@ async function fetchTaiexKeyLevels(currentPrice?: number): Promise<{
         ? vol5Slice.reduce((sum, b) => sum + (b.volume || 0), 0) / vol5Slice.length
         : 0;
 
-    // 盤中若當日 K 線已有累計成交量，依開盤進度等比還原預估全日量比
+    // v3.7.1 修正：盤中交易時段嚴禁拿昨日收盤量冒充今日成交量計算 volumeRatio5d
     const marketStatus = getTaipeiMarketStatus();
-    let effectiveLatestVol = latestVolume;
-    if (isTodayCandlePresent && marketStatus.isIntradayTrading && marketStatus.elapsed >= 10 && latestVolume > 0) {
-      const progress = Math.min(1, Math.max(0.08, marketStatus.elapsed / 270));
-      effectiveLatestVol = latestVolume / progress;
+    let latestVolume = 0;
+    let volumeRatio5d: number | null = null;
+
+    if (marketStatus.isIntradayTrading) {
+      if (
+        intradayTradeValueTwd &&
+        intradayTradeValueTwd > 0 &&
+        volumeUnit === 'TWD' &&
+        avg5dVolume > 0
+      ) {
+        latestVolume = intradayTradeValueTwd;
+        if (marketStatus.elapsed >= 10) {
+          const progress = Math.min(1, Math.max(0.08, marketStatus.elapsed / 270));
+          const estFullDayVol = intradayTradeValueTwd / progress;
+          volumeRatio5d = Number((estFullDayVol / avg5dVolume).toFixed(2));
+        }
+      } else if (
+        isTodayCandlePresent &&
+        typeof lastBar.volume === 'number' &&
+        !isNaN(lastBar.volume) &&
+        lastBar.volume > 0 &&
+        avg5dVolume > 0
+      ) {
+        latestVolume = lastBar.volume;
+        if (marketStatus.elapsed >= 10) {
+          const progress = Math.min(1, Math.max(0.08, marketStatus.elapsed / 270));
+          const estFullDayVol = lastBar.volume / progress;
+          volumeRatio5d = Number((estFullDayVol / avg5dVolume).toFixed(2));
+        }
+      } else {
+        // 盤中尚未有今日日 K 且無 Fugle 即時累計成交值 => 嚴禁沿用昨日量，回傳 null
+        latestVolume = 0;
+        volumeRatio5d = null;
+      }
+    } else {
+      latestVolume = validVolBars.length > 0 ? validVolBars[validVolBars.length - 1].volume! : 0;
+      volumeRatio5d =
+        avg5dVolume > 0 && latestVolume > 0
+          ? Number((latestVolume / avg5dVolume).toFixed(2))
+          : null;
     }
 
-    const volumeRatio5d =
-      avg5dVolume > 0 && effectiveLatestVol > 0
-        ? Number((effectiveLatestVol / avg5dVolume).toFixed(2))
-        : null;
     const latestChangePct =
       prevClose > 0 ? Number((((latestClose - prevClose) / prevClose) * 100).toFixed(2)) : 0;
 
@@ -2291,6 +2333,7 @@ async function fetchTaiexKeyLevels(currentPrice?: number): Promise<{
       const fmJson = await safeParseJsonResponse(fmRes, 'FinMind-TAIEX-Klines');
       if (Array.isArray(fmJson?.data) && fmJson.data.length >= 20) {
         const fmBars: { close: number; high: number; low: number; volume?: number; dateStr: string }[] = [];
+        let hasMoneyCount = 0;
         for (const r of fmJson.data) {
           const c = Number(r.close);
           if (!isNaN(c) && c > 0) {
@@ -2298,13 +2341,15 @@ async function fetchTaiexKeyLevels(currentPrice?: number): Promise<{
             const l = !isNaN(Number(r.min)) && Number(r.min) > 0 ? Number(r.min) : c;
             const money = Number(r.Trading_money);
             const volRaw = Number(r.Trading_Volume);
-            const volume = !isNaN(money) && money > 0 ? money : !isNaN(volRaw) && volRaw > 0 ? volRaw : 0;
+            const useMoney = !isNaN(money) && money > 0;
+            if (useMoney) hasMoneyCount++;
+            const volume = useMoney ? money : !isNaN(volRaw) && volRaw > 0 ? volRaw : 0;
             const dateStr = String(r.date || '').trim();
             fmBars.push({ close: c, high: h, low: l, volume, dateStr });
           }
         }
         if (fmBars.length >= 20) {
-          return computeLevelsFromBars(fmBars);
+          return computeLevelsFromBars(fmBars, undefined, hasMoneyCount >= 10 ? 'TWD' : 'SHARES');
         }
       }
     }
@@ -2341,22 +2386,23 @@ async function fetchTaiexKeyLevels(currentPrice?: number): Promise<{
           const metaPrice = result?.meta?.regularMarketPrice;
           const validMetaPrice =
             typeof metaPrice === 'number' && !isNaN(metaPrice) && metaPrice > 0 ? metaPrice : undefined;
-          return computeLevelsFromBars(bars, validMetaPrice);
+          return computeLevelsFromBars(bars, validMetaPrice, 'SHARES');
         }
       }
     }
   } catch (e: any) {
     console.warn('[TaiexLevels] Failed to fetch TAIEX klines:', e?.message || e);
   }
+  const basePrice = currentPrice && currentPrice > 0 ? Number(currentPrice.toFixed(1)) : 0;
   return {
-    ma5: 27180,
-    prevMa5: 27180,
-    ma10: 27050,
-    ma20: 26890,
-    prevHigh: 27350,
-    prevLow: 27120,
-    prevClose: 27245,
-    latestClose: 27245,
+    ma5: basePrice,
+    prevMa5: basePrice,
+    ma10: basePrice,
+    ma20: basePrice,
+    prevHigh: basePrice,
+    prevLow: basePrice,
+    prevClose: basePrice,
+    latestClose: basePrice,
     latestVolume: 0,
     avg5dVolume: 0,
     volumeRatio5d: null,
@@ -2370,10 +2416,12 @@ async function fetchTaiexKeyLevels(currentPrice?: number): Promise<{
  * v3.6.0：若加權現價 < 20MA 且 5MA 下彎，自動觸發大盤偏空硬煞車 (isBearMarketBrake = true)
  * v3.7.0：納入「出量止跌」判定 (isMarketNotStabilized)：當大盤偏空且缺乏出量止跌訊號時，
  *        不硬選標的，統一標示「🛑 大盤尚未出量止跌，空手觀望」。
+ * v3.7.1：將 Fugle IX0001 今日累計成交值 (tradeValue) 傳入 fetchTaiexKeyLevels 依盤中進度推估真實量比。
  */
 async function getMarketRegime(taiexInput?: number | MarketIndexItem | null): Promise<MarketRegime> {
   let livePrice: number | undefined;
   let liveChangePct: number | undefined;
+  let liveTradeValue: number | undefined;
 
   if (typeof taiexInput === 'number' && taiexInput > 0) {
     livePrice = Number(taiexInput.toFixed(1));
@@ -2381,6 +2429,9 @@ async function getMarketRegime(taiexInput?: number | MarketIndexItem | null): Pr
     livePrice = Number(taiexInput.price.toFixed(1));
     if (typeof taiexInput.changePercent === 'number' && !isNaN(taiexInput.changePercent)) {
       liveChangePct = Number(taiexInput.changePercent.toFixed(2));
+    }
+    if (typeof taiexInput.tradeValue === 'number' && !isNaN(taiexInput.tradeValue) && taiexInput.tradeValue > 0) {
+      liveTradeValue = taiexInput.tradeValue;
     }
   }
 
@@ -2390,6 +2441,9 @@ async function getMarketRegime(taiexInput?: number | MarketIndexItem | null): Pr
       if (liveChangePct === undefined && typeof marketCache.data.taiex.changePercent === 'number') {
         liveChangePct = Number(marketCache.data.taiex.changePercent.toFixed(2));
       }
+      if (liveTradeValue === undefined && typeof marketCache.data.taiex.tradeValue === 'number' && marketCache.data.taiex.tradeValue > 0) {
+        liveTradeValue = marketCache.data.taiex.tradeValue;
+      }
     } else {
       try {
         const rt = await fetchRealtimeTWSEIndices();
@@ -2398,12 +2452,15 @@ async function getMarketRegime(taiexInput?: number | MarketIndexItem | null): Pr
           if (liveChangePct === undefined && typeof rt.taiex.changePercent === 'number') {
             liveChangePct = Number(rt.taiex.changePercent.toFixed(2));
           }
+          if (liveTradeValue === undefined && typeof rt.taiex.tradeValue === 'number' && rt.taiex.tradeValue > 0) {
+            liveTradeValue = rt.taiex.tradeValue;
+          }
         }
       } catch {}
     }
   }
 
-  const levels = await fetchTaiexKeyLevels(livePrice);
+  const levels = await fetchTaiexKeyLevels(livePrice, liveTradeValue);
   const taiexPrice = livePrice ?? levels.latestClose;
   const taiexMa20 = levels.ma20;
   const taiexMa5 = levels.ma5;
@@ -2411,8 +2468,8 @@ async function getMarketRegime(taiexInput?: number | MarketIndexItem | null): Pr
   const taiexChangePct = liveChangePct !== undefined ? liveChangePct : levels.latestChangePct;
   const taiexVolumeRatio5d = levels.volumeRatio5d;
 
-  const isBullish = taiexPrice >= taiexMa20;
-  const isBearMarketBrake = taiexPrice < taiexMa20 && taiexMa5 < taiexPrevMa5;
+  const isBullish = taiexMa20 > 0 ? taiexPrice >= taiexMa20 : true;
+  const isBearMarketBrake = taiexMa20 > 0 && taiexPrice < taiexMa20 && taiexMa5 < taiexPrevMa5;
 
   // v3.7.0 出量止跌確認條件：
   // 1) 站回 5MA 且當日收紅（且量能未極度萎縮，或漲幅 >= +0.8%）
@@ -2437,7 +2494,7 @@ async function getMarketRegime(taiexInput?: number | MarketIndexItem | null): Pr
     : isBearMarketBrake
     ? `加權現價 ${taiexPrice.toLocaleString()} 點跌破 20MA (${taiexMa20.toLocaleString()}) 且 5MA 下彎 (${taiexMa5.toLocaleString()} < ${taiexPrevMa5.toLocaleString()})，大盤偏空煞車啟動，暫停追價`
     : undefined;
-  const biasPct = Number((((taiexPrice - taiexMa20) / taiexMa20) * 100).toFixed(2));
+  const biasPct = taiexMa20 > 0 ? Number((((taiexPrice - taiexMa20) / taiexMa20) * 100).toFixed(2)) : 0;
   const suggestionText = isBullish
     ? `🟢 大盤多頭格局（站穩月線 ${taiexMa20}）：建議總資金水位 60%~80%，正常執行波段操作`
     : isMarketNotStabilized
@@ -2794,9 +2851,9 @@ async function generateGeminiDeepMorningBriefing(force: boolean = false): Promis
     fetchTopInstitutionalPicks(settledDate),
     fetchLatestIndustryNews(),
   ]);
-  const levels = await fetchTaiexKeyLevels(market.taiex?.price);
+  const levels = await fetchTaiexKeyLevels(market.taiex?.price, market.taiex?.tradeValue);
 
-  const taiexPrice = market.taiex?.price || levels.latestClose || 27245;
+  const taiexPrice = market.taiex?.price || levels.latestClose || 0;
   const taiexChangePct = market.taiex?.changePercent ?? levels.latestChangePct ?? 0;
   const wtxPrice = market.wtx?.price || taiexPrice;
   const basis = Number((wtxPrice - taiexPrice).toFixed(1));
@@ -2817,19 +2874,19 @@ async function generateGeminiDeepMorningBriefing(force: boolean = false): Promis
 
   const topTrustStr = topPicks.topTrustBuys.length > 0
     ? topPicks.topTrustBuys.slice(0, 3).map((s, i) => `${i + 1}. ${s.name} (${s.code}) +${s.lots.toLocaleString()}張 [${s.industry}]`).join('\n')
-    : '1. 緯創 (3231) +3,850張 [AI硬體周邊]\n2. 順達 (3211) +2,100張 [儲能綠能/BBU]\n3. 台表科 (6278) +1,650張 [先進封裝測試]';
+    : '（官方籌碼明細暫未取得，請勿編造個股）';
 
   const topForeignStr = topPicks.topForeignBuys.length > 0
     ? topPicks.topForeignBuys.slice(0, 3).map((s, i) => `${i + 1}. ${s.name} (${s.code}) +${s.lots.toLocaleString()}張 [${s.industry}]`).join('\n')
-    : '1. 鴻海 (2317) +12,500張 [AI伺服器代工]\n2. 長榮 (2603) +8,200張 [航運物流]\n3. 廣達 (2382) +5,400張 [雲端伺服器]';
+    : '（官方籌碼明細暫未取得，請勿編造個股）';
 
   const focusThemesStr = topPicks.focusThemes.length > 0
     ? topPicks.focusThemes.join('、')
-    : 'AI伺服器/散熱模組、BBU/儲能、先進封裝半導體';
+    : '（官方盤後主流族群暫未取得）';
 
   const industryNewsStr = industryNews.length > 0
     ? industryNews.slice(0, 5).map((n, i) => `${i + 1}. ${n}`).join('\n')
-    : '1. 外資最新出具台股半導體展望報告，維持 AI 先進製程供應鏈關注。\n2. 伺服器代工與散熱族群法說釋出展望，觀察法人籌碼延續性。';
+    : '（過去 24 小時新聞暫未取得，請勿憑空編造新聞事件）';
 
   const marketGateSummary = isNotStabilized
     ? '🛑【重要風控前提】大盤目前處於空頭架構且「尚未出量止跌」，嚴禁硬選推薦買進標的！請於模組 2 與模組 5 明確宣告「大盤尚未出量止跌，空手觀望」，建議總倉位壓低至 0%～10%（空手為主）。'
@@ -5591,7 +5648,8 @@ async function scanTurnaroundFallback(todayTaipeiDate: string, isIntraday: boole
 
       try {
         const revUrl = `https://api.finmindtrade.com/api/v4/data?dataset=TaiwanStockMonthRevenue&data_id=${item.code}&start_date=${start24m}&token=${FINMIND_TOKEN}`;
-        const eUrl = `https://api.finmindtrade.com/api/v4/data?dataset=TaiwanStockFinancialStatements&data_id=${item.code}&start_date=2025-01-01&token=${FINMIND_TOKEN}`;
+        const finStart = `${new Date().getFullYear() - 1}-01-01`;
+        const eUrl = `https://api.finmindtrade.com/api/v4/data?dataset=TaiwanStockFinancialStatements&data_id=${item.code}&start_date=${finStart}&token=${FINMIND_TOKEN}`;
 
         const [revRes, eRes] = await Promise.all([
           fetchWithTimeout(revUrl, {}, 3500)
@@ -5831,9 +5889,9 @@ async function scanTurnaroundFallback(todayTaipeiDate: string, isIntraday: boole
 
   const results = rawResults.filter((s): s is NonNullable<typeof s> => s !== null) as TurnaroundStockItem[];
 
-  // v3.6.2 嚴格分級底線：
+  // v3.7.1 嚴格分級底線：
   // 1. 可操作買點 (RIGHT_BUY / LEFT_PROBE)：buyRatingScore >= 50 才能進入主清單
-  // 2. 基本面觀察池 (WATCH_POOL)：允許 40 <= buyRatingScore < 50 且 籌碼分 >= 20；低於 40 或籌碼不足直接剔除
+  // 2. 基本面觀察池 (WATCH_POOL)：允許 buyRatingScore >= 40 且 籌碼分 >= 20（保留 >= 50 分但因盤中大跌降級進觀察池的標的）
   const qualifiedResults = results.filter((s) => {
     if ((s.volumeAvg5d ?? 0) < 2000 || !s.isLowBase || !s.isProfitable || !s.isRevGrowing) {
       return false;
@@ -5844,7 +5902,7 @@ async function scanTurnaroundFallback(todayTaipeiDate: string, isIntraday: boole
       return score >= 50;
     }
     if (s.turnaroundTier === 'WATCH_POOL') {
-      return score >= 40 && score < 50 && chip >= 20;
+      return score >= 40 && chip >= 20;
     }
     return false;
   });
@@ -5941,7 +5999,8 @@ async function scanTurnaroundStocks(): Promise<TurnaroundStockItem[]> {
 
             let sumEps: number | null = null;
             try {
-              const eUrl = `https://api.finmindtrade.com/api/v4/data?dataset=TaiwanStockFinancialStatements&data_id=${item.code}&start_date=2025-01-01&token=${FINMIND_TOKEN}`;
+              const finStart = `${new Date().getFullYear() - 1}-01-01`;
+              const eUrl = `https://api.finmindtrade.com/api/v4/data?dataset=TaiwanStockFinancialStatements&data_id=${item.code}&start_date=${finStart}&token=${FINMIND_TOKEN}`;
               const eRes = await fetchWithTimeout(eUrl, {}, 5000);
               const eJson = await safeParseJsonResponse(eRes, `FinMind-EPS365-${item.code}`);
               const epsRows = (eJson?.data || []).filter((r: any) => r.type === 'EPS');
@@ -6209,9 +6268,9 @@ async function scanTurnaroundStocks(): Promise<TurnaroundStockItem[]> {
     }
   }
 
-  // v3.6.2 嚴格分級底線：
+  // v3.7.1 嚴格分級底線：
   // 1. 可操作買點 (RIGHT_BUY / LEFT_PROBE)：buyRatingScore >= 50 才能進入主清單
-  // 2. 基本面觀察池 (WATCH_POOL)：允許 40 <= buyRatingScore < 50 且 籌碼分 >= 20；低於 40 或籌碼不足直接剔除
+  // 2. 基本面觀察池 (WATCH_POOL)：允許 buyRatingScore >= 40 且 籌碼分 >= 20（保留 >= 50 分但因盤中大跌降級進觀察池的標的）
   const qualifiedResults = results.filter((s) => {
     if ((s.volumeAvg5d ?? 0) < 2000 || !s.isLowBase || !s.isProfitable || !s.isRevGrowing) {
       return false;
@@ -6222,7 +6281,7 @@ async function scanTurnaroundStocks(): Promise<TurnaroundStockItem[]> {
       return score >= 50;
     }
     if (s.turnaroundTier === 'WATCH_POOL') {
-      return score >= 40 && score < 50 && chip >= 20;
+      return score >= 40 && chip >= 20;
     }
     return false;
   });
@@ -6341,7 +6400,7 @@ async function getTurnaroundData(force = false): Promise<TurnaroundScreenerRespo
         return score >= 50;
       }
       if (s.turnaroundTier === 'WATCH_POOL') {
-        return score >= 40 && score < 50 && chip >= 20;
+        return score >= 40 && chip >= 20;
       }
       return false;
     });
@@ -8631,8 +8690,9 @@ app.get('/api/stocks/:symbol/strategy-audit', async (req: Request, res: Response
 
     if (eps4Q === null) {
       try {
+        const finStart = `${new Date().getFullYear() - 1}-01-01`;
         const eRes = await fetchWithTimeout(
-          `https://api.finmindtrade.com/api/v4/data?dataset=TaiwanStockFinancialStatements&data_id=${symbol}&start_date=2025-01-01&token=${FINMIND_TOKEN}`,
+          `https://api.finmindtrade.com/api/v4/data?dataset=TaiwanStockFinancialStatements&data_id=${symbol}&start_date=${finStart}&token=${FINMIND_TOKEN}`,
           {},
           5000
         );
