@@ -2621,7 +2621,7 @@ async function fetchTwdExchangeRate(): Promise<{
   } catch (e: any) {
     console.warn('[ExchangeRate] Failed to fetch TWD=X:', e?.message || e);
   }
-  return { rate: 32.55, prevClose: 32.50, change: 0.05, changePct: 0.15, status: '貶值' };
+  return { rate: 0, prevClose: 0, change: 0, changePct: 0, status: '持平' };
 }
 
 /**
@@ -2963,6 +2963,11 @@ async function generateGeminiDeepMorningBriefing(force: boolean = false): Promis
     ? industryNews.slice(0, 5).map((n, i) => `${i + 1}. ${n}`).join('\n')
     : '（過去 24 小時新聞暫未取得，請勿憑空編造新聞事件）';
 
+  const twdFxPromptText =
+    twdFx.rate > 0
+      ? `${twdFx.rate} (${twdFx.status} ${Math.abs(twdFx.changePct)}%)`
+      : '即時匯率暫無法取得';
+
   const marketGateSummary = isNotStabilized
     ? '🛑【重要風控前提】大盤目前處於空頭架構且「尚未出量止跌」，嚴禁硬選推薦買進標的！請於模組 2 與模組 6 明確宣告「大盤尚未出量止跌，空手觀望」，建議總倉位壓低至 0%～10%（空手為主）。'
     : isBearBrake
@@ -2994,7 +2999,7 @@ ${marketGateSummary}
    - 三大法人合計：${inst.totalNetTwdBillion >= 0 ? '+' : ''}${inst.totalNetTwdBillion} 億（外資 ${inst.foreignNetTwdBillion >= 0 ? '+' : ''}${inst.foreignNetTwdBillion} 億 / 投信 ${inst.trustNetTwdBillion >= 0 ? '+' : ''}${inst.trustNetTwdBillion} 億 / 自營 ${inst.dealerNetTwdBillion >= 0 ? '+' : ''}${inst.dealerNetTwdBillion} 億）
    - 全市場融資餘額：${marginData.marginTotalBillion > 0 ? marginData.marginTotalBillion + ' 億' : marginData.marginTotalLots.toLocaleString() + ' 張'}（單日 ${marginData.marginChangeBillion >= 0 ? '+' : ''}${marginData.marginChangeBillion} 億）
    - 上市大盤融資維持率：${marginData.marginMaintenanceRatio !== null ? `${marginData.marginMaintenanceRatio}%（資料日 ${marginData.marginMaintenanceDate || settledDate}；<166% 警戒、135%~140% 斷頭高風險）` : `暫無直連值，請透過 Google Search 查證 ${settledDate} 最新上市融資維持率%`}
-   - 美元兌新台幣匯率：${twdFx.rate} (${twdFx.status} ${Math.abs(twdFx.changePct)}%)
+   - 美元兌新台幣匯率：${twdFxPromptText}
    - 投信鎖碼買超 Top 3：
 ${topTrustStr}
    - 外資買超 Top 3：
@@ -3033,7 +3038,7 @@ ${industryNewsStr}
 ### 4. 籌碼、融資維持率與匯率風向
 - 一行看懂三大法人合計（${inst.totalNetTwdBillion >= 0 ? '+' : ''}${inst.totalNetTwdBillion} 億；外資 vs 投信對作或同步）。
 - 明確列出大盤融資餘額、單日消長與 **上市大盤融資維持率（${marginData.marginMaintenanceRatio !== null ? marginData.marginMaintenanceRatio + '%' : '聯網補查最新%'}）**，判讀與 166% 警戒線／135%~140% 斷頭線距離。
-- 台幣匯率（**${twdFx.rate}**，${twdFx.status} ${Math.abs(twdFx.changePct)}%）對外資提款／回補的實戰解讀。
+- 台幣匯率（**${twdFxPromptText}**）對外資提款／回補的實戰解讀。
 - 點名投信買超前 3 檔焦點股（${topPicks.topTrustBuys.slice(0, 3).map(s => `${s.name}(${s.code})`).join('、') || '官方籌碼明細暫未取得，請勿編造'}）${isNotStabilized ? '——務必加註「大盤未止跌，僅列觀察清單、嚴禁追價」' : '，點出內資鎖碼保護傘'}。
 
 ### 5. 今日產業與重點個股重大新聞（限 3 條）
@@ -3171,7 +3176,7 @@ ${industryNewsStr}
 ### 4. 籌碼、融資維持率與匯率風向
 - **三大法人**：合計 ${inst.totalNetTwdBillion >= 0 ? '+' : ''}${inst.totalNetTwdBillion} 億（外資 ${inst.foreignNetTwdBillion >= 0 ? '+' : ''}${inst.foreignNetTwdBillion} 億 / 投信 ${inst.trustNetTwdBillion >= 0 ? '+' : ''}${inst.trustNetTwdBillion} 億 / 自營 ${inst.dealerNetTwdBillion >= 0 ? '+' : ''}${inst.dealerNetTwdBillion} 億）。
 - **融資與維持率**：全市場融資餘額 ${marginData.marginTotalBillion > 0 ? marginData.marginTotalBillion + ' 億' : marginData.marginTotalLots.toLocaleString() + ' 張'}（單日 ${marginData.marginChangeBillion >= 0 ? '+' : ''}${marginData.marginChangeBillion} 億）${marginData.marginMaintenanceRatio !== null ? `；上市維持率 **${marginData.marginMaintenanceRatio}%**（${marginData.marginMaintenanceRatio < 140 ? '逼近 135%~140% 斷頭高風險區' : marginData.marginMaintenanceRatio < 166 ? '低於 166% 警戒線，留意追繳賣壓' : '維持於 166% 安全線之上'}）` : '（持續追蹤 166% 警戒線與 135%~140% 斷頭區）'}。
-- **台幣匯率**：美元兌新台幣 **${twdFx.rate}**（${twdFx.status} ${Math.abs(twdFx.changePct)}%），影響外資權值股提款節奏。
+- **台幣匯率**：美元兌新台幣 **${twdFxPromptText}**，影響外資權值股提款節奏。
 - **投信鎖碼 Top 3**：${trustTop3Names}${isNotStabilized ? '（⚠️ 大盤尚未出量止跌，僅列觀察名單、嚴禁追價）' : '（內資保護傘焦點）'}。
 
 ${fallbackSection5}
@@ -9272,7 +9277,7 @@ async function sendLinePushMessage(text: string): Promise<boolean> {
 function formatMorningBriefingForLine(dateStr: string, markdown: string): string {
   const extractSection = (num: number): string => {
     const regex = new RegExp(
-      `(?:^|\\n)(?:#{1,4}\\s*|\\*\\*\\s*)?${num}[\\.、:\\s][^\\n]*\\n([\\s\\S]*?)(?=\\n(?:#{1,4}\\s*|\\*\\*\\s*)?\\d+[\\.、:\\s]|$)`
+      `(?:^|\\n)#{2,4}\\s*${num}[\\.、:\\s][^\\n]*\\n([\\s\\S]*?)(?=\\n#{2,4}\\s*\\d+[\\.、:\\s]|$)`
     );
     const match = markdown.match(regex);
     if (!match || !match[1]) return '';
@@ -10059,10 +10064,10 @@ async function checkWatchRadarAlertsAndNotify(options?: { force?: boolean }): Pr
 
     const reasons: string[] = [];
 
-    // 1) 回測低接訊號：現價回測至 targetEntryPrice ±1.5% 區間內且當日跌幅 > -2%
+    // 1) 回測低接訊號：現價回測至 targetEntryPrice ±1.5% 區間內、當日跌幅 > -2%，且未開高走低長黑砸盤 (price >= openPrice * 0.985)
     if (item.targetEntryPrice > 0) {
       const distPct = Math.abs(((price - item.targetEntryPrice) / item.targetEntryPrice) * 100);
-      if (distPct <= 1.5 && changePercent > -2.0) {
+      if (distPct <= 1.5 && changePercent > -2.0 && price >= openPrice * 0.985) {
         reasons.push(`回測低接訊號（距目標進場 $${item.targetEntryPrice} 僅 ${distPct.toFixed(2)}%，守穩不破）`);
       }
     }
@@ -10373,6 +10378,9 @@ async function checkTaiexKeyLevelsAndNotify(options?: { force?: boolean }): Prom
   if (sent && !force) {
     for (const a of triggeredAlerts) {
       lineTaiexLevelAlertedToday.add(a.key);
+      if (a.code === 'BREAKOUT_R2') {
+        lineTaiexLevelAlertedToday.add(r1Key);
+      }
     }
   }
   if (sent) {
