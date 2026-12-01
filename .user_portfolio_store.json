@@ -2,17 +2,17 @@
   "initialCapital": 1000000,
   "portfolio": [
     {
-      "id": "3596-1795756191232",
-      "symbol": "3596",
-      "name": "智易",
-      "entryPrice": 137,
+      "id": "2312-1796101632530",
+      "symbol": "2312",
+      "name": "金寶",
+      "entryPrice": 25.15,
       "sharesLots": 1,
       "feeDiscount": 60,
-      "stopLossPrice": 130,
-      "targetPrice": 149.5,
-      "entryDate": "2026-11-27",
-      "strategyType": "momentum",
-      "notes": "【強勢動能】投信觀察名單（10日 +1243張 / 5日法人 -383張），持續追蹤 [ATR% 4.65%]"
+      "stopLossPrice": 24.05,
+      "targetPrice": 31.3,
+      "entryDate": "2026-12-01",
+      "strategyType": "turnaround",
+      "notes": "【個股健檢】電子工業"
     }
   ],
   "tradeHistory": [
@@ -177,5 +177,28 @@
       "notes": "波段達標停利落袋"
     }
   ],
-  "watchRadarList": []
+  "watchRadarList": [
+    {
+      "symbol": "2301",
+      "name": "光寶科",
+      "strategyType": "momentum",
+      "targetEntryPrice": 209,
+      "stopLossPrice": 204.3,
+      "addedAt": "2026-12-01T07:06:06.410Z",
+      "note": "投信觀察名單（10日 +18761張 / 5日法人 +6418張），列入明日盤後持續觀察池 [ATR% 8.2%]",
+      "targetPrice": 249,
+      "volumeAvg5d": 22418
+    },
+    {
+      "symbol": "2618",
+      "name": "長榮航",
+      "strategyType": "momentum",
+      "targetEntryPrice": 47,
+      "stopLossPrice": 47,
+      "addedAt": "2026-12-01T07:05:56.820Z",
+      "note": "投信籌碼達標（10日+14828張），等待紅K放量突破 ≥1.3x 確認攻擊 [⚡ 短線 3~5 天]",
+      "targetPrice": 50,
+      "volumeAvg5d": 57383
+    }
+  ]
 }
