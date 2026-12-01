@@ -24,8 +24,9 @@ interface StockStrategyAuditModalProps {
   isOpen: boolean;
   onClose: () => void;
   onOpenStockDetail?: (symbol: string) => void;
-  onAddToPortfolio?: (symbol: string) => Promise<boolean> | void;
+  onAddToPortfolio?: (symbol: string, auditData?: StrategyAuditResponse | null) => Promise<boolean> | void;
   isInPortfolio?: boolean;
+  portfolioSymbols?: string[];
 }
 
 const SAMPLE_CHIPS = [
@@ -44,13 +45,13 @@ export function StockStrategyAuditModal({
   onOpenStockDetail,
   onAddToPortfolio,
   isInPortfolio = false,
+  portfolioSymbols = [],
 }: StockStrategyAuditModalProps) {
   const [activeCode, setActiveCode] = useState<string>(symbol || '');
   const [searchInput, setSearchInput] = useState<string>(symbol || '');
   const [data, setData] = useState<StrategyAuditResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [addedSuccess, setAddedSuccess] = useState(false);
 
   const inputRef = useRef<HTMLInputElement>(null);
 
@@ -60,7 +61,6 @@ export function StockStrategyAuditModal({
       const code = (symbol || '').trim();
       setActiveCode(code);
       setSearchInput(code);
-      setAddedSuccess(false);
       setError(null);
 
       // Auto focus search input
@@ -86,7 +86,6 @@ export function StockStrategyAuditModal({
     if (!clean) return;
     setLoading(true);
     setError(null);
-    setAddedSuccess(false);
 
     fetch(`/api/stocks/${encodeURIComponent(clean)}/strategy-audit`)
       .then(async (res) => {
@@ -126,12 +125,15 @@ export function StockStrategyAuditModal({
   if (!isOpen) return null;
 
   const currentSymbolForAdd = data?.symbol || activeCode;
+  const isCurrentInPortfolio = Boolean(
+    currentSymbolForAdd &&
+      (portfolioSymbols.includes(currentSymbolForAdd) || (isInPortfolio && currentSymbolForAdd === symbol))
+  );
 
   const handleAdd = async () => {
-    if (!currentSymbolForAdd || isInPortfolio || addedSuccess) return;
+    if (!currentSymbolForAdd || isCurrentInPortfolio) return;
     if (onAddToPortfolio) {
-      await onAddToPortfolio(currentSymbolForAdd);
-      setAddedSuccess(true);
+      await onAddToPortfolio(currentSymbolForAdd, data);
     }
   };
 
@@ -551,14 +553,14 @@ export function StockStrategyAuditModal({
             {onAddToPortfolio && currentSymbolForAdd && (
               <button
                 onClick={handleAdd}
-                disabled={isInPortfolio || addedSuccess}
+                disabled={isCurrentInPortfolio}
                 className={`px-4 py-2.5 rounded-xl text-xs font-bold flex items-center gap-1.5 transition cursor-pointer disabled:opacity-60 ${
-                  isInPortfolio || addedSuccess
+                  isCurrentInPortfolio
                     ? 'bg-emerald-600/20 border border-emerald-500/40 text-emerald-300'
                     : 'bg-rose-600 hover:bg-rose-500 text-white shadow-md shadow-rose-900/40 active:scale-95'
                 }`}
               >
-                {isInPortfolio || addedSuccess ? (
+                {isCurrentInPortfolio ? (
                   <>
                     <Check className="w-4 h-4" />
                     <span>已在自選清單</span>

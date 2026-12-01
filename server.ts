@@ -2894,9 +2894,9 @@ async function generateGeminiDeepMorningBriefing(force: boolean = false): Promis
     ? '⚠️【風控前提】大盤跌破月線 20MA 且 5MA 下彎（偏空煞車狀態），操作以防守減碼或極輕倉（15%～25%）為主，嚴禁追高。'
     : '🟢【多頭環境】加權守穩月線 20MA 之上，依量價結構決定加碼或逢回承接節奏。';
 
-  const prompt = `你是一位擁有 20 年實戰經驗的機構量化操盤手。你的風格是「極度精簡、一句入魂、全為實戰解讀」，**嚴禁冗長數據複述與官腔廢話**，讓投資人在 **1 分鐘內讀完** 就知道今天為什麼漲跌、反彈該逃還是該買、以及開盤前 30 分鐘怎麼做！
+  const prompt = `你是一位擁有 20 年實戰經驗的機構量化操盤手。你的風格是「極度精簡、一句入魂、全為實戰解讀」，**嚴禁冗長數據複述與官腔廢話**，讓投資人在 **1 分鐘內讀完** 就知道今天為什麼漲跌、反彈該逃還是該買、有哪些產業評等催化、以及開盤前 30 分鐘怎麼做！
 
-請根據以下【100% 真實即時市場大數據與新聞】，撰寫今日（${todayTaipeiDate} ${todayWeekday}）09:00 現貨開盤前的【每日操盤早報（5 大實戰精簡版）】。
+請根據以下【100% 真實即時市場大數據與新聞】，撰寫今日（${todayTaipeiDate} ${todayWeekday}）09:00 現貨開盤前的【每日操盤早報（6 大實戰精簡版）】。
 ${marketGateSummary}
 
 ═════════════════════════════════════════════════════════════════
@@ -2931,14 +2931,14 @@ ${topForeignStr}
 ${industryNewsStr}
 
 ═════════════════════════════════════════════════════════════════
-【強制格式要求】：嚴格依照以下 5 大實戰模組輸出 Markdown（總字數精煉於 900~1,300 字，1 分鐘可讀完），嚴禁變更編號標題或增加多餘章節！
+【強制格式要求】：嚴格依照以下 6 大實戰模組輸出 Markdown（總字數精煉於 1,000~1,500 字，精簡不囉嗦），嚴禁變更編號標題或增加多餘章節！
 ═════════════════════════════════════════════════════════════════
 
-# 🎯 今日操盤早報（5 大實戰精華）
+# 🎯 今日操盤早報（6 大實戰精華）
 
 ### 1. 今日盤勢一句話定調與漲跌原因
 - 第一行直接給出「一句話定調」（例：【空頭弱彈逃命格局】或【多頭量增攻擊格局】）。
-- 用 2~3 點精簡條列拆解今日真正漲跌驅動源：昨夜費半 / TSM ADR 傳導、08:45 台指期正逆價差（${basisText}）、外資期現貨方向與融資追繳壓力（若近 24h 新聞有重大催化則順帶融入，不另開冗長新聞章節）。
+- 用 2~3 點精簡條列拆解今日真正漲跌驅動源：昨夜費半 / TSM ADR 傳導、08:45 台指期正逆價差（${basisText}）、外資期現貨方向與融資追繳壓力。
 
 ### 2. 量價結構與反彈性質判別（最重要）
 - 運用實戰量價鐵律診斷目前結構：
@@ -2958,9 +2958,13 @@ ${industryNewsStr}
 - 一行看懂三大法人合計（${inst.totalNetTwdBillion >= 0 ? '+' : ''}${inst.totalNetTwdBillion} 億；外資 vs 投信對作或同步）。
 - 明確列出大盤融資餘額、單日消長與 **上市大盤融資維持率（${marginData.marginMaintenanceRatio !== null ? marginData.marginMaintenanceRatio + '%' : '聯網補查最新%'}）**，判讀與 166% 警戒線／135%~140% 斷頭線距離。
 - 台幣匯率（**${twdFx.rate}**，${twdFx.status} ${Math.abs(twdFx.changePct)}%）對外資提款／回補的實戰解讀。
-- 點名投信買超前 3 檔焦點股（${topPicks.topTrustBuys.slice(0, 3).map(s => `${s.name}(${s.code})`).join('、') || '投信鎖碼前 3 檔'}）${isNotStabilized ? '——務必加註「大盤未止跌，僅列觀察清單、嚴禁追價」' : '，點出內資鎖碼保護傘'}。
+- 點名投信買超前 3 檔焦點股（${topPicks.topTrustBuys.slice(0, 3).map(s => `${s.name}(${s.code})`).join('、') || '官方籌碼明細暫未取得，請勿編造'}）${isNotStabilized ? '——務必加註「大盤未止跌，僅列觀察清單、嚴禁追價」' : '，點出內資鎖碼保護傘'}。
 
-### 5. 今日盤中實戰作戰 SOP & 未來一週關鍵事件
+### 5. 今日產業重大訊息與外資最新評等（限 3 條）
+- 嚴格依據上述過去 24 小時抓取的真實新聞與 Google Search 即時聯網查證結果，精選最影響今日族群強弱的 **3 條產業重大訊息或外資最新評等變動**（嚴禁憑空捏造假報告）。
+- 每條嚴格限 **1~2 句精簡文字**，開頭必須明確標註 **\`【偏多催化】\`** 或 **\`【利空調節】\`** 並點出受影響族群。
+
+### 6. 今日盤中實戰作戰 SOP & 未來一週關鍵事件
 - **建議總倉位**：明確寫出單一明確區間（${isNotStabilized ? '大盤未出量止跌，請建議 0% 空手觀望或 <=10% 極輕倉防守' : '例如 40%~55%'}）。
 - **開盤前 30 分鐘作戰紀律**：明確分兩條寫清楚「什麼條件逢彈減碼／空手」與「什麼條件才可低接／進場」。
 - **未來一週關鍵事件（限 2~3 條，必核真實日期）**：格式 📅【MM/DD (週X)】事件（美東與台灣對應日期）：一句影響。必含台指期結算（${txSettlement.label}）與近期真實重要總經／重量級法說財報，嚴禁編造過去日期或臆測已過時資訊。
@@ -3013,7 +3017,7 @@ ${industryNewsStr}
   }
 
   if (!generatedMarkdown) {
-    // 實戰 5 大模組量化定稿備援
+    // 實戰 6 大模組量化定稿備援
     const headlineTone = isNotStabilized
       ? '【空頭未止跌格局｜大盤尚未出量止跌，空手觀望】'
       : isBearBrake
@@ -3032,9 +3036,21 @@ ${industryNewsStr}
 
     const trustTop3Names =
       topPicks.topTrustBuys.slice(0, 3).map((s) => `${s.name}(${s.code}) +${s.lots.toLocaleString()}張`).join('、') ||
-      '投信買超前 3 檔觀察標的';
+      '（官方籌碼明細暫未取得）';
 
-    generatedMarkdown = `# 🎯 今日操盤早報（5 大實戰精華）
+    const fallbackIndustryTop3 =
+      industryNews.length > 0
+        ? industryNews
+            .slice(0, 3)
+            .map((n) => {
+              const isNeg = /下修|調降|衰退|利空|砍單|跌破|重挫|虧損|警示/.test(n);
+              const tag = isNeg ? '【利空調節】' : '【偏多催化】';
+              return `- **${tag}** ${n}（觀察早盤資金流向與對應族群連動）。`;
+            })
+            .join('\n')
+        : '- （過去 24 小時重大產業新聞與外資最新評等暫未取得，開盤以權值與法人籌碼流向為準）。';
+
+    generatedMarkdown = `# 🎯 今日操盤早報（6 大實戰精華）
 
 ### 1. 今日盤勢一句話定調與漲跌原因
 - **今日定調**：${headlineTone}
@@ -3056,7 +3072,10 @@ ${industryNewsStr}
 - **台幣匯率**：美元兌新台幣 **${twdFx.rate}**（${twdFx.status} ${Math.abs(twdFx.changePct)}%），影響外資權值股提款節奏。
 - **投信鎖碼 Top 3**：${trustTop3Names}${isNotStabilized ? '（⚠️ 大盤尚未出量止跌，僅列觀察名單、嚴禁追價）' : '（內資保護傘焦點）'}。
 
-### 5. 今日盤中實戰作戰 SOP & 未來一週關鍵事件
+### 5. 今日產業重大訊息與外資最新評等（限 3 條）
+${fallbackIndustryTop3}
+
+### 6. 今日盤中實戰作戰 SOP & 未來一週關鍵事件
 - **建議總倉位**：${suggestedPos}。
 - **開盤 30 分鐘執行紀律**：
   * **逢彈減碼／空手條件**：${isNotStabilized ? '大盤尚未出量站回 5MA 前一律空手觀望，既有持股反彈無量即分批減碼降風險。' : `開高逼近壓力 ${resistance1} 點且預估量低於 5 日均量時不追價，獲利股分批入袋。`}
@@ -4777,9 +4796,9 @@ async function scanAllMarketTrustBuys(marketRegime?: MarketRegime): Promise<Scan
       const weeklyLow = Math.min(...histCloses.slice(-5), curClose);
       const bias20ma = ma20 > 0 ? Number((((curClose - ma20) / ma20) * 100).toFixed(2)) : 0;
 
-      // 位階估算
-      const yearHigh = Math.max(...(klines.highs || histCloses), curClose);
-      const yearLow = Math.min(...(klines.lows || histCloses), curClose);
+      // 位階估算（統一四捨五入至小數第 2 位避免浮點殘留）
+      const yearHigh = Number(Math.max(...(klines.highs || histCloses), curClose).toFixed(2));
+      const yearLow = Number(Math.min(...(klines.lows || histCloses), curClose).toFixed(2));
       const range = yearHigh - yearLow;
       const positionPct = range > 0 ? Number((((curClose - yearLow) / range) * 100).toFixed(1)) : 50;
 
@@ -5504,7 +5523,8 @@ function calculateTurnaroundEntryTactic(params: {
       suggestedEntryPrice: Number(params.price.toFixed(1)),
       entryActionNote: '雖處 20MA 下方，但今日已止跌且有法人逆勢承接，可 1/3 倉位試單並嚴守近低停損。',
       stopLossPrice: params.trailingStopPrice,
-      targetPrice: Number(Math.max(params.ma20, params.price * 1.15).toFixed(1)),
+      // v3.7.2：第一目標反壓 (20MA) 統一直接採用即時 ma20，與卡片上方 20MA 100% 一致
+      targetPrice: Number(params.ma20.toFixed(1)),
     };
   }
 
@@ -5567,8 +5587,8 @@ async function scanTurnaroundFallback(todayTaipeiDate: string, isIntraday: boole
             const openPrice = Number((opens[opens.length - 1] || curPrice).toFixed(2));
             const todayLow = Number((lows[lows.length - 1] || curPrice).toFixed(2));
             const prevClose = Number((closes[closes.length - 2] || curPrice).toFixed(2));
-            const yearHigh = Math.max(...highs, curPrice);
-            const yearLow = Math.min(...lows, curPrice);
+            const yearHigh = Number(Math.max(...highs, curPrice).toFixed(2));
+            const yearLow = Number(Math.min(...lows, curPrice).toFixed(2));
             const range = yearHigh - yearLow;
             const positionPct = range > 0 ? Number((((curPrice - yearLow) / range) * 100).toFixed(1)) : 50;
             const ma5 = Number((closes.slice(-5).reduce((a, b) => a + b, 0) / 5).toFixed(2));
@@ -6052,8 +6072,8 @@ async function scanTurnaroundStocks(): Promise<TurnaroundStockItem[]> {
       }
 
       const { atr20, atrPct } = calculateATR20Pct(cached.closes, cached.highs, cached.lows, curPrice);
-      const yearHigh = Math.max(...cached.highs, curPrice);
-      const yearLow = Math.min(...cached.lows, curPrice);
+      const yearHigh = Number(Math.max(...cached.highs, curPrice).toFixed(2));
+      const yearLow = Number(Math.min(...cached.lows, curPrice).toFixed(2));
       const range = yearHigh - yearLow;
       const positionPct = range > 0 ? Number((((curPrice - yearLow) / range) * 100).toFixed(1)) : 50;
       const isLowBase = positionPct <= 35.0;
@@ -8594,9 +8614,9 @@ app.get('/api/stocks/:symbol/strategy-audit', async (req: Request, res: Response
       : volumeLots > 0 ? volumeLots : 1000;
     const volumeRatio = volumeAvg5d > 0 ? Number((volumeLots / volumeAvg5d).toFixed(2)) : 1.0;
 
-    // 一年高低點與位階
-    const yearHigh = histHighs.length > 0 ? Math.max(...histHighs, curPrice) : curPrice;
-    const yearLow = histLows.length > 0 ? Math.min(...histLows, curPrice) : curPrice;
+    // 一年高低點與位階（統一四捨五入至小數第 2 位避免浮點殘留）
+    const yearHigh = Number((histHighs.length > 0 ? Math.max(...histHighs, curPrice) : curPrice).toFixed(2));
+    const yearLow = Number((histLows.length > 0 ? Math.min(...histLows, curPrice) : curPrice).toFixed(2));
     const range = yearHigh - yearLow;
     const positionPct = range > 0 ? Number((((curPrice - yearLow) / range) * 100).toFixed(1)) : 50;
 
@@ -8945,8 +8965,8 @@ async function sendLinePushMessage(text: string): Promise<boolean> {
 }
 
 /**
- * v3.7.0：從 5 大實戰模組早報 Markdown 擷取完整濃縮 5 大實戰模組精華版供 LINE 推播
- * 控制在 ~1,800 ~ 2,200 字內（手機 1 分鐘讀完，遠低於 LINE 5,000 字上限）
+ * v3.7.2：從 6 大實戰模組早報 Markdown 擷取完整濃縮 6 大實戰模組精華版供 LINE 推播
+ * 納入第 5 模組「今日產業重大訊息與外資最新評等（限 3 條）」，總字數控制在 2,300 字內
  */
 function formatMorningBriefingForLine(dateStr: string, markdown: string): string {
   const extractSection = (num: number): string => {
@@ -8984,11 +9004,12 @@ function formatMorningBriefingForLine(dateStr: string, markdown: string): string
   };
 
   const sectionSpecs: Array<{ num: number; label: string; maxLen: number }> = [
-    { num: 1, label: '1️⃣【盤勢一句話定調與漲跌原因】', maxLen: 340 },
-    { num: 2, label: '2️⃣【量價結構與反彈性質判別】', maxLen: 420 },
-    { num: 3, label: '3️⃣【大盤關鍵點位（極簡版）】', maxLen: 320 },
-    { num: 4, label: '4️⃣【籌碼・融資維持率與匯率風向】', maxLen: 400 },
-    { num: 5, label: '5️⃣【盤中作戰 SOP & 本週關鍵事件】', maxLen: 440 },
+    { num: 1, label: '1️⃣【盤勢一句話定調與漲跌原因】', maxLen: 280 },
+    { num: 2, label: '2️⃣【量價結構與反彈性質判別】', maxLen: 350 },
+    { num: 3, label: '3️⃣【大盤關鍵點位（極簡版）】', maxLen: 260 },
+    { num: 4, label: '4️⃣【籌碼・融資維持率與匯率風向】', maxLen: 330 },
+    { num: 5, label: '5️⃣【產業重大訊息與外資評等 (Top 3)】', maxLen: 360 },
+    { num: 6, label: '6️⃣【盤中作戰 SOP & 本週關鍵事件】', maxLen: 380 },
   ];
 
   const blocks: string[] = [];
@@ -9004,17 +9025,17 @@ function formatMorningBriefingForLine(dateStr: string, markdown: string): string
 
   const footer = `🔗 完整報告與量化選股雷達：\n${SITE_PUBLIC_URL}`;
   if (blocks.length > 0) {
-    const header = `📅 ${dateStr} 台股早盤 5 大實戰精華`;
+    const header = `📅 ${dateStr} 台股早盤 6 大實戰精華`;
     let combined = `${header}\n\n${blocks.join('\n\n')}`;
-    const maxBodyLen = 2250 - footer.length - 4;
+    const maxBodyLen = 2300 - footer.length - 4;
     if (combined.length > maxBodyLen) {
       combined = combined.slice(0, maxBodyLen).replace(/\n[^\n]*$/, '') + '\n…';
     }
     return `${combined}\n\n${footer}`;
   }
 
-  const fallbackSummary = markdown.replace(/\*\*/g, '').replace(/^#+\s*/gm, '').trim().slice(0, 1900);
-  return `📅 ${dateStr} 台股早盤 5 大實戰精華\n\n${fallbackSummary}\n\n${footer}`;
+  const fallbackSummary = markdown.replace(/\*\*/g, '').replace(/^#+\s*/gm, '').trim().slice(0, 1950);
+  return `📅 ${dateStr} 台股早盤 6 大實戰精華\n\n${fallbackSummary}\n\n${footer}`;
 }
 
 /**
@@ -9586,7 +9607,7 @@ function setupQuantCronSchedulers() {
     }
   );
 
-  console.log('[Cron] ✅ Quant scheduled jobs registered for 09:00 (Market 5-Module + LINE), 09:30/10:30/12:00 (Screener Breakout + LINE), */5 09:00-13:35 (Portfolio Alert), and 21:30 (Watchlist + LINE) Asia/Taipei.');
+  console.log('[Cron] ✅ Quant scheduled jobs registered for 09:00 (Market 6-Module + LINE), 09:30/10:30/12:00 (Screener Breakout + LINE), */5 09:00-13:35 (Portfolio Alert), and 21:30 (Watchlist + LINE) Asia/Taipei.');
 }
 
 // Start Server and Mount Vite

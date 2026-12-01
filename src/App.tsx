@@ -13,6 +13,7 @@ import {
   WatchlistStockDiagnostic,
   EntryTactic,
   BuyRatingBreakdown,
+  StrategyAuditResponse,
 } from './types/stock';
 import {
   fetchMarketOverview,
@@ -65,7 +66,30 @@ import {
   Zap,
   Ban,
   ShieldCheck,
+  X,
 } from 'lucide-react';
+
+const formatPriceCompact = (v?: number) =>
+  v !== undefined && !isNaN(v) ? Number(v.toFixed(2)).toString() : '—';
+
+interface PendingPortfolioDraft {
+  symbol: string;
+  name: string;
+  currentPrice: number;
+  suggestedEntryPrice: number;
+  stopLossPrice: number;
+  targetPrice: number;
+  strategyType: 'momentum' | 'turnaround';
+  defaultNotes: string;
+  ma5?: number;
+  ma10?: number;
+  ma20?: number;
+  trustNetBuyDays?: number;
+  trustNetBuyLots?: number;
+  change?: number;
+  changePercent?: number;
+  updateTime?: string;
+}
 
 // 核心供應鏈白名單代號字典（確保產業快篩 100% 精準命中）
 const AI_HARDWARE_SYMBOLS = new Set([
@@ -313,6 +337,15 @@ export default function App() {
     }
     return [];
   });
+
+  // 「建立自選持股確認」開倉小視窗狀態
+  const [pendingAddDraft, setPendingAddDraft] = useState<PendingPortfolioDraft | null>(null);
+  const [addDialogEntryPrice, setAddDialogEntryPrice] = useState<number>(0);
+  const [addDialogLots, setAddDialogLots] = useState<number>(1);
+  const [addDialogFeeDiscount, setAddDialogFeeDiscount] = useState<number>(60);
+  const [addDialogStopLoss, setAddDialogStopLoss] = useState<number>(0);
+  const [addDialogTargetPrice, setAddDialogTargetPrice] = useState<number>(0);
+  const [addDialogNotes, setAddDialogNotes] = useState<string>('');
 
   // 操盤手已平倉歷史戰績交易日記 (Trade Diary)
   const [tradeHistory, setTradeHistory] = useState<TradeRecordItem[]>(() => {
@@ -756,70 +789,242 @@ export default function App() {
     setIsRefreshing(false);
   };
 
-  // Add / Remove from Portfolio (Momentum)
-  const handleToggleMomentumPortfolio = (stock: ScreenerStockItem) => {
-    setPortfolio((prev) => {
-      const exists = prev.some((p) => p.symbol === stock.symbol);
-      let next: PortfolioStockItem[];
-      if (exists) {
-        next = prev.filter((p) => p.symbol !== stock.symbol);
-      } else {
-        const newItem: PortfolioStockItem = {
-          id: `${stock.symbol}-${Date.now()}`,
-          symbol: stock.symbol,
-          name: stock.name,
-          entryPrice: stock.suggestedEntryPrice || stock.price,
-          sharesLots: 1, // 預設 1 張
-          stopLossPrice: stock.stopLossPrice,
-          targetPrice: stock.targetPrice,
-          entryDate: new Date().toISOString().split('T')[0],
-          notes: `【強勢動能】${stock.actionNote}`,
-          strategyType: 'momentum',
-          ma5: stock.ma5,
-          ma10: stock.ma10,
-          ma20: stock.ma20,
-          trustNetBuyDays: stock.consecutiveTrustDays,
-          trustNetBuyLots: stock.trustNetLots,
-        };
-        next = [newItem, ...prev];
+  // 取得使用者預設手續費折數（優先沿用現有持股設定或 localStorage，預設 60 折）
+  const getDefaultFeeDiscount = useCallback((): number => {
+    const existingDiscount = portfolio.find(
+      (p) => typeof p.feeDiscount === 'number' && !isNaN(p.feeDiscount) && p.feeDiscount > 0
+    )?.feeDiscount;
+    if (existingDiscount) return existingDiscount;
+    try {
+      const saved = localStorage.getItem('tw_swing_fee_discount');
+      if (saved) {
+        const parsed = parseFloat(saved);
+        if (!isNaN(parsed) && parsed >= 10 && parsed <= 100) return parsed;
       }
+    } catch {}
+    return 60;
+  }, [portfolio]);
+
+  // 開啟「建立自選持股確認」小視窗
+  const openAddPortfolioDialog = useCallback(
+    (draft: PendingPortfolioDraft) => {
+      const safePrice = draft.currentPrice > 0 ? Number(draft.currentPrice.toFixed(2)) : 0;
+      const safeStop =
+        draft.stopLossPrice > 0
+          ? Number(draft.stopLossPrice.toFixed(2))
+          : Number((safePrice * 0.93).toFixed(2));
+      const safeTarget =
+        draft.targetPrice > 0
+          ? Number(draft.targetPrice.toFixed(2))
+          : Number((safePrice * 1.2).toFixed(2));
+
+      setPendingAddDraft(draft);
+      setAddDialogEntryPrice(safePrice);
+      setAddDialogLots(1);
+      setAddDialogFeeDiscount(getDefaultFeeDiscount());
+      setAddDialogStopLoss(safeStop);
+      setAddDialogTargetPrice(safeTarget);
+      setAddDialogNotes('');
+    },
+    [getDefaultFeeDiscount]
+  );
+
+  // 確認加入自選並同步至 Supabase
+  const handleConfirmAddPortfolio = () => {
+    if (!pendingAddDraft) return;
+    if (!addDialogEntryPrice || addDialogEntryPrice <= 0 || addDialogLots < 1) return;
+
+    const feeDiscount = Math.min(100, Math.max(10, Number(addDialogFeeDiscount) || 60));
+    const entryPrice = Number(addDialogEntryPrice.toFixed(2));
+    const sharesLots = Math.max(1, Math.floor(addDialogLots));
+    const stopLossPrice =
+      addDialogStopLoss > 0 ? Number(addDialogStopLoss.toFixed(2)) : pendingAddDraft.stopLossPrice;
+    const targetPrice =
+      addDialogTargetPrice > 0
+        ? Number(addDialogTargetPrice.toFixed(2))
+        : pendingAddDraft.targetPrice;
+
+    const newItem: PortfolioStockItem = {
+      id: `${pendingAddDraft.symbol}-${Date.now()}`,
+      symbol: pendingAddDraft.symbol,
+      name: pendingAddDraft.name,
+      entryPrice,
+      currentPrice: pendingAddDraft.currentPrice,
+      change: pendingAddDraft.change,
+      changePercent: pendingAddDraft.changePercent,
+      updateTime: pendingAddDraft.updateTime,
+      sharesLots,
+      feeDiscount,
+      stopLossPrice,
+      targetPrice,
+      entryDate: new Date().toISOString().split('T')[0],
+      notes: addDialogNotes.trim() || pendingAddDraft.defaultNotes,
+      strategyType: pendingAddDraft.strategyType,
+      ma5: pendingAddDraft.ma5,
+      ma10: pendingAddDraft.ma10,
+      ma20: pendingAddDraft.ma20,
+      trustNetBuyDays: pendingAddDraft.trustNetBuyDays,
+      trustNetBuyLots: pendingAddDraft.trustNetBuyLots,
+    };
+
+    try {
+      localStorage.setItem('tw_swing_fee_discount', String(feeDiscount));
+    } catch {}
+
+    setPortfolio((prev) => {
+      const next = [newItem, ...prev.filter((p) => p.symbol !== pendingAddDraft.symbol)];
       try {
         localStorage.setItem('tw_swing_portfolio', JSON.stringify(next));
       } catch {}
       syncUserPortfolioToServer(next, initialCapital);
       return next;
+    });
+
+    setPendingAddDraft(null);
+  };
+
+  // Add / Remove from Portfolio (Momentum) — 加入時先彈出開倉確認視窗
+  const handleToggleMomentumPortfolio = (stock: ScreenerStockItem) => {
+    const exists = portfolio.some((p) => p.symbol === stock.symbol);
+    if (exists) {
+      setPortfolio((prev) => {
+        const next = prev.filter((p) => p.symbol !== stock.symbol);
+        try {
+          localStorage.setItem('tw_swing_portfolio', JSON.stringify(next));
+        } catch {}
+        syncUserPortfolioToServer(next, initialCapital);
+        return next;
+      });
+      return;
+    }
+
+    const suggestedStop =
+      stock.trailingStopPrice && stock.trailingStopPrice > 0
+        ? stock.trailingStopPrice
+        : stock.stopLossPrice;
+
+    openAddPortfolioDialog({
+      symbol: stock.symbol,
+      name: stock.name,
+      currentPrice: stock.price,
+      suggestedEntryPrice: stock.suggestedEntryPrice || stock.price,
+      stopLossPrice: suggestedStop,
+      targetPrice: stock.targetPrice,
+      strategyType: 'momentum',
+      defaultNotes: `【強勢動能】${stock.actionNote}`,
+      ma5: stock.ma5,
+      ma10: stock.ma10,
+      ma20: stock.ma20,
+      trustNetBuyDays: stock.consecutiveTrustDays,
+      trustNetBuyLots: stock.trustNetLots,
+      change: stock.change,
+      changePercent: stock.changePercent,
     });
   };
 
-  // Add / Remove from Portfolio (Turnaround)
+  // Add / Remove from Portfolio (Turnaround) — 加入時先彈出開倉確認視窗
   const handleToggleTurnaroundPortfolio = (stock: TurnaroundStockItem) => {
-    setPortfolio((prev) => {
-      const exists = prev.some((p) => p.symbol === stock.symbol);
-      let next: PortfolioStockItem[];
-      if (exists) {
-        next = prev.filter((p) => p.symbol !== stock.symbol);
-      } else {
-        const targetPrice = Number((stock.price * 1.35).toFixed(1)); // 35% 轉型爆發目標
-        const newItem: PortfolioStockItem = {
-          id: `${stock.symbol}-${Date.now()}`,
-          symbol: stock.symbol,
-          name: stock.name,
-          entryPrice: stock.price,
-          sharesLots: 1,
-          stopLossPrice: stock.stopLossPrice,
-          targetPrice,
-          entryDate: new Date().toISOString().split('T')[0],
-          notes: `【價值轉型】${stock.positionLabel}，${stock.catalyst}`,
-          strategyType: 'turnaround',
-        };
-        next = [newItem, ...prev];
-      }
-      try {
-        localStorage.setItem('tw_swing_portfolio', JSON.stringify(next));
-      } catch {}
-      syncUserPortfolioToServer(next, initialCapital);
-      return next;
+    const exists = portfolio.some((p) => p.symbol === stock.symbol);
+    if (exists) {
+      setPortfolio((prev) => {
+        const next = prev.filter((p) => p.symbol !== stock.symbol);
+        try {
+          localStorage.setItem('tw_swing_portfolio', JSON.stringify(next));
+        } catch {}
+        syncUserPortfolioToServer(next, initialCapital);
+        return next;
+      });
+      return;
+    }
+
+    const isLeftOrWatch =
+      stock.turnaroundTier === 'LEFT_PROBE' || stock.turnaroundTier === 'WATCH_POOL';
+    const resolvedTarget =
+      isLeftOrWatch && stock.ma20 !== undefined
+        ? Number(stock.ma20.toFixed(1))
+        : stock.targetPrice ?? Number((stock.price * 1.35).toFixed(1));
+    const resolvedStop =
+      stock.trailingStopPrice && stock.trailingStopPrice > 0
+        ? stock.trailingStopPrice
+        : stock.stopLossPrice;
+
+    openAddPortfolioDialog({
+      symbol: stock.symbol,
+      name: stock.name,
+      currentPrice: stock.price,
+      suggestedEntryPrice: stock.suggestedEntryPrice || stock.price,
+      stopLossPrice: resolvedStop,
+      targetPrice: resolvedTarget,
+      strategyType: 'turnaround',
+      defaultNotes: `【價值轉型】${stock.positionLabel}，${stock.catalyst}`,
+      ma5: stock.ma5,
+      ma20: stock.ma20,
+      change: stock.change,
+      changePercent: stock.changePercent,
     });
+  };
+
+  // 從「個股量化健檢」開啟開倉確認小視窗
+  const handleOpenAddPortfolioFromAudit = async (
+    symbol: string,
+    auditData?: StrategyAuditResponse | null
+  ): Promise<boolean> => {
+    try {
+      if (auditData && auditData.price > 0) {
+        const isTurnaround =
+          Boolean(auditData.turnaround?.isMatched) && !auditData.momentum?.isMatched;
+        const hardStop =
+          auditData.ma20 > 0 && auditData.price >= auditData.ma20
+            ? Number(Math.max(auditData.ma20 * 0.97, auditData.price * 0.92).toFixed(2))
+            : Number((auditData.price * 0.93).toFixed(2));
+        const target = isTurnaround
+          ? auditData.ma20 > auditData.price
+            ? Number(auditData.ma20.toFixed(1))
+            : Number((auditData.price * 1.25).toFixed(1))
+          : Number((auditData.price * 1.2).toFixed(1));
+
+        openAddPortfolioDialog({
+          symbol: auditData.symbol,
+          name: auditData.name || `股票${auditData.symbol}`,
+          currentPrice: auditData.price,
+          suggestedEntryPrice: auditData.price,
+          stopLossPrice: hardStop,
+          targetPrice: target,
+          strategyType: isTurnaround ? 'turnaround' : 'momentum',
+          defaultNotes: `【個股健檢】${auditData.industryTheme || '量化觀察標的'}`,
+          ma5: auditData.ma5,
+          ma10: auditData.ma10,
+          ma20: auditData.ma20,
+          change: auditData.change,
+          changePercent: auditData.changePercent,
+          updateTime: auditData.updateTime,
+        });
+        return true;
+      }
+
+      const clean = symbol.trim();
+      if (!clean) return false;
+      const quotes = await fetchBatchQuotes([clean]);
+      if (quotes.length === 0 || quotes[0].price <= 0) return false;
+      const q = quotes[0];
+      openAddPortfolioDialog({
+        symbol: q.symbol,
+        name: q.name || `股票${q.symbol}`,
+        currentPrice: q.price,
+        suggestedEntryPrice: q.price,
+        stopLossPrice: Number((q.price * 0.93).toFixed(2)),
+        targetPrice: Number((q.price * 1.2).toFixed(2)),
+        strategyType: 'momentum',
+        defaultNotes: `【個股健檢】${q.industryTheme || '波段觀察標的'}`,
+        change: q.change,
+        changePercent: q.changePercent,
+        updateTime: q.updateTime,
+      });
+      return true;
+    } catch (e) {
+      console.error('Failed to open add portfolio dialog from audit:', e);
+      return false;
+    }
   };
 
   const handleUpdatePortfolioItem = (id: string, updates: Partial<PortfolioStockItem>) => {
@@ -1472,7 +1677,7 @@ export default function App() {
               )}
             </div>
             <span className="text-indigo-400 font-semibold">
-              {stock.positionLabel} (年低 ${stock.yearLow} ~ 年高 ${stock.yearHigh})
+              {stock.positionLabel} (年低 ${formatPriceCompact(stock.yearLow)} ~ 年高 ${formatPriceCompact(stock.yearHigh)})
             </span>
           </div>
 
@@ -1510,9 +1715,9 @@ export default function App() {
                   />
                 </div>
                 <div className="flex justify-between text-[10px] text-slate-500 mt-0.5 font-mono">
-                  <span>年低 ${stock.yearLow}</span>
+                  <span>年低 ${formatPriceCompact(stock.yearLow)}</span>
                   <span className="text-indigo-400">35% 低檔閥值</span>
-                  <span>年高 ${stock.yearHigh}</span>
+                  <span>年高 ${formatPriceCompact(stock.yearHigh)}</span>
                 </div>
               </div>
 
@@ -1695,10 +1900,9 @@ export default function App() {
                     <div className="font-extrabold text-base text-purple-300 mt-0.5">
                       $
                       {(
-                        stock.targetPrice ??
-                        (isLeftProbe && stock.ma20
+                        (isLeftProbe || isWatchPool) && stock.ma20 !== undefined
                           ? stock.ma20
-                          : Number((stock.price * 1.35).toFixed(1)))
+                          : stock.targetPrice ?? Number((stock.price * 1.35).toFixed(1))
                       ).toFixed(1)}
                     </div>
                   </div>
@@ -3317,7 +3521,19 @@ export default function App() {
             if (exists) {
               handleRemovePortfolioItemBySymbol(stk.symbol);
             } else {
-              handleAddStockBySymbol(stk.symbol);
+              openAddPortfolioDialog({
+                symbol: stk.symbol,
+                name: stk.name || `股票${stk.symbol}`,
+                currentPrice: stk.price,
+                suggestedEntryPrice: stk.price,
+                stopLossPrice:
+                  stk.stopLossPrice > 0
+                    ? stk.stopLossPrice
+                    : Number((stk.price * 0.93).toFixed(2)),
+                targetPrice: Number((stk.price * 1.2).toFixed(2)),
+                strategyType: 'momentum',
+                defaultNotes: '【主力籌碼觀察】波段追蹤標的',
+              });
             }
           }}
         />
@@ -3332,9 +3548,193 @@ export default function App() {
           isOpen={isAuditModalOpen}
           onClose={handleCloseStrategyAudit}
           onOpenStockDetail={handleOpenStockDetail}
-          onAddToPortfolio={handleAddStockBySymbol}
+          onAddToPortfolio={handleOpenAddPortfolioFromAudit}
           isInPortfolio={auditSymbol ? portfolio.some((p) => p.symbol === auditSymbol) : false}
+          portfolioSymbols={portfolio.map((p) => p.symbol)}
         />
+      )}
+
+      {/* ========================================================================= */}
+      {/* 建立自選持股確認小視窗 (Open Position Confirmation Dialog)                */}
+      {/* ========================================================================= */}
+      {pendingAddDraft && (
+        <div
+          className="fixed inset-0 z-[60] flex items-center justify-center p-4 bg-slate-950/80 backdrop-blur-sm animate-fadeIn"
+          onClick={() => setPendingAddDraft(null)}
+        >
+          <div
+            className="w-full max-w-md rounded-3xl bg-slate-900 border border-indigo-500/40 p-6 shadow-2xl space-y-4 max-h-[92vh] overflow-y-auto"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between pb-3 border-b border-slate-800">
+              <div className="flex items-center gap-2">
+                <Plus className="w-5 h-5 text-indigo-400" />
+                <h3 className="text-base font-bold text-white">建立自選持股確認</h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setPendingAddDraft(null)}
+                className="p-1 rounded-lg text-slate-400 hover:text-white transition cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-3 rounded-2xl bg-slate-950/80 border border-slate-800 space-y-2 text-xs font-mono">
+              <div className="flex items-center justify-between">
+                <span className="text-slate-400">股票標的</span>
+                <span className="text-white font-bold">
+                  {pendingAddDraft.name} ({pendingAddDraft.symbol})
+                </span>
+              </div>
+              <div className="flex items-center justify-between">
+                <span className="text-slate-400">最新即時現價</span>
+                <span className="text-indigo-300 font-bold">
+                  ${pendingAddDraft.currentPrice.toFixed(2)}
+                  {pendingAddDraft.changePercent !== undefined && (
+                    <span
+                      className={`ml-1.5 text-[11px] ${
+                        pendingAddDraft.changePercent >= 0 ? 'text-rose-400' : 'text-emerald-400'
+                      }`}
+                    >
+                      ({pendingAddDraft.changePercent >= 0 ? '+' : ''}
+                      {pendingAddDraft.changePercent.toFixed(2)}%)
+                    </span>
+                  )}
+                </span>
+              </div>
+            </div>
+
+            <div className="space-y-3">
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="text-xs text-slate-400 block mb-1">買進成本價 (TWD)</label>
+                  <input
+                    type="number"
+                    step="0.05"
+                    min="0"
+                    value={addDialogEntryPrice || ''}
+                    onChange={(e) => setAddDialogEntryPrice(parseFloat(e.target.value) || 0)}
+                    className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-white font-mono font-bold focus:border-indigo-500 focus:outline-none"
+                  />
+                </div>
+                <div>
+                  <label className="text-xs text-slate-400 block mb-1">買進張數 (張)</label>
+                  <input
+                    type="number"
+                    step="1"
+                    min="1"
+                    value={addDialogLots}
+                    onChange={(e) =>
+                      setAddDialogLots(Math.max(1, parseInt(e.target.value, 10) || 1))
+                    }
+                    className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-white font-mono font-bold focus:border-indigo-500 focus:outline-none"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-3 gap-2.5">
+                <div>
+                  <label className="text-xs text-slate-400 block mb-1">手續費折數 (折)</label>
+                  <input
+                    type="number"
+                    step="1"
+                    min="10"
+                    max="100"
+                    value={addDialogFeeDiscount}
+                    onChange={(e) =>
+                      setAddDialogFeeDiscount(
+                        Math.min(100, Math.max(10, parseFloat(e.target.value) || 60))
+                      )
+                    }
+                    className="w-full bg-slate-950 border border-slate-700 rounded-xl px-2.5 py-2 text-white font-mono font-bold text-sm focus:border-indigo-500 focus:outline-none"
+                  />
+                </div>
+                <div>
+                  <label className="text-xs text-amber-400/90 block mb-1">停損防守價</label>
+                  <input
+                    type="number"
+                    step="0.05"
+                    min="0"
+                    value={addDialogStopLoss || ''}
+                    onChange={(e) => setAddDialogStopLoss(parseFloat(e.target.value) || 0)}
+                    className="w-full bg-slate-950 border border-amber-800/60 rounded-xl px-2.5 py-2 text-amber-300 font-mono font-bold text-sm focus:border-amber-500 focus:outline-none"
+                  />
+                </div>
+                <div>
+                  <label className="text-xs text-purple-400/90 block mb-1">目標價</label>
+                  <input
+                    type="number"
+                    step="0.05"
+                    min="0"
+                    value={addDialogTargetPrice || ''}
+                    onChange={(e) => setAddDialogTargetPrice(parseFloat(e.target.value) || 0)}
+                    className="w-full bg-slate-950 border border-purple-800/60 rounded-xl px-2.5 py-2 text-purple-300 font-mono font-bold text-sm focus:border-purple-500 focus:outline-none"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="text-xs text-slate-400 block mb-1">建倉備註 (選填)</label>
+                <input
+                  type="text"
+                  value={addDialogNotes}
+                  onChange={(e) => setAddDialogNotes(e.target.value)}
+                  className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white placeholder-slate-500 focus:border-indigo-500 focus:outline-none"
+                  placeholder="例：回測5MA試單 / 突破放量買進（留空自動帶入策略摘要）"
+                />
+              </div>
+
+              {/* 即時試算預估交割扣款金額（含手續費） */}
+              {(() => {
+                const costAmt = Math.max(0, addDialogEntryPrice) * Math.max(1, addDialogLots) * 1000;
+                const safeDiscount = Math.min(100, Math.max(10, addDialogFeeDiscount || 60));
+                const buyFee =
+                  costAmt > 0
+                    ? Math.max(20, Math.round(costAmt * 0.001425 * (safeDiscount / 100)))
+                    : 0;
+                const totalSettlement = costAmt + buyFee;
+
+                return (
+                  <div className="p-3 rounded-xl bg-slate-950 border border-slate-800 text-xs font-mono space-y-1.5">
+                    <div className="flex items-center justify-between text-slate-400">
+                      <span>成交價金 ({addDialogLots} 張)</span>
+                      <span className="text-slate-200">${Math.round(costAmt).toLocaleString()}</span>
+                    </div>
+                    <div className="flex items-center justify-between text-slate-400">
+                      <span>預估買進手續費 ({safeDiscount} 折)</span>
+                      <span className="text-slate-200">${buyFee.toLocaleString()}</span>
+                    </div>
+                    <div className="flex items-center justify-between border-t border-slate-800 pt-1.5">
+                      <span className="text-slate-300 font-semibold">預估交割扣款金額（含手續費）</span>
+                      <span className="text-indigo-400 font-black text-sm">
+                        ${Math.round(totalSettlement).toLocaleString()} TWD
+                      </span>
+                    </div>
+                  </div>
+                );
+              })()}
+            </div>
+
+            <div className="flex items-center justify-end gap-2.5 pt-2">
+              <button
+                type="button"
+                onClick={() => setPendingAddDraft(null)}
+                className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-bold transition cursor-pointer"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                disabled={!addDialogEntryPrice || addDialogEntryPrice <= 0 || addDialogLots < 1}
+                onClick={handleConfirmAddPortfolio}
+                className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 disabled:cursor-not-allowed text-white text-xs font-bold transition cursor-pointer shadow-md"
+              >
+                確認加入自選
+              </button>
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );
