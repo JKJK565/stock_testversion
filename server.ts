@@ -123,6 +123,8 @@ export interface MarketRegime {
   isBullish: boolean;
   taiexPrice: number;
   taiexMa20: number;
+  taiexPrevMa20?: number;
+  isMa20Falling?: boolean;
   taiexMa5?: number;
   taiexPrevMa5?: number;
   taiexChangePct?: number;
@@ -2219,6 +2221,7 @@ async function fetchTaiexKeyLevels(
   prevMa5: number;
   ma10: number;
   ma20: number;
+  prevMa20: number;
   ma60: number;
   prevHigh: number;
   prevLow: number;
@@ -2264,6 +2267,11 @@ async function fetchTaiexKeyLevels(
         : ma5;
     const ma10 = Number((maCloses.slice(-10).reduce((a, b) => a + b, 0) / Math.min(10, maCloses.length)).toFixed(1));
     const ma20 = Number((maCloses.slice(-20).reduce((a, b) => a + b, 0) / Math.min(20, maCloses.length)).toFixed(1));
+    const prev20Slice = maCloses.slice(-21, -1);
+    const prevMa20 =
+      prev20Slice.length > 0
+        ? Number((prev20Slice.reduce((a, b) => a + b, 0) / prev20Slice.length).toFixed(1))
+        : ma20;
     const ma60Slice = maCloses.slice(-60);
     const ma60 = Number((ma60Slice.reduce((a, b) => a + b, 0) / Math.max(1, ma60Slice.length)).toFixed(1));
 
@@ -2356,6 +2364,7 @@ async function fetchTaiexKeyLevels(
       prevMa5,
       ma10,
       ma20,
+      prevMa20,
       ma60,
       prevHigh,
       prevLow,
@@ -2449,6 +2458,7 @@ async function fetchTaiexKeyLevels(
     prevMa5: basePrice,
     ma10: basePrice,
     ma20: basePrice,
+    prevMa20: basePrice,
     ma60: basePrice,
     prevHigh: basePrice,
     prevLow: basePrice,
@@ -2518,12 +2528,17 @@ async function getMarketRegime(taiexInput?: number | MarketIndexItem | null): Pr
   const levels = await fetchTaiexKeyLevels(livePrice, liveTradeValue);
   const taiexPrice = livePrice ?? levels.latestClose;
   const taiexMa20 = levels.ma20;
+  const taiexPrevMa20 = levels.prevMa20;
   const taiexMa5 = levels.ma5;
   const taiexPrevMa5 = levels.prevMa5;
   const taiexChangePct = liveChangePct !== undefined ? liveChangePct : levels.latestChangePct;
   const taiexVolumeRatio5d = levels.volumeRatio5d;
 
-  const isBullish = taiexMa20 > 0 ? taiexPrice >= taiexMa20 : true;
+  // v3.8.2：加入月線 20MA 斜率判別，避免剛站上但月線仍下彎反壓就建議 60%~80% 重倉
+  const isAboveMa20 = taiexMa20 > 0 ? taiexPrice >= taiexMa20 : true;
+  const isMa20Falling = taiexMa20 > 0 && taiexPrevMa20 > 0 ? taiexMa20 < taiexPrevMa20 : false;
+  const isBullish = isAboveMa20 && !isMa20Falling;
+  const isAboveButMa20Falling = isAboveMa20 && isMa20Falling;
   const isBearMarketBrake = taiexMa20 > 0 && taiexPrice < taiexMa20 && taiexMa5 < taiexPrevMa5;
 
   // v3.7.0 出量止跌確認條件：
@@ -2538,29 +2553,33 @@ async function getMarketRegime(taiexInput?: number | MarketIndexItem | null): Pr
   // 空頭架構且缺乏出量止跌跡象（或跌破 20MA/5MA 且重挫 <= -1.2% 殺盤中）=> 不硬選標的，空手觀望
   const isMarketNotStabilized =
     (isBearMarketBrake && !hasStabilizationSignal) ||
-    (!isBullish && taiexPrice < taiexMa5 && taiexChangePct <= -1.2);
+    (!isAboveMa20 && taiexPrice < taiexMa5 && taiexChangePct <= -1.2);
 
   const marketHoldCashMessage = isMarketNotStabilized
     ? '🛑 大盤尚未出量止跌，空手觀望'
     : undefined;
 
   const bearBrakeReason = isMarketNotStabilized
-    ? `大盤尚未出量止跌（加權 ${taiexPrice.toLocaleString()} 點，${taiexChangePct >= 0 ? '+' : ''}${taiexChangePct}%，位處 5MA ${taiexMa5.toLocaleString()} 與 20MA ${taiexMa20.toLocaleString()} 下方），系統不硬選標的，建議空手觀望`
+    ? `大盤尚未出量止跌（加權 ${taiexPrice.toLocaleString()} 點，${taiexChangePct >= 0 ? '+' : ''}${taiexChangePct}%，位處 5MA ${taiexMa5.toLocaleString()} 與月線 20MA ${taiexMa20.toLocaleString()} 下方），系統不硬選標的，建議空手觀望`
     : isBearMarketBrake
-    ? `加權現價 ${taiexPrice.toLocaleString()} 點跌破 20MA (${taiexMa20.toLocaleString()}) 且 5MA 下彎 (${taiexMa5.toLocaleString()} < ${taiexPrevMa5.toLocaleString()})，大盤偏空煞車啟動，暫停追價`
+    ? `加權現價 ${taiexPrice.toLocaleString()} 點跌破月線 20MA (${taiexMa20.toLocaleString()}) 且 5MA 下彎 (${taiexMa5.toLocaleString()} < ${taiexPrevMa5.toLocaleString()})，大盤偏空煞車啟動，暫停追價`
     : undefined;
   const biasPct = taiexMa20 > 0 ? Number((((taiexPrice - taiexMa20) / taiexMa20) * 100).toFixed(2)) : 0;
   const suggestionText = isBullish
-    ? `🟢 大盤多頭格局（站穩月線 ${taiexMa20}）：建議總資金水位 60%~80%，正常執行波段操作`
+    ? `🟢 大盤多頭格局（站穩且月線 20MA ${taiexMa20} 翻揚）：建議總資金水位 60%~80%，正常執行波段操作`
+    : isAboveButMa20Falling
+    ? `🟡 剛站上月線 20MA (${taiexMa20}) 但月線仍下彎反壓：屬震盪轉折期，建議總資金水位控制在 30%~50%，待月線翻揚再加碼`
     : isMarketNotStabilized
-    ? `🛑 大盤尚未出量止跌，空手觀望（加權跌破月線 ${taiexMa20} 且缺乏出量止跌訊號，暫停硬選與進場標的）`
+    ? `🛑 大盤尚未出量止跌，空手觀望（加權跌破月線 20MA ${taiexMa20} 且缺乏出量止跌訊號，暫停硬選與進場標的）`
     : isBearMarketBrake
-    ? `🛑 大盤偏空煞車啟動（跌破月線 ${taiexMa20} 且 5MA 下彎）：僅嚴選抗跌或低基期止跌標的，資金水位壓低至 20% 嚴守紀律`
-    : `🔴 大盤偏空防守（跌破月線 ${taiexMa20}）：建議總資金水位壓低至 20%~30% 試單，嚴格縮小停損`;
+    ? `🛑 大盤偏空煞車啟動（跌破月線 20MA ${taiexMa20} 且 5MA 下彎）：僅嚴選抗跌或低基期止跌標的，資金水位壓低至 20% 嚴守紀律`
+    : `🔴 大盤偏空防守（跌破月線 20MA ${taiexMa20}）：建議總資金水位壓低至 20%~30% 試單，嚴格縮小停損`;
   return {
     isBullish,
     taiexPrice,
     taiexMa20,
+    taiexPrevMa20,
+    isMa20Falling,
     taiexMa5,
     taiexPrevMa5,
     taiexChangePct,
@@ -9179,6 +9198,8 @@ const lineAlertedToday = new Set<string>();
 let lineAlertLastDate = '';
 const lineScreenerAlertedToday = new Set<string>();
 let lineScreenerAlertLastDate = '';
+const MAX_DAILY_LINE_SCREENER_PUSHES = 4;
+let lineScreenerPushCountToday = 0;
 const lineWatchRadarAlertedToday = new Set<string>();
 let lineWatchRadarAlertLastDate = '';
 const lineTaiexLevelAlertedToday = new Set<string>();
@@ -9535,15 +9556,33 @@ async function checkIntradayScreenerAndNotify(options?: { force?: boolean }): Pr
   const force = Boolean(options?.force);
   const todayTaipeiDate = getTaipeiDateString();
 
-  // 跨日自動清空去重 Set
+  // 跨日自動清空去重 Set 與每日推播計數器
   if (lineScreenerAlertLastDate && lineScreenerAlertLastDate !== todayTaipeiDate) {
     lineScreenerAlertedToday.clear();
+    lineScreenerPushCountToday = 0;
   }
   lineScreenerAlertLastDate = todayTaipeiDate;
   for (const existingKey of Array.from(lineScreenerAlertedToday)) {
     if (!existingKey.startsWith(`${todayTaipeiDate}:`)) {
       lineScreenerAlertedToday.delete(existingKey);
     }
+  }
+
+  // v3.8.2 每日選股快訊上限保護（最多 4 則/日，控管 LINE 免費方案 200 則/月額度）
+  if (!force && lineScreenerPushCountToday >= MAX_DAILY_LINE_SCREENER_PUSHES) {
+    console.log(
+      `[LINE Screener] 🛡️ Daily push cap reached (${lineScreenerPushCountToday}/${MAX_DAILY_LINE_SCREENER_PUSHES}), skipping.`
+    );
+    return {
+      pushed: false,
+      holdCashMode: false,
+      marketNotStabilized: false,
+      isBearMarketBrake: false,
+      count: 0,
+      symbols: [],
+      skippedReason: 'DAILY_PUSH_LIMIT_REACHED',
+      preview: '',
+    };
   }
 
   const taipeiTimeStr = new Date().toLocaleTimeString('zh-TW', {
@@ -9599,9 +9638,12 @@ async function checkIntradayScreenerAndNotify(options?: { force?: boolean }): Pr
     const sent = await sendLinePushMessage(message);
     if (sent && !force) {
       lineScreenerAlertedToday.add(holdCashKey);
+      lineScreenerPushCountToday += 1;
     }
     if (sent) {
-      console.log(`[LINE Screener] 🛑 Sent hold-cash warning (market not stabilized, force=${force}).`);
+      console.log(
+        `[LINE Screener] 🛑 Sent hold-cash warning (market not stabilized, force=${force}, dailyCount=${lineScreenerPushCountToday}/${MAX_DAILY_LINE_SCREENER_PUSHES}).`
+      );
     }
 
     return {
@@ -9875,10 +9917,11 @@ async function checkIntradayScreenerAndNotify(options?: { force?: boolean }): Pr
     for (const c of freshCandidates) {
       lineScreenerAlertedToday.add(`${todayTaipeiDate}:${c.symbol}`);
     }
+    lineScreenerPushCountToday += 1;
   }
   if (sent) {
     console.log(
-      `[LINE Screener] ✅ Sent intraday screener push for ${freshCandidates.length} stocks (${freshCandidates.map((c) => c.symbol).join(', ')}, force=${force}).`
+      `[LINE Screener] ✅ Sent intraday screener push for ${freshCandidates.length} stocks (${freshCandidates.map((c) => c.symbol).join(', ')}, force=${force}, dailyCount=${lineScreenerPushCountToday}/${MAX_DAILY_LINE_SCREENER_PUSHES}).`
     );
   }
 
@@ -10464,22 +10507,23 @@ function setupQuantCronSchedulers() {
     }
   );
 
-  // 2-1. v3.7.0 盤中選股發動主動推播：交易日 09:30、10:30、12:00 自動掃描（同日同檔僅推播一次；大盤未出量止跌時改推空手觀望）
+  // 2-1. v3.8.2 盤中選股發動主動推播：黃金 4 時段（09:20、10:00、11:00、12:30）自動掃描，每日上限 4 則（控管 LINE 免費額度）
   const runScheduledIntradayScreener = async (slotLabel: string) => {
     console.log(`[Cron Scheduler ${slotLabel}] ⏰ 觸發盤中選股發動掃描與 LINE 主動推播...`);
     try {
       const res = await checkIntradayScreenerAndNotify({ force: false });
       console.log(
-        `[Cron Scheduler ${slotLabel}] ✅ 完成掃描 (pushed=${res.pushed}, holdCash=${res.holdCashMode}, count=${res.count}, symbols=${res.symbols.join(',') || 'none'})`
+        `[Cron Scheduler ${slotLabel}] ✅ 完成掃描 (pushed=${res.pushed}, holdCash=${res.holdCashMode}, count=${res.count}, skipped=${res.skippedReason || 'none'}, symbols=${res.symbols.join(',') || 'none'})`
       );
     } catch (err: any) {
       console.error(`[Cron Scheduler ${slotLabel}] ❌ 盤中選股推播失敗:`, err?.message || err);
     }
   };
 
-  cron.schedule('30 9 * * 1-5', () => runScheduledIntradayScreener('09:30'), { timezone: 'Asia/Taipei' });
-  cron.schedule('30 10 * * 1-5', () => runScheduledIntradayScreener('10:30'), { timezone: 'Asia/Taipei' });
-  cron.schedule('0 12 * * 1-5', () => runScheduledIntradayScreener('12:00'), { timezone: 'Asia/Taipei' });
+  cron.schedule('20 9 * * 1-5', () => runScheduledIntradayScreener('09:20'), { timezone: 'Asia/Taipei' });
+  cron.schedule('0 10 * * 1-5', () => runScheduledIntradayScreener('10:00'), { timezone: 'Asia/Taipei' });
+  cron.schedule('0 11 * * 1-5', () => runScheduledIntradayScreener('11:00'), { timezone: 'Asia/Taipei' });
+  cron.schedule('30 12 * * 1-5', () => runScheduledIntradayScreener('12:30'), { timezone: 'Asia/Taipei' });
 
   // 3. 自選持股深層籌碼健診戰報：每個交易日（週一至週五）晚上 21:30 (30 21 * * 1-5)
   cron.schedule(
@@ -10535,7 +10579,7 @@ function setupQuantCronSchedulers() {
     }
   );
 
-  console.log('[Cron] ✅ Quant scheduled jobs registered for 09:00 (Market 6-Module + LINE), 09:30/10:30/12:00 (Screener Breakout + LINE), */5 09:00-13:35 (Portfolio + WatchRadar + TAIEX Levels), and 21:30 (Watchlist + LINE) Asia/Taipei.');
+  console.log('[Cron] ✅ Quant scheduled jobs registered for 09:00 (Market 6-Module + LINE), 09:20/10:00/11:00/12:30 (Screener Breakout + LINE, max 4/day), */5 09:00-13:35 (Portfolio + WatchRadar + TAIEX Levels), and 21:30 (Watchlist + LINE) Asia/Taipei.');
 }
 
 // Start Server and Mount Vite

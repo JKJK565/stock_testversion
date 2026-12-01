@@ -39,6 +39,8 @@ export interface MarketRegime {
   isBullish: boolean;
   taiexPrice: number;
   taiexMa20: number;
+  taiexPrevMa20?: number;
+  isMa20Falling?: boolean;
   taiexMa5?: number;
   taiexPrevMa5?: number;
   taiexChangePct?: number;

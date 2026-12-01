@@ -2144,15 +2144,10 @@ export default function App() {
           })()}
         </div>
 
-        {/* Action Button & Time/Volume */}
-        <div className="mt-4 pt-3 border-t border-slate-800/80 flex flex-wrap items-center justify-between gap-2">
-          <div className="text-xs text-slate-400 flex items-center gap-2">
+        {/* Action Button & Volume */}
+        <div className="mt-4 pt-3 border-t border-slate-800/80 flex flex-wrap items-center justify-between gap-2.5">
+          <div className="text-xs text-slate-400 flex items-center gap-2 whitespace-nowrap">
             {stock.volume !== undefined && <span>成交量 {stock.volume.toLocaleString()} 張</span>}
-            {stock.updateTime && (
-              <span className="text-[10px] text-slate-500 font-mono px-1.5 py-0.5 rounded bg-slate-950">
-                撮合 {stock.updateTime}
-              </span>
-            )}
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
@@ -2726,11 +2721,14 @@ export default function App() {
               const { isBullish, taiexPrice, taiexMa20, biasPct, suggestionText } = regime;
               const isBrake = Boolean(screenerData?.isBearMarketBrake || regime?.isBearMarketBrake);
               const isNotStabilized = Boolean(regime?.isMarketNotStabilized);
+              const isMa20Transition = Boolean(!isBullish && regime?.isMa20Falling && taiexMa20 > 0 && taiexPrice >= taiexMa20);
               return (
                 <div
                   className={`p-4 sm:p-5 rounded-3xl border shadow-xl transition-all ${
                     isBullish
                       ? 'bg-gradient-to-r from-emerald-950/90 via-slate-900 to-teal-950/70 border-emerald-500/60 shadow-emerald-950/30'
+                      : isMa20Transition
+                      ? 'bg-gradient-to-r from-amber-950/90 via-slate-900 to-orange-950/70 border-amber-500/60 shadow-amber-950/30'
                       : 'bg-gradient-to-r from-rose-950/90 via-slate-900 to-amber-950/70 border-rose-500/60 shadow-rose-950/30'
                   }`}
                 >
@@ -2740,10 +2738,20 @@ export default function App() {
                         className={`w-11 h-11 rounded-2xl flex items-center justify-center flex-shrink-0 shadow-inner ${
                           isBullish
                             ? 'bg-emerald-500/20 border border-emerald-500/50 text-emerald-400'
+                            : isMa20Transition
+                            ? 'bg-amber-500/20 border border-amber-500/50 text-amber-400'
                             : 'bg-rose-500/20 border border-rose-500/50 text-rose-400'
                         }`}
                       >
-                        <ShieldAlert className={`w-6 h-6 ${isBullish ? 'text-emerald-400' : 'text-rose-400'}`} />
+                        <ShieldAlert
+                          className={`w-6 h-6 ${
+                            isBullish
+                              ? 'text-emerald-400'
+                              : isMa20Transition
+                              ? 'text-amber-400'
+                              : 'text-rose-400'
+                          }`}
+                        />
                       </div>
                       <div>
                         <div className="flex flex-wrap items-center gap-2">
@@ -2751,11 +2759,18 @@ export default function App() {
                             className={`text-xs px-2.5 py-0.5 rounded-full font-bold border ${
                               isBullish
                                 ? 'bg-emerald-500/20 border-emerald-500/40 text-emerald-300'
+                                : isMa20Transition
+                                ? 'bg-amber-500/20 border-amber-500/40 text-amber-300'
                                 : 'bg-rose-500/20 border-rose-500/40 text-rose-300'
                             }`}
                           >
                             大盤多空位階總開關
                           </span>
+                          {isMa20Transition && (
+                            <span className="text-[10px] px-2 py-0.5 rounded-full bg-amber-500/25 border border-amber-400/60 text-amber-200 font-bold tracking-wide">
+                              🟡 月線 20MA 下彎轉折期
+                            </span>
+                          )}
                           {isNotStabilized && (
                             <span className="text-[10px] px-2 py-0.5 rounded-full bg-amber-500/25 border border-amber-400/60 text-amber-200 font-bold tracking-wide">
                               🛑 未出量止跌・空手觀望
@@ -2767,7 +2782,7 @@ export default function App() {
                             </span>
                           )}
                           <span className="text-xs font-mono text-slate-400">
-                            加權現價 {taiexPrice.toLocaleString()} 點 / 月線 {taiexMa20.toLocaleString()} 點 (乖離 {biasPct > 0 ? '+' : ''}{biasPct}%)
+                            加權現價 {taiexPrice.toLocaleString()} 點 / 月線 20MA {taiexMa20.toLocaleString()} 點 (乖離 {biasPct > 0 ? '+' : ''}{biasPct}%)
                           </span>
                         </div>
                         <h2 className="text-sm sm:text-base font-black text-white mt-1 tracking-tight">
@@ -3596,15 +3611,10 @@ export default function App() {
                             </div>
                           </div>
 
-                          {/* Action Button & Match Time */}
-                          <div className="mt-4 pt-3 border-t border-slate-800/80 flex items-center justify-between">
-                            <div className="text-xs text-slate-400 flex items-center gap-2">
+                          {/* Action Button & Volume */}
+                          <div className="mt-4 pt-3 border-t border-slate-800/80 flex flex-wrap items-center justify-between gap-2.5">
+                            <div className="text-xs text-slate-400 flex items-center gap-2 whitespace-nowrap">
                               <span>成交量 {stock.volume.toLocaleString()} 張</span>
-                              {stock.updateTime && (
-                                <span className="text-[10px] text-slate-500 font-mono px-1.5 py-0.5 rounded bg-slate-950">
-                                  撮合 {stock.updateTime}
-                                </span>
-                              )}
                             </div>
 
                             <div className="flex flex-wrap items-center gap-2">
