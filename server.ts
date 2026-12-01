@@ -150,6 +150,22 @@ export interface MarketOverviewResponse {
   timestamp: string;
 }
 
+/**
+ * v3.8.1 雙重流動性濾網（依股價分級同時驗證 5 日均量張數 + 5 日均成交金額）
+ * - 股價 < 100 元：5 日均量 >= 3,000 張 且 5 日均成交金額 >= 1.5 億元
+ * - 股價 >= 100 元：5 日均量 >= 1,500 張 且 5 日均成交金額 >= 2.0 億元
+ */
+function passesLiquidityFilter(price: number, volumeAvg5d: number): boolean {
+  if (!Number.isFinite(price) || price <= 0 || !Number.isFinite(volumeAvg5d) || volumeAvg5d <= 0) {
+    return false;
+  }
+  const avgTurnover5d = price * volumeAvg5d * 1000;
+  if (price < 100) {
+    return volumeAvg5d >= 3000 && avgTurnover5d >= 150_000_000;
+  }
+  return volumeAvg5d >= 1500 && avgTurnover5d >= 200_000_000;
+}
+
 export type ScreenerMode = 'intraday' | 'after_hours';
 
 export interface ScreenerStockItem {
@@ -158,6 +174,7 @@ export interface ScreenerStockItem {
   industry: string;
   market: '上市' | '上櫃';
   price: number;
+  openPrice?: number;
   change: number;
   changePercent: number;
   prevClose: number;
@@ -261,6 +278,7 @@ export interface TurnaroundStockItem {
   industry: string;
   market: '上市' | '上櫃';
   price: number;
+  openPrice?: number;
   change: number;
   changePercent: number;
   prevClose: number;
@@ -285,9 +303,13 @@ export interface TurnaroundStockItem {
   actionNote: string;
   atr20?: number; // 20日平均真實波動度
   atrPct?: number; // 20日 ATR 波動度百分比 % (必須 >= 1.8%)
-  volumeAvg5d?: number; // 5日平均成交量 (必須 > 1,000張)
+  volumeAvg5d?: number; // 5日平均成交量 (張)
+  volumeRatio?: number; // 當日量比
+  estVolumeRatio?: number; // 盤中預估量比
   ma20?: number; // 20MA
+  ma10?: number; // 10MA
   ma5?: number; // 5MA
+  bias20ma?: number; // 20MA 乖離率 %
   industryTheme?: string; // 聚焦產業白名單主題
   isPriorityWhiteList?: boolean; // 符合優先聚焦產業白名單
   // 量化買入評分系統 (0 ~ 100分)
@@ -318,6 +340,8 @@ export interface TurnaroundStockItem {
   cumulativeRevenueYoY?: number | null;
   trustNet5d?: number;
   foreignNet5d?: number;
+  instNet5d?: number;
+  trustNet10d?: number;
 }
 
 export interface TurnaroundScreenerResponse {
@@ -2195,6 +2219,7 @@ async function fetchTaiexKeyLevels(
   prevMa5: number;
   ma10: number;
   ma20: number;
+  ma60: number;
   prevHigh: number;
   prevLow: number;
   prevClose: number;
@@ -2203,6 +2228,10 @@ async function fetchTaiexKeyLevels(
   avg5dVolume: number;
   volumeRatio5d: number | null;
   latestChangePct: number;
+  pivotPoint: number;
+  resistance1: number;
+  resistance2: number;
+  support1: number;
 }> {
   const todayTaipeiDate = getTaipeiDateString();
   const computeLevelsFromBars = (
@@ -2235,6 +2264,8 @@ async function fetchTaiexKeyLevels(
         : ma5;
     const ma10 = Number((maCloses.slice(-10).reduce((a, b) => a + b, 0) / Math.min(10, maCloses.length)).toFixed(1));
     const ma20 = Number((maCloses.slice(-20).reduce((a, b) => a + b, 0) / Math.min(20, maCloses.length)).toFixed(1));
+    const ma60Slice = maCloses.slice(-60);
+    const ma60 = Number((ma60Slice.reduce((a, b) => a + b, 0) / Math.max(1, ma60Slice.length)).toFixed(1));
 
     // 前一正式結算交易日 (dateStr < todayTaipeiDate)
     let prevBar = isTodayCandlePresent ? bars[Math.max(0, bars.length - 2)] : lastBar;
@@ -2249,6 +2280,20 @@ async function fetchTaiexKeyLevels(
     const prevLow = Number(prevBar.low.toFixed(1));
     const prevClose = Number(prevBar.close.toFixed(1));
     const latestClose = liveTodayPrice ?? Number(lastBar.close.toFixed(1));
+
+    // v3.8.0：精準計算今日靜態多空關鍵點位 (Pivot / R1 / R2 / S1)
+    const pivotPoint = Number(((prevHigh + prevLow + prevClose) / 3).toFixed(1));
+    const prevAboveMa5 = prevClose > ma5;
+    const resistance1 = Number((prevAboveMa5 ? prevHigh : Math.max(prevHigh, ma5)).toFixed(1));
+    const classicR2 = Number((pivotPoint + (prevHigh - prevLow)).toFixed(1));
+    const r2Candidates: number[] = [];
+    if (classicR2 > resistance1) r2Candidates.push(classicR2);
+    if (ma60 > resistance1) r2Candidates.push(ma60);
+    const resistance2 =
+      r2Candidates.length > 0
+        ? Number(Math.min(...r2Candidates).toFixed(1))
+        : Number((resistance1 + Math.max(150, prevHigh - prevLow)).toFixed(1));
+    const support1 = Number((prevAboveMa5 ? Math.min(prevLow, ma5) : Math.min(prevLow, ma20)).toFixed(1));
 
     // 計算最新量能與近 5 日均量比（用於量價結構與出量止跌判別）
     const validVolBars = bars.filter((b) => typeof b.volume === 'number' && !isNaN(b.volume) && b.volume > 0);
@@ -2311,6 +2356,7 @@ async function fetchTaiexKeyLevels(
       prevMa5,
       ma10,
       ma20,
+      ma60,
       prevHigh,
       prevLow,
       prevClose,
@@ -2319,14 +2365,18 @@ async function fetchTaiexKeyLevels(
       avg5dVolume,
       volumeRatio5d,
       latestChangePct,
+      pivotPoint,
+      resistance1,
+      resistance2,
+      support1,
     };
   };
 
-  // 1. 優先使用 FinMind TaiwanStockPrice (data_id=TAIEX) 官方日 K（隔日清晨已寫入昨日正式高低收與成交金額）
+  // 1. 優先使用 FinMind TaiwanStockPrice (data_id=TAIEX) 官方日 K（取近 115 日以涵蓋完整 60MA 季線）
   try {
-    const d90 = new Date();
-    d90.setDate(d90.getDate() - 90);
-    const startDate = d90.toISOString().split('T')[0];
+    const d115 = new Date();
+    d115.setDate(d115.getDate() - 115);
+    const startDate = d115.toISOString().split('T')[0];
     const fmUrl = `https://api.finmindtrade.com/api/v4/data?dataset=TaiwanStockPrice&data_id=TAIEX&start_date=${startDate}&token=${FINMIND_TOKEN}`;
     const fmRes = await fetchWithTimeout(fmUrl, {}, 6000);
     if (fmRes.ok) {
@@ -2357,9 +2407,9 @@ async function fetchTaiexKeyLevels(
     console.warn('[TaiexLevels] FinMind TAIEX fetch failed, falling back to Yahoo Finance:', e?.message || e);
   }
 
-  // 2. 備援使用 Yahoo Finance %5ETWII 日 K 線
+  // 2. 備援使用 Yahoo Finance %5ETWII 日 K 線 (6mo 以計算 60MA)
   try {
-    const url = 'https://query1.finance.yahoo.com/v8/finance/chart/%5ETWII?range=3mo&interval=1d';
+    const url = 'https://query1.finance.yahoo.com/v8/finance/chart/%5ETWII?range=6mo&interval=1d';
     const res = await fetchWithTimeout(url, { headers: { 'User-Agent': 'Mozilla/5.0' } }, 6000);
     if (res.ok) {
       const data = await safeParseJsonResponse(res, 'TAIEX-Klines');
@@ -2399,6 +2449,7 @@ async function fetchTaiexKeyLevels(
     prevMa5: basePrice,
     ma10: basePrice,
     ma20: basePrice,
+    ma60: basePrice,
     prevHigh: basePrice,
     prevLow: basePrice,
     prevClose: basePrice,
@@ -2407,6 +2458,10 @@ async function fetchTaiexKeyLevels(
     avg5dVolume: 0,
     volumeRatio5d: null,
     latestChangePct: 0,
+    pivotPoint: basePrice,
+    resistance1: basePrice,
+    resistance2: basePrice,
+    support1: basePrice,
   };
 }
 
@@ -2866,11 +2921,12 @@ async function generateGeminiDeepMorningBriefing(force: boolean = false): Promis
       ? `${levels.volumeRatio5d} 倍（對照近 5 日均量，${levels.volumeRatio5d >= 1.15 ? '明顯放量' : levels.volumeRatio5d <= 0.85 ? '明顯量縮' : '量能持平'}）`
       : '盤前尚無即時量比（請結合昨日成交量與開盤前 30 分鐘預估量研判）';
 
-  // 多空關鍵樞紐防守點位推算
-  const pivotPoint = Number(((levels.prevHigh + levels.prevLow + levels.prevClose) / 3).toFixed(1));
+  // 多空關鍵樞紐防守點位推算 (含 R2 第二壓力與 60MA 季線)
+  const pivotPoint = levels.pivotPoint;
   const isAboveMa5 = taiexPrice > levels.ma5;
-  const resistance1 = Number((isAboveMa5 ? Math.max(levels.prevHigh, levels.latestClose) : Math.max(levels.prevHigh, levels.ma5)).toFixed(1));
-  const support1 = Number((isAboveMa5 ? Math.min(levels.prevLow, levels.ma5) : Math.min(levels.prevLow, levels.ma20)).toFixed(1));
+  const resistance1 = levels.resistance1;
+  const resistance2 = levels.resistance2;
+  const support1 = levels.support1;
 
   const topTrustStr = topPicks.topTrustBuys.length > 0
     ? topPicks.topTrustBuys.slice(0, 3).map((s, i) => `${i + 1}. ${s.name} (${s.code}) +${s.lots.toLocaleString()}張 [${s.industry}]`).join('\n')
@@ -2889,14 +2945,14 @@ async function generateGeminiDeepMorningBriefing(force: boolean = false): Promis
     : '（過去 24 小時新聞暫未取得，請勿憑空編造新聞事件）';
 
   const marketGateSummary = isNotStabilized
-    ? '🛑【重要風控前提】大盤目前處於空頭架構且「尚未出量止跌」，嚴禁硬選推薦買進標的！請於模組 2 與模組 5 明確宣告「大盤尚未出量止跌，空手觀望」，建議總倉位壓低至 0%～10%（空手為主）。'
+    ? '🛑【重要風控前提】大盤目前處於空頭架構且「尚未出量止跌」，嚴禁硬選推薦買進標的！請於模組 2 與模組 6 明確宣告「大盤尚未出量止跌，空手觀望」，建議總倉位壓低至 0%～10%（空手為主）。'
     : isBearBrake
     ? '⚠️【風控前提】大盤跌破月線 20MA 且 5MA 下彎（偏空煞車狀態），操作以防守減碼或極輕倉（15%～25%）為主，嚴禁追高。'
     : '🟢【多頭環境】加權守穩月線 20MA 之上，依量價結構決定加碼或逢回承接節奏。';
 
-  const prompt = `你是一位擁有 20 年實戰經驗的機構量化操盤手。你的風格是「極度精簡、一句入魂、全為實戰解讀」，**嚴禁冗長數據複述與官腔廢話**，讓投資人在 **1 分鐘內讀完** 就知道今天為什麼漲跌、反彈該逃還是該買、有哪些產業評等催化、以及開盤前 30 分鐘怎麼做！
+  const prompt = `你是一位擁有 20 年實戰經驗的機構量化操盤手。你的風格是「極度精簡、一句入魂、全為實戰解讀」，**嚴禁冗長數據複述與官腔廢話**，讓投資人在 **1 分鐘內讀完** 就知道今天為什麼漲跌、反彈該逃還是該買、有哪些產業新聞與外資評等催化、以及開盤前 30 分鐘怎麼做！
 
-請根據以下【100% 真實即時市場大數據與新聞】，撰寫今日（${todayTaipeiDate} ${todayWeekday}）09:00 現貨開盤前的【每日操盤早報（6 大實戰精簡版）】。
+請根據以下【100% 真實即時市場大數據與新聞】，撰寫今日（${todayTaipeiDate} ${todayWeekday}）09:00 現貨開盤前的【每日操盤早報（6 大實戰完整版）】。
 ${marketGateSummary}
 
 ═════════════════════════════════════════════════════════════════
@@ -2909,9 +2965,9 @@ ${marketGateSummary}
    - 昨夜費半 (^SOX)：${(market.usIndices.sox?.changePercent ?? 0) > 0 ? '+' : ''}${market.usIndices.sox?.changePercent ?? 0}%｜台積電 ADR (TSM)：${(market.usIndices.tsm?.changePercent ?? 0) > 0 ? '+' : ''}${market.usIndices.tsm?.changePercent ?? 0}%｜道瓊：${(market.usIndices.dow?.changePercent ?? 0) > 0 ? '+' : ''}${market.usIndices.dow?.changePercent ?? 0}%｜那指：${(market.usIndices.nasdaq?.changePercent ?? 0) > 0 ? '+' : ''}${market.usIndices.nasdaq?.changePercent ?? 0}%
 
 2. 大盤均線、點位與量價結構：
-   - 5MA：${levels.ma5} 點（${isAboveMa5 ? '現價站穩 5MA 之上，5MA 為短期支撐' : '現價在 5MA 之下，5MA 為短均反壓'}）｜10MA：${levels.ma10} 點｜20MA 月線：${levels.ma20} 點
-   - 前日高/低/收：${levels.prevHigh} / ${levels.prevLow} / ${levels.prevClose} 點｜多空分水嶺 (Pivot)：${pivotPoint} 點
-   - 上方第一壓力：${resistance1} 點｜下檔防守支撐：${support1} 點
+   - 5MA：${levels.ma5} 點（${isAboveMa5 ? '現價站穩 5MA 之上，5MA 為短期支撐' : '現價在 5MA 之下，5MA 為短均反壓'}）｜10MA：${levels.ma10} 點｜20MA 月線：${levels.ma20} 點｜60MA 季線：${levels.ma60} 點
+   - 前日高/低/收：${levels.prevHigh} / ${levels.prevLow} / ${levels.prevClose} 點
+   - 多空分水嶺 (Pivot)：${pivotPoint} 點｜第一壓力 (R1)：${resistance1} 點｜第二重壓 (R2/60MA)：${resistance2} 點｜下檔支撐 (S1)：${support1} 點
    - 最新量能比（對照近 5 日均量）：${volRatioText}
    - 大盤體質判定：${regime?.suggestionText || (isAboveMa5 ? '偏多震盪' : '偏空防守')}
 
@@ -2931,7 +2987,7 @@ ${topForeignStr}
 ${industryNewsStr}
 
 ═════════════════════════════════════════════════════════════════
-【強制格式要求】：嚴格依照以下 6 大實戰模組輸出 Markdown（總字數精煉於 1,000~1,500 字，精簡不囉嗦），嚴禁變更編號標題或增加多餘章節！
+【強制格式要求】：必須完整輸出全部 6 個編號模組（總字數精煉於 1,100~1,600 字，每個模組精簡有力），**嚴禁遺漏第 5 節新聞與第 6 節未來一週事件，嚴禁變更編號標題**！
 ═════════════════════════════════════════════════════════════════
 
 # 🎯 今日操盤早報（6 大實戰精華）
@@ -2940,7 +2996,7 @@ ${industryNewsStr}
 - 第一行直接給出「一句話定調」（例：【空頭弱彈逃命格局】或【多頭量增攻擊格局】）。
 - 用 2~3 點精簡條列拆解今日真正漲跌驅動源：昨夜費半 / TSM ADR 傳導、08:45 台指期正逆價差（${basisText}）、外資期現貨方向與融資追繳壓力。
 
-### 2. 量價結構與反彈性質判別（最重要）
+### 2. 量價結構與反彈性質判別
 - 運用實戰量價鐵律診斷目前結構：
   * **價漲量縮** ＝ 反彈逃命波（逢高減碼、嚴禁追價）
   * **價跌量縮** ＝ 殺盤竭盡惜售（觀察築底，等出量紅K確認）
@@ -2948,27 +3004,59 @@ ${industryNewsStr}
   * **價漲量增** ＝ 真買盤換手攻擊（站穩關鍵位方可偏多操作）
 - **明確回答實戰核心問題**：今日若出現反彈，究竟是「逃命減碼波」還是「可進場的真轉折」？給出**具體量化判別門檻**（例如：必須帶量收復 ${Math.max(pivotPoint, levels.ma5)} 點且預估量放大至 5 日均量以上，否則視為無量反彈逃命波）。${isNotStabilized ? '\n- **強制結論**：目前大盤尚未出量止跌，請直接明示「🛑 大盤尚未出量止跌，空手觀望」，切勿硬挑買進標的。' : ''}
 
-### 3. 今日大盤關鍵點位（極簡版）
-- 只列 3 個核心點位＋一句觸價動作，絕不囉嗦：
+### 3. 今日大盤關鍵點位（含 Pivot / R1 / R2 / S1）
+- 列出 4 個核心點位＋一句觸價動作，絕不囉嗦：
   * **多空分水嶺 (Pivot)**：**${pivotPoint} 點**（站穩／跌破對應動作）
-  * **上方第一壓力**：**${resistance1} 點**（${isAboveMa5 ? '前高或短波反壓；指數已在 5MA 之上，5MA 為支撐非壓力' : '前高或 5MA 反壓'}）
-  * **下檔防守支撐**：**${support1} 點**（5MA ${levels.ma5} / 20MA ${levels.ma20} 防線，跌破如何果斷處置）
+  * **上方第一壓力 (R1)**：**${resistance1} 點**（${isAboveMa5 ? '前高短線反壓，未放量突破慎防留上影線拉回' : '前高與 5MA 反壓區'}）
+  * **上方第二重壓 (R2 / 60MA)**：**${resistance2} 點**（季線 60MA ${levels.ma60} 與波段重壓，觸及易湧獲利與解套賣壓）
+  * **下檔防守支撐 (S1)**：**${support1} 點**（5MA ${levels.ma5} / 20MA ${levels.ma20} 防線，跌破果斷減碼停損）
 
-### 4. 籌碼與匯率關鍵風向
+### 4. 籌碼、融資維持率與匯率風向
 - 一行看懂三大法人合計（${inst.totalNetTwdBillion >= 0 ? '+' : ''}${inst.totalNetTwdBillion} 億；外資 vs 投信對作或同步）。
 - 明確列出大盤融資餘額、單日消長與 **上市大盤融資維持率（${marginData.marginMaintenanceRatio !== null ? marginData.marginMaintenanceRatio + '%' : '聯網補查最新%'}）**，判讀與 166% 警戒線／135%~140% 斷頭線距離。
 - 台幣匯率（**${twdFx.rate}**，${twdFx.status} ${Math.abs(twdFx.changePct)}%）對外資提款／回補的實戰解讀。
 - 點名投信買超前 3 檔焦點股（${topPicks.topTrustBuys.slice(0, 3).map(s => `${s.name}(${s.code})`).join('、') || '官方籌碼明細暫未取得，請勿編造'}）${isNotStabilized ? '——務必加註「大盤未止跌，僅列觀察清單、嚴禁追價」' : '，點出內資鎖碼保護傘'}。
 
-### 5. 今日產業重大訊息與外資最新評等（限 3 條）
-- 嚴格依據上述過去 24 小時抓取的真實新聞與 Google Search 即時聯網查證結果，精選最影響今日族群強弱的 **3 條產業重大訊息或外資最新評等變動**（嚴禁憑空捏造假報告）。
-- 每條嚴格限 **1~2 句精簡文字**，開頭必須明確標註 **\`【偏多催化】\`** 或 **\`【利空調節】\`** 並點出受影響族群。
+### 5. 今日產業與重點個股重大新聞（限 3 條）
+- 嚴格依據上述近 24 小時 RSS 新聞與 Google Search 即時聯網查證結果，精選最影響今日族群強弱的 **3 條產業／重點個股重大新聞或外資評等變動**（嚴禁憑空捏造假消息）。
+- 每條嚴格限 **1~2 句精簡文字**，開頭必須明確標註 **\`【偏多催化】\`** 或 **\`【利空調節】\`** 並點出受影響族群與個股。
 
-### 6. 今日盤中實戰作戰 SOP & 未來一週關鍵事件
+### 6. 今日盤中作戰 SOP & 未來一週關鍵事件
 - **建議總倉位**：明確寫出單一明確區間（${isNotStabilized ? '大盤未出量止跌，請建議 0% 空手觀望或 <=10% 極輕倉防守' : '例如 40%~55%'}）。
 - **開盤前 30 分鐘作戰紀律**：明確分兩條寫清楚「什麼條件逢彈減碼／空手」與「什麼條件才可低接／進場」。
-- **未來一週關鍵事件（限 2~3 條，必核真實日期）**：格式 📅【MM/DD (週X)】事件（美東與台灣對應日期）：一句影響。必含台指期結算（${txSettlement.label}）與近期真實重要總經／重量級法說財報，嚴禁編造過去日期或臆測已過時資訊。
+- **未來一週關鍵事件（必列 2~3 個未來真實日期事件）**：格式 📅【MM/DD (週X)】事件：一句影響。必含台指期結算（${txSettlement.label}）與近期真實重要總經／重量級法說財報，嚴禁編造過去日期或臆測已過時資訊。
 `;
+
+  // 預先組裝真實數據第 5、6 節備援（確保即使模型偶發截斷也 100% 鎖定完整 6 大模組）
+  const fallbackIndustryTop3 =
+    industryNews.length > 0
+      ? industryNews
+          .slice(0, 3)
+          .map((n) => {
+            const isNeg = /下修|調降|衰退|利空|砍單|跌破|重挫|虧損|警示/.test(n);
+            const tag = isNeg ? '【利空調節】' : '【偏多催化】';
+            return `- **${tag}** ${n}（觀察早盤資金流向與對應族群連動）。`;
+          })
+          .join('\n')
+      : '- （過去 24 小時重大產業與重點個股新聞暫未取得，開盤以權值與法人籌碼流向為準）。';
+
+  const suggestedPosFallback = isNotStabilized
+    ? '**0%（空手觀望）**，絕不逆勢接刀'
+    : isBearBrake
+    ? '**15% ~ 25%**（嚴格輕倉防守，不追價）'
+    : '**45% ~ 60%**（保留四成以上現金應對波動）';
+
+  const fallbackSection5 = `### 5. 今日產業與重點個股重大新聞（限 3 條）\n${fallbackIndustryTop3}`;
+  const fallbackSection6 =
+    `### 6. 今日盤中作戰 SOP & 未來一週關鍵事件\n` +
+    `- **建議總倉位**：${suggestedPosFallback}。\n` +
+    `- **開盤 30 分鐘執行紀律**：\n` +
+    `  * **逢彈減碼／空手條件**：${isNotStabilized ? '大盤尚未出量站回 5MA 前一律空手觀望，既有持股反彈無量即分批減碼降風險。' : `開高逼近壓力 R1 (${resistance1} 點) 或 R2 (${resistance2} 點) 且預估量低於 5 日均量時不追價，獲利股分批入袋。`}\n` +
+    `  * **進場／試單條件**：${isNotStabilized ? '須等加權帶量翻紅止跌並守穩分水嶺，才重新評估低基期或強勢抗跌股。' : `回測 Pivot (${pivotPoint} 點) 或 5MA (${levels.ma5} 點) 呈量縮止跌時，分批承接投信連買且站穩均線標的；持股破 20MA 或停損線果斷出場。`}\n` +
+    `- **未來一週關鍵事件**：\n` +
+    `  * 📅【台指期月結算】${txSettlement.label}：留意結算日前後外資期貨未平倉換倉波動。\n` +
+    `  * 📅【美國總經與利率焦點】關注本週即將公布之美國通膨與就業數據（美東盤前／台灣時間晚間公布），牽動美元與費半走勢。\n` +
+    `  * 📅【權值與產業法說】追蹤 AI 伺服器、先進封裝與記憶體族群最新營收與法說展望。`;
 
   // Candidate models: Primary flagship model gemini-3.8-flash, followed by latest aliases
   const candidateModels = [
@@ -3016,6 +3104,18 @@ ${industryNewsStr}
     }
   }
 
+  // v3.8.0 6 大模組完整性鎖定：若 Gemini 產出偶發缺少第 5 節新聞或第 6 節 SOP/事件，自動補齊真實數據章節
+  if (generatedMarkdown) {
+    const hasSection5 = /(?:^|\n)(?:#{1,4}\s*|\*\*\s*)?5[\.、:\s]/.test(generatedMarkdown);
+    const hasSection6 = /(?:^|\n)(?:#{1,4}\s*|\*\*\s*)?6[\.、:\s]/.test(generatedMarkdown);
+    if (!hasSection5) {
+      generatedMarkdown = `${generatedMarkdown.trim()}\n\n${fallbackSection5}`;
+    }
+    if (!hasSection6) {
+      generatedMarkdown = `${generatedMarkdown.trim()}\n\n${fallbackSection6}`;
+    }
+  }
+
   if (!generatedMarkdown) {
     // 實戰 6 大模組量化定稿備援
     const headlineTone = isNotStabilized
@@ -3028,27 +3128,9 @@ ${industryNewsStr}
       ? `🛑 **大盤尚未出量止跌，空手觀望**：目前加權（${taiexPrice} 點）位於 5MA（${levels.ma5}）與 20MA（${levels.ma20}）下方，量能比 ${volRatioText}。若盤中出現無量弱彈（價漲量縮）一律視為**反彈逃命波**；必須帶量（預估量 >= 1.1x 五日均量）站回 **${Math.max(pivotPoint, levels.ma5)} 點** 以上，才具止跌轉折資格，在此之前嚴禁接刀、不硬選標的。`
       : `目前量能比為 ${volRatioText}。實戰檢核法則：若早盤開高卻**價漲量縮**，屬反彈逃命或短線誘多，逢高調節不追價；若回測守穩 **${support1} 點** 且呈**價跌量縮**惜售，待出量紅 K 轉強方可分批承接；若**價跌量增**失守月線則屬法人倒貨，立即收手。`;
 
-    const suggestedPos = isNotStabilized
-      ? '**0%（空手觀望）**，絕不逆勢接刀'
-      : isBearBrake
-      ? '**15% ~ 25%**（嚴格輕倉防守，不追價）'
-      : '**45% ~ 60%**（保留四成以上現金應對波動）';
-
     const trustTop3Names =
       topPicks.topTrustBuys.slice(0, 3).map((s) => `${s.name}(${s.code}) +${s.lots.toLocaleString()}張`).join('、') ||
       '（官方籌碼明細暫未取得）';
-
-    const fallbackIndustryTop3 =
-      industryNews.length > 0
-        ? industryNews
-            .slice(0, 3)
-            .map((n) => {
-              const isNeg = /下修|調降|衰退|利空|砍單|跌破|重挫|虧損|警示/.test(n);
-              const tag = isNeg ? '【利空調節】' : '【偏多催化】';
-              return `- **${tag}** ${n}（觀察早盤資金流向與對應族群連動）。`;
-            })
-            .join('\n')
-        : '- （過去 24 小時重大產業新聞與外資最新評等暫未取得，開盤以權值與法人籌碼流向為準）。';
 
     generatedMarkdown = `# 🎯 今日操盤早報（6 大實戰精華）
 
@@ -3057,33 +3139,25 @@ ${industryNewsStr}
 - **美股與期貨傳導**：昨夜費半 ${((market.usIndices.sox?.changePercent ?? 0) >= 0 ? '+' : '') + (market.usIndices.sox?.changePercent ?? 0)}%、台積電 ADR ${((market.usIndices.tsm?.changePercent ?? 0) >= 0 ? '+' : '') + (market.usIndices.tsm?.changePercent ?? 0)}%；08:45 台指期報 ${wtxPrice} 點，與現貨呈【${basisText}】，定調早盤前 15 分鐘多空強弱。
 - **籌碼驅動**：三大法人昨日合計 ${inst.totalNetTwdBillion >= 0 ? '+' : ''}${inst.totalNetTwdBillion} 億（外資 ${inst.foreignNetTwdBillion >= 0 ? '+' : ''}${inst.foreignNetTwdBillion} 億、投信 ${inst.trustNetTwdBillion >= 0 ? '+' : ''}${inst.trustNetTwdBillion} 億），配合融資浮額變化決定開盤承接力道。
 
-### 2. 量價結構與反彈性質判別（最重要）
+### 2. 量價結構與反彈性質判別
 - ${volumeVerdict}
 - **判別門檻**：多頭確認須見**帶量站穩 ${Math.max(pivotPoint, levels.ma5)} 點**；反之若開高走低跌破 **${pivotPoint} 點** 或量能不足，逢彈皆以減碼防守為優先。
 
-### 3. 今日大盤關鍵點位（極簡版）
+### 3. 今日大盤關鍵點位（含 Pivot / R1 / R2 / S1）
 - **多空分水嶺 (Pivot)**：**${pivotPoint} 點**（站穩偏多操作，跌破立即轉防守）。
-- **上方第一壓力**：**${resistance1} 點**（${isAboveMa5 ? '前高短線反壓，未放量前易遇解套賣壓' : '5MA 與前高反壓區，無量反彈至此宜減碼'}）。
-- **下檔防守支撐**：**${support1} 點**（5MA ${levels.ma5} / 20MA ${levels.ma20} 防線，失守果斷降倉停損）。
+- **上方第一壓力 (R1)**：**${resistance1} 點**（${isAboveMa5 ? '前高短線反壓，未放量前易遇解套賣壓' : '5MA 與前高反壓區，無量反彈至此宜減碼'}）。
+- **上方第二重壓 (R2 / 60MA)**：**${resistance2} 點**（季線 60MA ${levels.ma60} 與波段重壓，遇壓拉回慎防長上影線）。
+- **下檔防守支撐 (S1)**：**${support1} 點**（5MA ${levels.ma5} / 20MA ${levels.ma20} 防線，失守果斷降倉停損）。
 
-### 4. 籌碼與匯率關鍵風向
+### 4. 籌碼、融資維持率與匯率風向
 - **三大法人**：合計 ${inst.totalNetTwdBillion >= 0 ? '+' : ''}${inst.totalNetTwdBillion} 億（外資 ${inst.foreignNetTwdBillion >= 0 ? '+' : ''}${inst.foreignNetTwdBillion} 億 / 投信 ${inst.trustNetTwdBillion >= 0 ? '+' : ''}${inst.trustNetTwdBillion} 億 / 自營 ${inst.dealerNetTwdBillion >= 0 ? '+' : ''}${inst.dealerNetTwdBillion} 億）。
 - **融資與維持率**：全市場融資餘額 ${marginData.marginTotalBillion > 0 ? marginData.marginTotalBillion + ' 億' : marginData.marginTotalLots.toLocaleString() + ' 張'}（單日 ${marginData.marginChangeBillion >= 0 ? '+' : ''}${marginData.marginChangeBillion} 億）${marginData.marginMaintenanceRatio !== null ? `；上市維持率 **${marginData.marginMaintenanceRatio}%**（${marginData.marginMaintenanceRatio < 140 ? '逼近 135%~140% 斷頭高風險區' : marginData.marginMaintenanceRatio < 166 ? '低於 166% 警戒線，留意追繳賣壓' : '維持於 166% 安全線之上'}）` : '（持續追蹤 166% 警戒線與 135%~140% 斷頭區）'}。
 - **台幣匯率**：美元兌新台幣 **${twdFx.rate}**（${twdFx.status} ${Math.abs(twdFx.changePct)}%），影響外資權值股提款節奏。
 - **投信鎖碼 Top 3**：${trustTop3Names}${isNotStabilized ? '（⚠️ 大盤尚未出量止跌，僅列觀察名單、嚴禁追價）' : '（內資保護傘焦點）'}。
 
-### 5. 今日產業重大訊息與外資最新評等（限 3 條）
-${fallbackIndustryTop3}
+${fallbackSection5}
 
-### 6. 今日盤中實戰作戰 SOP & 未來一週關鍵事件
-- **建議總倉位**：${suggestedPos}。
-- **開盤 30 分鐘執行紀律**：
-  * **逢彈減碼／空手條件**：${isNotStabilized ? '大盤尚未出量站回 5MA 前一律空手觀望，既有持股反彈無量即分批減碼降風險。' : `開高逼近壓力 ${resistance1} 點且預估量低於 5 日均量時不追價，獲利股分批入袋。`}
-  * **進場／試單條件**：${isNotStabilized ? '須等加權帶量翻紅止跌並守穩分水嶺，才重新評估低基期或強勢抗跌股。' : `回測 ${pivotPoint} 點或 5MA (${levels.ma5} 點) 呈量縮止跌時，分批承接投信連買且站穩均線標的；持股破 20MA 或停損線果斷出場。`}
-- **未來一週關鍵事件**：
-  * 📅【台指期月結算】${txSettlement.label}：留意結算日前後外資期貨未平倉換倉波動。
-  * 📅【美國總經與利率焦點】關注本週即將公布之美國通膨與就業數據（美東盤前／台灣時間晚間公布），牽動美元與費半走勢。
-  * 📅【權值與產業法說】追蹤 AI 伺服器、先進封裝與記憶體族群最新營收與法說展望。`;
+${fallbackSection6}`;
   }
 
   const result: MorningBriefingResponse = {
@@ -4765,10 +4839,10 @@ async function scanAllMarketTrustBuys(marketRegime?: MarketRegime): Promise<Scan
       // 【核心過濾 2】：剔除股價 > 500 元之千金股，鎖定 15 ~ 500 元之間具備爆發力的中小型與傳產股
       if (curClose < 15 || curClose > 500) continue;
 
-      // 【核心過濾 3：流動性門檻】：5 日平均成交量必須 > 1,000 張，排除無量難以進出的冷門股
+      // 【核心過濾 3：v3.8.1 雙重流動性門檻】：依股價分級同時驗證張數與成交金額
       const volumeAvg5d =
         Math.round(histVolumes.slice(-5).reduce((a, b) => a + b, 0) / 5) || 0;
-      if (volumeAvg5d <= 1000) continue;
+      if (!passesLiquidityFilter(curClose, volumeAvg5d)) continue;
 
       // 【核心過濾 4：客觀量化波動度濾網】：計算過去 20 日之「平均真實波動度百分比 (ATR%)」
       const { atr20, atrPct } = calculateATR20Pct(histCloses, klines.highs, klines.lows, curClose);
@@ -4924,6 +4998,7 @@ async function scanAllMarketTrustBuys(marketRegime?: MarketRegime): Promise<Scan
         industry: industryTheme,
         market: c.market,
         price: curClose,
+        openPrice,
         change,
         changePercent,
         prevClose,
@@ -5596,8 +5671,8 @@ async function scanTurnaroundFallback(todayTaipeiDate: string, isIntraday: boole
             const prevCloses = closes.slice(0, -1);
             const prevMa20 = Number((prevCloses.slice(-20).reduce((a, b) => a + b, 0) / 20).toFixed(2));
             const volumeAvg5d = Math.round(volumes.slice(-5).reduce((a, b) => a + b, 0) / 5) || 0;
-            // v3.6.0 流動性門檻拉高至 2,000 張
-            if (volumeAvg5d < 2000) continue;
+            // v3.8.1 雙重流動性門檻（張數 + 成交金額）
+            if (!passesLiquidityFilter(curPrice, volumeAvg5d)) continue;
 
             const { atr20, atrPct } = calculateATR20Pct(closes, highs, lows, curPrice);
             const name = getStockName(code);
@@ -5734,7 +5809,7 @@ async function scanTurnaroundFallback(todayTaipeiDate: string, isIntraday: boole
       const isProfitable = sumEps !== null && sumEps > 0;
       const isCumRevPositive = cumulativeRevenueYoY === null || cumulativeRevenueYoY > 0;
       const isRevGrowing = revenueYoY >= 8.0 && isCumRevPositive;
-      const isLiquidityPass = item.volumeAvg5d >= 2000;
+      const isLiquidityPass = passesLiquidityFilter(item.curPrice, item.volumeAvg5d);
       const isAtrPass = item.atrPct >= 2.2;
 
       const kCloses = item.klines.closes;
@@ -5843,6 +5918,9 @@ async function scanTurnaroundFallback(todayTaipeiDate: string, isIntraday: boole
           ? `🟡 左側試單點 [${tierInfo.positionSizingHint} / ${tierInfo.holdingPeriodLabel}]：雖處 20MA 下方，但今日已止跌且法人近5日逆勢承接 (外資 ${inst5d.foreignNet5d >= 0 ? '+' : ''}${inst5d.foreignNet5d} / 投信 ${inst5d.trustNet5d >= 0 ? '+' : ''}${inst5d.trustNet5d}張)，嚴守 ${tierInfo.trailingStopLabel}`
           : `⏳ 基本面觀察池：位階 ${item.positionPct}%、單月營收 +${revenueYoY}%${cumStr}，尚未止跌，嚴禁接刀，等待止跌或站上 20MA 再進場`;
 
+      const latestVol = item.klines.volumes[item.klines.volumes.length - 1] || item.volumeAvg5d;
+      const fallbackVolRatio = item.volumeAvg5d > 0 ? Number((latestVol / item.volumeAvg5d).toFixed(2)) : 1.0;
+
       return {
         symbol: item.code,
         name: item.name,
@@ -5851,10 +5929,13 @@ async function scanTurnaroundFallback(todayTaipeiDate: string, isIntraday: boole
         isPriorityWhiteList,
         market: '上市',
         price: item.curPrice,
+        openPrice: item.openPrice,
         change,
         changePercent,
         prevClose: item.prevClose,
-        volume: item.klines.volumes[item.klines.volumes.length - 1] || item.volumeAvg5d,
+        volume: latestVol,
+        volumeRatio: fallbackVolRatio,
+        estVolumeRatio: fallbackVolRatio,
         yearHigh: item.yearHigh,
         yearLow: item.yearLow,
         positionPct: item.positionPct,
@@ -5878,6 +5959,8 @@ async function scanTurnaroundFallback(todayTaipeiDate: string, isIntraday: boole
         positionSizingHint: tierInfo.positionSizingHint,
         trustNet5d: inst5d.trustNet5d,
         foreignNet5d: inst5d.foreignNet5d,
+        instNet5d: inst5d.foreignNet5d + inst5d.trustNet5d,
+        trustNet10d: inst5d.trustNet5d,
         catalyst: dynamicCatalyst,
         stopLossPrice,
         targetPrice,
@@ -5895,7 +5978,9 @@ async function scanTurnaroundFallback(todayTaipeiDate: string, isIntraday: boole
         atrPct: item.atrPct,
         volumeAvg5d: item.volumeAvg5d,
         ma20: item.ma20,
+        ma10,
         ma5,
+        bias20ma,
         alphaToday,
         rsi14,
         adx14,
@@ -5909,11 +5994,11 @@ async function scanTurnaroundFallback(todayTaipeiDate: string, isIntraday: boole
 
   const results = rawResults.filter((s): s is NonNullable<typeof s> => s !== null) as TurnaroundStockItem[];
 
-  // v3.7.1 嚴格分級底線：
+  // v3.8.1 嚴格分級與雙重流動性底線：
   // 1. 可操作買點 (RIGHT_BUY / LEFT_PROBE)：buyRatingScore >= 50 才能進入主清單
   // 2. 基本面觀察池 (WATCH_POOL)：允許 buyRatingScore >= 40 且 籌碼分 >= 20（保留 >= 50 分但因盤中大跌降級進觀察池的標的）
   const qualifiedResults = results.filter((s) => {
-    if ((s.volumeAvg5d ?? 0) < 2000 || !s.isLowBase || !s.isProfitable || !s.isRevGrowing) {
+    if (!passesLiquidityFilter(s.price, s.volumeAvg5d ?? 0) || !s.isLowBase || !s.isProfitable || !s.isRevGrowing) {
       return false;
     }
     const score = s.buyRatingScore ?? 0;
@@ -6066,8 +6151,8 @@ async function scanTurnaroundStocks(): Promise<TurnaroundStockItem[]> {
           ? curVolumeLots
           : 0;
 
-      // v3.6.0 流動性門檻拉高至 >= 2,000 張
-      if (volumeAvg5d < 2000) {
+      // v3.8.1 雙重流動性門檻（張數 + 成交金額）
+      if (!passesLiquidityFilter(curPrice, volumeAvg5d)) {
         continue;
       }
 
@@ -6089,7 +6174,7 @@ async function scanTurnaroundStocks(): Promise<TurnaroundStockItem[]> {
 
       const isAboveMa20 = curPrice >= ma20;
       const isMa20FlatOrRising = ma20 >= prevMa20 * 0.995;
-      const isLiquidityPass = volumeAvg5d >= 2000;
+      const isLiquidityPass = passesLiquidityFilter(curPrice, volumeAvg5d);
       const isAtrPass = atrPct >= 2.2;
       const isProfitable = cached.sumEps !== null && cached.sumEps !== undefined && cached.sumEps > 0;
       const isCumRevPositive =
@@ -6131,8 +6216,10 @@ async function scanTurnaroundStocks(): Promise<TurnaroundStockItem[]> {
           ? Math.min(...cached.lows.slice(-5), todayLow)
           : Math.min(curPrice * 0.95, todayLow);
       const priceAboveMa5 = curPrice >= ma5;
-      const isVolumeExpanding = volumeAvg5d > 0 && curVolumeLots >= volumeAvg5d * 1.3;
+      const estVolume = isIntraday ? estimateIntradayVolume(curVolumeLots, marketStatus.elapsed) : curVolumeLots;
       const volumeRatio = volumeAvg5d > 0 ? Number((curVolumeLots / volumeAvg5d).toFixed(2)) : 1.0;
+      const estVolumeRatio = volumeAvg5d > 0 ? Number((estVolume / volumeAvg5d).toFixed(2)) : 1.0;
+      const isVolumeExpanding = volumeAvg5d > 0 && estVolume >= volumeAvg5d * 1.3;
 
       const alphaToday = Number((changePercent - taiexChangePercent).toFixed(2));
       const updateTime = item.time || marketStatus.timeString;
@@ -6219,6 +6306,11 @@ async function scanTurnaroundStocks(): Promise<TurnaroundStockItem[]> {
       const targetPrice = tactic.targetPrice;
       const suggestedEntryPrice = tactic.suggestedEntryPrice;
 
+      const resolvedOpenPrice =
+        item.open && item.open > 0
+          ? Number(item.open.toFixed(2))
+          : prevClose;
+
       const turnaroundItem: TurnaroundStockItem = {
         symbol: item.code,
         name: item.name,
@@ -6227,13 +6319,18 @@ async function scanTurnaroundStocks(): Promise<TurnaroundStockItem[]> {
         isPriorityWhiteList,
         market: '上市',
         price: curPrice,
+        openPrice: resolvedOpenPrice,
         change,
         changePercent,
         prevClose,
         volume: curVolumeLots,
         volumeAvg5d,
+        volumeRatio,
+        estVolumeRatio,
         ma20,
+        ma10,
         ma5,
+        bias20ma,
         atr20,
         atrPct,
         updateTime,
@@ -6260,6 +6357,8 @@ async function scanTurnaroundStocks(): Promise<TurnaroundStockItem[]> {
         positionSizingHint: tierInfo.positionSizingHint,
         trustNet5d: inst5d.trustNet5d,
         foreignNet5d: inst5d.foreignNet5d,
+        instNet5d: inst5d.foreignNet5d + inst5d.trustNet5d,
+        trustNet10d: inst5d.trustNet5d,
         catalyst,
         stopLossPrice: tactic.stopLossPrice,
         targetPrice,
@@ -6288,11 +6387,11 @@ async function scanTurnaroundStocks(): Promise<TurnaroundStockItem[]> {
     }
   }
 
-  // v3.7.1 嚴格分級底線：
+  // v3.8.1 嚴格分級與雙重流動性底線：
   // 1. 可操作買點 (RIGHT_BUY / LEFT_PROBE)：buyRatingScore >= 50 才能進入主清單
   // 2. 基本面觀察池 (WATCH_POOL)：允許 buyRatingScore >= 40 且 籌碼分 >= 20（保留 >= 50 分但因盤中大跌降級進觀察池的標的）
   const qualifiedResults = results.filter((s) => {
-    if ((s.volumeAvg5d ?? 0) < 2000 || !s.isLowBase || !s.isProfitable || !s.isRevGrowing) {
+    if (!passesLiquidityFilter(s.price, s.volumeAvg5d ?? 0) || !s.isLowBase || !s.isProfitable || !s.isRevGrowing) {
       return false;
     }
     const score = s.buyRatingScore ?? 0;
@@ -6413,7 +6512,7 @@ async function getTurnaroundData(force = false): Promise<TurnaroundScreenerRespo
     const liveTaiex = rtIndices.taiex ?? marketCache?.data?.taiex ?? null;
     const marketRegime = await getMarketRegime(liveTaiex).catch(() => undefined);
     const allStocks = rawStocks.filter((s) => {
-      if ((s.volumeAvg5d ?? 0) < 2000) return false;
+      if (!passesLiquidityFilter(s.price, s.volumeAvg5d ?? 0)) return false;
       const score = s.buyRatingScore ?? 0;
       const chip = s.buyRatingBreakdown?.chip ?? 0;
       if (s.turnaroundTier === 'RIGHT_BUY' || s.turnaroundTier === 'LEFT_PROBE') {
@@ -7807,6 +7906,7 @@ app.get('/api/market/quotes', async (req: Request, res: Response) => {
         change,
         changePercent,
         prevClose,
+        open: q?.open,
         volumeLots: q?.volumeLots || 0,
         updateTime: q?.time || '',
         industryTheme,
@@ -7827,10 +7927,52 @@ app.get('/api/market/quotes', async (req: Request, res: Response) => {
 const USER_PORTFOLIO_STORE_FILE = path.join(process.cwd(), '.user_portfolio_store.json');
 const PORTFOLIO_DISK_CACHE_FILE = path.join(process.cwd(), '.cached_portfolio.json');
 
+interface WatchRadarItem {
+  symbol: string;
+  name: string;
+  strategyType: 'momentum' | 'turnaround';
+  targetEntryPrice: number;
+  stopLossPrice: number;
+  addedAt: string;
+  note?: string;
+  targetPrice?: number;
+  volumeAvg5d?: number;
+}
+
 interface UserStoreData {
   initialCapital: number;
   portfolio: any[];
   tradeHistory: any[];
+  watchRadarList: WatchRadarItem[];
+}
+
+function sanitizeWatchRadarList(raw: any): WatchRadarItem[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const cleaned: WatchRadarItem[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const symbol = String(item.symbol || '').trim();
+    if (!/^[1-9][0-9]{3}$/.test(symbol) || seen.has(symbol)) continue;
+    seen.add(symbol);
+    const targetEntryPrice = Number(item.targetEntryPrice ?? item.target_entry_price ?? 0);
+    const stopLossPrice = Number(item.stopLossPrice ?? item.stop_loss_price ?? 0);
+    const targetPrice = Number(item.targetPrice ?? item.target_price ?? 0);
+    const volumeAvg5d = Number(item.volumeAvg5d ?? item.volume_avg_5d ?? 0);
+    cleaned.push({
+      symbol,
+      name: String(item.name || getStockName(symbol)).trim().slice(0, 60),
+      strategyType: item.strategyType === 'turnaround' || item.strategy_type === 'turnaround' ? 'turnaround' : 'momentum',
+      targetEntryPrice: Number.isFinite(targetEntryPrice) && targetEntryPrice > 0 ? Number(targetEntryPrice.toFixed(2)) : 0,
+      stopLossPrice: Number.isFinite(stopLossPrice) && stopLossPrice > 0 ? Number(stopLossPrice.toFixed(2)) : 0,
+      addedAt: String(item.addedAt || item.added_at || new Date().toISOString()).slice(0, 40),
+      note: item.note ? String(item.note).trim().slice(0, 300) : '',
+      ...(Number.isFinite(targetPrice) && targetPrice > 0 ? { targetPrice: Number(targetPrice.toFixed(2)) } : {}),
+      ...(Number.isFinite(volumeAvg5d) && volumeAvg5d > 0 ? { volumeAvg5d: Math.round(volumeAvg5d) } : {}),
+    });
+    if (cleaned.length >= 50) break;
+  }
+  return cleaned;
 }
 
 function readLocalUserStore(): UserStoreData {
@@ -7841,6 +7983,7 @@ function readLocalUserStore(): UserStoreData {
         initialCapital: typeof parsed.initialCapital === 'number' ? parsed.initialCapital : 1000000,
         portfolio: Array.isArray(parsed.portfolio) ? parsed.portfolio : [],
         tradeHistory: Array.isArray(parsed.tradeHistory) ? parsed.tradeHistory : [],
+        watchRadarList: sanitizeWatchRadarList(parsed.watchRadarList),
       };
     }
   } catch (e) {
@@ -7856,6 +7999,7 @@ function readLocalUserStore(): UserStoreData {
           initialCapital: 1000000,
           portfolio: old,
           tradeHistory: [],
+          watchRadarList: [],
         };
       }
     }
@@ -7865,6 +8009,7 @@ function readLocalUserStore(): UserStoreData {
     initialCapital: 1000000,
     portfolio: [],
     tradeHistory: [],
+    watchRadarList: [],
   };
 }
 
@@ -7881,6 +8026,7 @@ async function getUserData(): Promise<{
   initialCapital: number;
   portfolio: any[];
   tradeHistory: any[];
+  watchRadarList: WatchRadarItem[];
   syncStatus: { connected: boolean; provider: 'supabase' | 'local_store'; message: string };
 }> {
   const local = readLocalUserStore();
@@ -7897,17 +8043,47 @@ async function getUserData(): Promise<{
   }
 
   try {
-    // 1. user_settings
+    // 1. user_settings (含 watch_radar_list 欄位優雅降級讀取，絕不影響既有 initial_capital)
     let initialCapital = local.initialCapital;
+    let watchRadarList: WatchRadarItem[] = local.watchRadarList;
+    let loadedWatchRadarFromCloud = false;
     try {
-      const { data: setRes, error: setError } = await supabase.from('user_settings').select('initial_capital').limit(1);
+      const { data: setRes, error: setError } = await supabase
+        .from('user_settings')
+        .select('initial_capital, watch_radar_list')
+        .limit(1);
       if (setError) {
-        console.warn('[Supabase] user_settings query note:', setError.message);
-      } else if (setRes && setRes.length > 0 && setRes[0].initial_capital !== undefined) {
-        initialCapital = Number(setRes[0].initial_capital) || initialCapital;
+        // 若尚未建立 watch_radar_list 欄位，優雅退回原欄位查詢
+        const { data: baseSet, error: baseErr } = await supabase
+          .from('user_settings')
+          .select('initial_capital')
+          .limit(1);
+        if (baseErr) {
+          console.warn('[Supabase] user_settings query note:', baseErr.message);
+        } else if (baseSet && baseSet.length > 0 && baseSet[0].initial_capital !== undefined) {
+          initialCapital = Number(baseSet[0].initial_capital) || initialCapital;
+        }
+      } else if (setRes && setRes.length > 0) {
+        if (setRes[0].initial_capital !== undefined) {
+          initialCapital = Number(setRes[0].initial_capital) || initialCapital;
+        }
+        if (Array.isArray(setRes[0].watch_radar_list)) {
+          watchRadarList = sanitizeWatchRadarList(setRes[0].watch_radar_list);
+          loadedWatchRadarFromCloud = true;
+        }
       }
     } catch (e: any) {
       console.warn('[Supabase] Error reading user_settings:', e?.message || e);
+    }
+
+    // 1-2. 若 user_settings 未含 watch_radar_list，嘗試讀取 user_watch_radar 表（選用備援表）
+    if (!loadedWatchRadarFromCloud) {
+      try {
+        const { data: radarRows, error: radarErr } = await supabase.from('user_watch_radar').select('*');
+        if (!radarErr && Array.isArray(radarRows) && radarRows.length > 0) {
+          watchRadarList = sanitizeWatchRadarList(radarRows);
+        }
+      } catch {}
     }
 
     // 2. user_portfolio
@@ -7968,12 +8144,13 @@ async function getUserData(): Promise<{
     }
 
     // Update local cache
-    writeLocalUserStore({ initialCapital, portfolio, tradeHistory });
+    writeLocalUserStore({ initialCapital, portfolio, tradeHistory, watchRadarList });
 
     return {
       initialCapital,
       portfolio,
       tradeHistory,
+      watchRadarList,
       syncStatus: {
         connected: true,
         provider: 'supabase',
@@ -7993,6 +8170,62 @@ async function getUserData(): Promise<{
   }
 }
 
+async function saveWatchRadarList(items: any[]): Promise<WatchRadarItem[]> {
+  const sanitized = sanitizeWatchRadarList(items);
+  const current = readLocalUserStore();
+  writeLocalUserStore({
+    ...current,
+    watchRadarList: sanitized,
+  });
+
+  if (!supabase) {
+    console.log(`[UserStore] Saved watchRadarList locally (${sanitized.length} items)`);
+    return sanitized;
+  }
+
+  // 1. 優先嘗試寫入 user_settings.watch_radar_list（JSONB 欄位）
+  try {
+    const { error: setErr } = await supabase.from('user_settings').upsert({
+      id: 'default_user',
+      initial_capital: current.initialCapital,
+      watch_radar_list: sanitized,
+    });
+    if (!setErr) {
+      console.log(`[Supabase] Saved ${sanitized.length} items to user_settings.watch_radar_list`);
+      return sanitized;
+    }
+    // 2. 若 user_settings 尚未建立該欄位，靜默嘗試備援表 user_watch_radar
+    const rows = sanitized.map((item) => ({
+      symbol: item.symbol,
+      name: item.name,
+      strategy_type: item.strategyType,
+      target_entry_price: item.targetEntryPrice,
+      stop_loss_price: item.stopLossPrice,
+      added_at: item.addedAt,
+      note: item.note || '',
+    }));
+    if (rows.length > 0) {
+      const { error: tblErr } = await supabase.from('user_watch_radar').upsert(rows);
+      if (!tblErr) {
+        const syms = rows.map((r) => `"${r.symbol}"`).join(',');
+        await supabase.from('user_watch_radar').delete().not('symbol', 'in', `(${syms})`);
+        console.log(`[Supabase] Saved ${rows.length} items to user_watch_radar`);
+        return sanitized;
+      }
+    } else {
+      const { error: clrErr } = await supabase.from('user_watch_radar').delete().neq('symbol', '___none___');
+      if (!clrErr) {
+        console.log('[Supabase] Cleared user_watch_radar');
+        return sanitized;
+      }
+    }
+    console.warn('[Supabase] watch_radar_list column/table not yet provisioned; persisted safely in local store.');
+  } catch (err: any) {
+    console.warn('[Supabase] Watch radar sync fallback to local store:', err?.message || err);
+  }
+  return sanitized;
+}
+
 async function saveUserData(portfolio: any[], initialCapital?: number) {
   const current = readLocalUserStore();
   const cap = typeof initialCapital === 'number' ? initialCapital : current.initialCapital;
@@ -8000,6 +8233,7 @@ async function saveUserData(portfolio: any[], initialCapital?: number) {
     initialCapital: cap,
     portfolio,
     tradeHistory: current.tradeHistory,
+    watchRadarList: current.watchRadarList,
   };
   writeLocalUserStore(updated);
 
@@ -8207,6 +8441,35 @@ app.post('/api/user/portfolio', async (req: Request, res: Response) => {
   } catch (err: any) {
     console.error('Error in POST /api/user/portfolio:', err);
     return res.status(500).json({ error: 'Failed to update user portfolio' });
+  }
+});
+
+// 7.1-2 積極觀察清單 (Watch Radar List) API
+app.get('/api/user/watch-radar', async (_req: Request, res: Response) => {
+  try {
+    const data = await getUserData();
+    return res.json({ watchRadarList: data.watchRadarList || [] });
+  } catch (err: any) {
+    console.error('Error in GET /api/user/watch-radar:', err);
+    return res.status(500).json({ error: 'Failed to fetch watch radar list' });
+  }
+});
+
+app.post('/api/user/watch-radar', async (req: Request, res: Response) => {
+  try {
+    const rawList = Array.isArray(req.body?.watchRadarList)
+      ? req.body.watchRadarList
+      : Array.isArray(req.body)
+      ? req.body
+      : null;
+    if (!rawList) {
+      return res.status(400).json({ error: 'watchRadarList must be an array' });
+    }
+    const saved = await saveWatchRadarList(rawList);
+    return res.json({ success: true, count: saved.length, watchRadarList: saved });
+  } catch (err: any) {
+    console.error('Error in POST /api/user/watch-radar:', err);
+    return res.status(500).json({ error: 'Failed to save watch radar list' });
   }
 });
 
@@ -8916,6 +9179,23 @@ const lineAlertedToday = new Set<string>();
 let lineAlertLastDate = '';
 const lineScreenerAlertedToday = new Set<string>();
 let lineScreenerAlertLastDate = '';
+const lineWatchRadarAlertedToday = new Set<string>();
+let lineWatchRadarAlertLastDate = '';
+const lineTaiexLevelAlertedToday = new Set<string>();
+let lineTaiexLevelAlertLastDate = '';
+let taiexBreakoutStreak: { date: string; r1Count: number; r2Count: number } = {
+  date: '',
+  r1Count: 0,
+  r2Count: 0,
+};
+let dailyLockedTaiexLevels: {
+  date: string;
+  pivotPoint: number;
+  resistance1: number;
+  resistance2: number;
+  support1: number;
+  ma20: number;
+} | null = null;
 
 /**
  * 共用 LINE 主動推播函式
@@ -8965,12 +9245,14 @@ async function sendLinePushMessage(text: string): Promise<boolean> {
 }
 
 /**
- * v3.7.2：從 6 大實戰模組早報 Markdown 擷取完整濃縮 6 大實戰模組精華版供 LINE 推播
- * 納入第 5 模組「今日產業重大訊息與外資最新評等（限 3 條）」，總字數控制在 2,300 字內
+ * v3.8.0：鎖定早報 6 大實戰模組完整性，為每個模組分配固定字數上限 (260~350 字，總計約 2,000 字)，
+ * 確保第 5 節「今日產業與重點個股重大新聞」與第 6 節「SOP & 未來一週關鍵事件」永遠不會被尾端截斷！
  */
 function formatMorningBriefingForLine(dateStr: string, markdown: string): string {
   const extractSection = (num: number): string => {
-    const regex = new RegExp(`#{2,4}\\s*${num}[\\.、:\\s][^\\n]*\\n([\\s\\S]*?)(?=\\n#{2,4}\\s*\\d+[\\.、:\\s]|$)`);
+    const regex = new RegExp(
+      `(?:^|\\n)(?:#{1,4}\\s*|\\*\\*\\s*)?${num}[\\.、:\\s][^\\n]*\\n([\\s\\S]*?)(?=\\n(?:#{1,4}\\s*|\\*\\*\\s*)?\\d+[\\.、:\\s]|$)`
+    );
     const match = markdown.match(regex);
     if (!match || !match[1]) return '';
     return match[1]
@@ -8994,7 +9276,10 @@ function formatMorningBriefingForLine(dateStr: string, markdown: string): string
         kept.push(trimmed);
         len += trimmed.length + 1;
       } else {
-        if (kept.length === 0) {
+        const remaining = maxLen - len - 2;
+        if (remaining >= 24) {
+          kept.push(trimmed.slice(0, remaining) + '…');
+        } else if (kept.length === 0) {
           kept.push(trimmed.slice(0, maxLen - 1) + '…');
         }
         break;
@@ -9003,13 +9288,14 @@ function formatMorningBriefingForLine(dateStr: string, markdown: string): string
     return kept.join('\n');
   };
 
+  // 各模組獨立預算總上限 = 260 + 300 + 280 + 300 + 340 + 350 = 1,830 字（加標題頁尾約 2,080 字，永不截斷第 5、6 節）
   const sectionSpecs: Array<{ num: number; label: string; maxLen: number }> = [
-    { num: 1, label: '1️⃣【盤勢一句話定調與漲跌原因】', maxLen: 280 },
-    { num: 2, label: '2️⃣【量價結構與反彈性質判別】', maxLen: 350 },
-    { num: 3, label: '3️⃣【大盤關鍵點位（極簡版）】', maxLen: 260 },
-    { num: 4, label: '4️⃣【籌碼・融資維持率與匯率風向】', maxLen: 330 },
-    { num: 5, label: '5️⃣【產業重大訊息與外資評等 (Top 3)】', maxLen: 360 },
-    { num: 6, label: '6️⃣【盤中作戰 SOP & 本週關鍵事件】', maxLen: 380 },
+    { num: 1, label: '1️⃣【盤勢一句話定調與漲跌原因】', maxLen: 260 },
+    { num: 2, label: '2️⃣【量價結構與反彈性質判別】', maxLen: 300 },
+    { num: 3, label: '3️⃣【大盤關鍵點位 (Pivot/R1/R2/S1)】', maxLen: 280 },
+    { num: 4, label: '4️⃣【籌碼・融資維持率與匯率風向】', maxLen: 300 },
+    { num: 5, label: '5️⃣【產業與重點個股重大新聞 (Top 3)】', maxLen: 340 },
+    { num: 6, label: '6️⃣【盤中作戰 SOP & 未來一週事件】', maxLen: 350 },
   ];
 
   const blocks: string[] = [];
@@ -9026,12 +9312,7 @@ function formatMorningBriefingForLine(dateStr: string, markdown: string): string
   const footer = `🔗 完整報告與量化選股雷達：\n${SITE_PUBLIC_URL}`;
   if (blocks.length > 0) {
     const header = `📅 ${dateStr} 台股早盤 6 大實戰精華`;
-    let combined = `${header}\n\n${blocks.join('\n\n')}`;
-    const maxBodyLen = 2300 - footer.length - 4;
-    if (combined.length > maxBodyLen) {
-      combined = combined.slice(0, maxBodyLen).replace(/\n[^\n]*$/, '') + '\n…';
-    }
-    return `${combined}\n\n${footer}`;
+    return `${header}\n\n${blocks.join('\n\n')}\n\n${footer}`;
   }
 
   const fallbackSummary = markdown.replace(/\*\*/g, '').replace(/^#+\s*/gm, '').trim().slice(0, 1950);
@@ -9105,11 +9386,13 @@ async function checkPortfolioAlertsAndNotify(): Promise<number> {
     key: string;
     symbol: string;
     name: string;
-    type: 'STOP_LOSS' | 'TAKE_PROFIT';
+    type: 'STOP_LOSS' | 'TAKE_PROFIT' | 'TRAILING_BREAKEVEN';
     currentPrice: number;
     entryPrice: number;
+    stopLossPrice: number;
     triggerPrice: number;
     pnlPct: number;
+    ma5?: number;
   }
 
   const pendingAlerts: PendingAlert[] = [];
@@ -9141,6 +9424,7 @@ async function checkPortfolioAlertsAndNotify(): Promise<number> {
           type: 'STOP_LOSS',
           currentPrice,
           entryPrice,
+          stopLossPrice,
           triggerPrice: stopLossPrice,
           pnlPct,
         });
@@ -9159,8 +9443,30 @@ async function checkPortfolioAlertsAndNotify(): Promise<number> {
           type: 'TAKE_PROFIT',
           currentPrice,
           entryPrice,
+          stopLossPrice,
           triggerPrice: targetPrice,
           pnlPct,
+        });
+      }
+    }
+
+    // 3. v3.8.0 移動停利保本提醒：未實現獲利達 >= +5% 且目前停損價仍低於成本價
+    if (entryPrice > 0 && pnlPct >= 5.0 && stopLossPrice < entryPrice) {
+      const key = `${todayTaipeiDate}:${symbol}:TRAILING_BREAKEVEN`;
+      if (!lineAlertedToday.has(key) && !seenKeysThisRun.has(key)) {
+        seenKeysThisRun.add(key);
+        const suggestedBreakevenStop = Number((entryPrice * 1.01).toFixed(2));
+        pendingAlerts.push({
+          key,
+          symbol,
+          name,
+          type: 'TRAILING_BREAKEVEN',
+          currentPrice,
+          entryPrice,
+          stopLossPrice,
+          triggerPrice: suggestedBreakevenStop,
+          pnlPct,
+          ma5: typeof item?.ma5 === 'number' && item.ma5 > 0 ? Number(item.ma5.toFixed(2)) : undefined,
         });
       }
     }
@@ -9178,13 +9484,25 @@ async function checkPortfolioAlertsAndNotify(): Promise<number> {
   });
 
   const lines = pendingAlerts.map((a) => {
+    const pnlStr = `${a.pnlPct >= 0 ? '+' : ''}${a.pnlPct}%`;
+    if (a.type === 'TRAILING_BREAKEVEN') {
+      const ma5Hint = a.ma5 ? ` 或 5MA ($${a.ma5})` : ' 或 5MA';
+      return (
+        `🛡️【移動停利保本提醒】｜${a.symbol} ${a.name}\n` +
+        `現價 $${a.currentPrice}｜成本 $${a.entryPrice} (${pnlStr})\n` +
+        `目前停損 $${a.stopLossPrice} 仍低於成本，建議將停損防守價上移至成本 +1% ($${a.triggerPrice})${ma5Hint}，鎖住獲利避免大幅回吐`
+      );
+    }
     const badge = a.type === 'STOP_LOSS' ? '🔴 觸及停損' : '🟢 觸及停利';
     const triggerLabel = a.type === 'STOP_LOSS' ? '停損價' : '目標價';
-    const pnlStr = `${a.pnlPct >= 0 ? '+' : ''}${a.pnlPct}%`;
     return `${badge}｜${a.symbol} ${a.name}\n現價 $${a.currentPrice}｜成本 $${a.entryPrice} (${pnlStr})\n觸發${triggerLabel}：$${a.triggerPrice}`;
   });
 
-  const message = `🚨【盤中持股風控快訊】(${todayTaipeiDate} ${taipeiTimeStr})\n\n${lines.join('\n\n')}\n\n🔗 前往調整持股與操作紀錄：\n${SITE_PUBLIC_URL}`;
+  const onlyBreakeven = pendingAlerts.every((a) => a.type === 'TRAILING_BREAKEVEN');
+  const headerTitle = onlyBreakeven
+    ? `🛡️【移動停利保本提醒】(${todayTaipeiDate} ${taipeiTimeStr})`
+    : `🚨【盤中持股風控快訊】(${todayTaipeiDate} ${taipeiTimeStr})`;
+  const message = `${headerTitle}\n\n${lines.join('\n\n')}\n\n🔗 前往調整持股與停損設定：\n${SITE_PUBLIC_URL}`;
 
   const sent = await sendLinePushMessage(message);
   if (sent) {
@@ -9304,7 +9622,9 @@ async function checkIntradayScreenerAndNotify(options?: { force?: boolean }): Pr
     changePercent: number;
     score: number;
     alphaToday: number;
-    isJustLaunching: boolean;
+    volRatio: number;
+    isBreakoutSignal: boolean;
+    isLaunchSignal: boolean;
     strategyTag: string;
     entryRangeText: string;
     stopLossPrice: number;
@@ -9312,86 +9632,207 @@ async function checkIntradayScreenerAndNotify(options?: { force?: boolean }): Pr
 
   const candidateMap = new Map<string, ScreenerPushCandidate>();
 
-  // 1. 掃描強勢動能／波段認養池 (buyRatingScore >= 65；大盤偏空煞車時僅限 alphaToday > 1.5 強勢抗跌股)
+  /**
+   * v3.8.1 盤中選股推播「必備底線 + 攻擊訊號 2 選 1」統一檢核器
+   * 必備底線 (全數通過)：
+   *   1) 雙重流動性 passesLiquidityFilter(price, volumeAvg5d)
+   *   2) 籌碼健康：5 日法人合計淨買超 > 0 且 投信 10 日淨買超 >= 0（不可投信倒貨）
+   *   3) 價位與紅 K 安全：price >= ma5 && price >= ma20 && bias20ma <= 10 && changePercent > 0 && price >= openPrice
+   * 攻擊訊號 (2 選 1 命中其一)：
+   *   A) 🟢 正式突破達標：多頭排列 (ma5 > ma10 > ma20) 且 預估量比 >= 1.2x
+   *   B) ⚡ 帶量剛翻多起漲：預估量比 >= 1.3x 且 今日漲幅落在 +1.5% ~ +5.0%
+   */
+  const evaluateAttackQualification = (params: {
+    price: number;
+    openPrice?: number;
+    volumeAvg5d: number;
+    instNet5d: number;
+    trustNet10d: number;
+    ma5: number;
+    ma10: number;
+    ma20: number;
+    bias20ma: number;
+    changePercent: number;
+    estVolumeRatio: number;
+  }): { passed: boolean; isBreakoutSignal: boolean; isLaunchSignal: boolean } => {
+    const {
+      price,
+      openPrice,
+      volumeAvg5d,
+      instNet5d,
+      trustNet10d,
+      ma5,
+      ma10,
+      ma20,
+      bias20ma,
+      changePercent,
+      estVolumeRatio,
+    } = params;
+
+    // 必備底線 1：雙重流動性
+    if (!passesLiquidityFilter(price, volumeAvg5d)) {
+      return { passed: false, isBreakoutSignal: false, isLaunchSignal: false };
+    }
+    // 必備底線 2：籌碼健康
+    if (instNet5d <= 0 || trustNet10d < 0) {
+      return { passed: false, isBreakoutSignal: false, isLaunchSignal: false };
+    }
+    // 必備底線 3：均線安全 + 乖離不追高 + 當日必為紅 K 收漲（嚴禁推播負報酬下跌股）
+    if (ma5 <= 0 || ma20 <= 0 || price < ma5 || price < ma20) {
+      return { passed: false, isBreakoutSignal: false, isLaunchSignal: false };
+    }
+    if (bias20ma > 10) {
+      return { passed: false, isBreakoutSignal: false, isLaunchSignal: false };
+    }
+    const isRedPositive = changePercent > 0 && (openPrice && openPrice > 0 ? price >= openPrice : true);
+    if (!isRedPositive) {
+      return { passed: false, isBreakoutSignal: false, isLaunchSignal: false };
+    }
+
+    // 攻擊訊號 2 選 1
+    const isBreakoutSignal = ma10 > 0 && ma5 > ma10 && ma10 > ma20 && estVolumeRatio >= 1.2;
+    const isLaunchSignal = estVolumeRatio >= 1.3 && changePercent >= 1.5 && changePercent <= 5.0;
+
+    return {
+      passed: isBreakoutSignal || isLaunchSignal,
+      isBreakoutSignal,
+      isLaunchSignal,
+    };
+  };
+
+  // 1. 掃描強勢動能／波段認養池
   for (const s of screenerData.allStocks || []) {
-    const score = s.buyRatingScore ?? 0;
-    if (score < 65) continue;
+    const symbol = String(s.symbol || '').trim();
+    if (!symbol) continue;
     if (s.entryTactic === 'BEARISH_BROKEN') continue;
     const alpha = s.alphaToday ?? 0;
     if (isBearMarketBrake && alpha <= 1.5) continue;
 
     const volRatio = s.estVolumeRatio ?? s.volumeRatio ?? 0;
-    const isJustLaunching = s.changePercent >= 1.0 && s.changePercent <= 4.5 && volRatio >= 1.2;
+    const instNet5d =
+      s.instNet5d ??
+      ((s.foreignNet5d ?? s.foreignNetLots ?? 0) + (s.trustNetLots ?? 0));
+    const trustNet10d = s.trustNet10d ?? s.trustNetLots ?? 0;
 
-    const baseTag = isBearMarketBrake
-      ? `🛡️ 逆勢抗跌 (Alpha +${alpha.toFixed(1)}%)`
-      : s.isIntradaySignal
-      ? '🔥 動能突破'
-      : '📌 波段認養';
-    const strategyTag = isJustLaunching ? `⚡ 剛起漲發動｜${baseTag}` : baseTag;
+    const evalRes = evaluateAttackQualification({
+      price: s.price,
+      openPrice: s.openPrice,
+      volumeAvg5d: s.volumeAvg5d ?? 0,
+      instNet5d,
+      trustNet10d,
+      ma5: s.ma5 ?? 0,
+      ma10: s.ma10 ?? 0,
+      ma20: s.ma20 ?? 0,
+      bias20ma: s.bias20ma ?? 99,
+      changePercent: s.changePercent,
+      estVolumeRatio: volRatio,
+    });
+    if (!evalRes.passed) continue;
+
+    const score = s.buyRatingScore ?? 0;
+    const signalTags: string[] = [];
+    if (evalRes.isBreakoutSignal) signalTags.push('🟢 正式突破達標');
+    if (evalRes.isLaunchSignal) signalTags.push('⚡ 帶量剛翻多起漲');
+    if (isBearMarketBrake) signalTags.push(`🛡️ 逆勢抗跌 Alpha +${alpha.toFixed(1)}%`);
 
     const entryCenter = s.suggestedEntryPrice && s.suggestedEntryPrice > 0 ? s.suggestedEntryPrice : s.price;
     const entryLow = Number((entryCenter * 0.99).toFixed(1));
     const entryHigh = Number((entryCenter * 1.015).toFixed(1));
     const entryRangeText = `$${entryLow} ~ $${entryHigh}`;
     const stopLoss = Number((s.trailingStopPrice && s.trailingStopPrice > 0 ? s.trailingStopPrice : s.stopLossPrice).toFixed(1));
+    const displayName = (s.name || '').trim() || getStockName(symbol);
 
-    candidateMap.set(s.symbol, {
-      symbol: s.symbol,
-      name: s.name,
+    candidateMap.set(symbol, {
+      symbol,
+      name: displayName,
       price: s.price,
       changePercent: s.changePercent,
       score,
       alphaToday: alpha,
-      isJustLaunching,
-      strategyTag,
+      volRatio,
+      isBreakoutSignal: evalRes.isBreakoutSignal,
+      isLaunchSignal: evalRes.isLaunchSignal,
+      strategyTag: signalTags.join('｜'),
       entryRangeText,
       stopLossPrice: stopLoss,
     });
   }
 
-  // 2. 掃描低基期轉型池 (RIGHT_BUY / LEFT_PROBE 且 buyRatingScore >= 60)
+  // 2. 掃描低基期轉型池 (需符合相同「必備底線 + 攻擊訊號 2 選 1」)
   for (const t of turnaroundData.allStocks || []) {
-    const score = t.buyRatingScore ?? 0;
-    if (score < 60) continue;
+    const symbol = String(t.symbol || '').trim();
+    if (!symbol) continue;
     if (t.turnaroundTier !== 'RIGHT_BUY' && t.turnaroundTier !== 'LEFT_PROBE') continue;
 
-    const tierTag =
-      t.turnaroundTier === 'RIGHT_BUY'
-        ? '🟢 低基期右側買點'
-        : '🟡 低基期左側試單 (1/3倉)';
-    const entryCenter = t.suggestedEntryPrice && t.suggestedEntryPrice > 0 ? t.suggestedEntryPrice : t.price;
-    const entryRangeText =
-      t.turnaroundTier === 'LEFT_PROBE'
-        ? `現價 $${t.price.toFixed(1)} 附近 1/3 試單`
-        : `$${Number((entryCenter * 0.99).toFixed(1))} ~ $${Number((entryCenter * 1.015).toFixed(1))}`;
-    const stopLoss = Number((t.trailingStopPrice && t.trailingStopPrice > 0 ? t.trailingStopPrice : t.stopLossPrice).toFixed(1));
     const alpha = t.alphaToday ?? 0;
+    if (isBearMarketBrake && alpha <= 1.5) continue;
 
-    const existing = candidateMap.get(t.symbol);
+    const ma5 = t.ma5 ?? 0;
+    const ma20 = t.ma20 ?? 0;
+    const ma10 = t.ma10 ?? 0;
+    const bias20ma =
+      t.bias20ma !== undefined
+        ? t.bias20ma
+        : ma20 > 0
+        ? Number((((t.price - ma20) / ma20) * 100).toFixed(1))
+        : 99;
+    const volRatio = t.estVolumeRatio ?? t.volumeRatio ?? 0;
+    const instNet5d = t.instNet5d ?? ((t.foreignNet5d ?? 0) + (t.trustNet5d ?? 0));
+    const trustNet10d = t.trustNet10d ?? t.trustNet5d ?? 0;
+
+    const evalRes = evaluateAttackQualification({
+      price: t.price,
+      openPrice: t.openPrice,
+      volumeAvg5d: t.volumeAvg5d ?? 0,
+      instNet5d,
+      trustNet10d,
+      ma5,
+      ma10,
+      ma20,
+      bias20ma,
+      changePercent: t.changePercent,
+      estVolumeRatio: volRatio,
+    });
+    if (!evalRes.passed) continue;
+
+    const score = t.buyRatingScore ?? 0;
+    const signalTags: string[] = [];
+    if (evalRes.isBreakoutSignal) signalTags.push('🟢 正式突破達標');
+    if (evalRes.isLaunchSignal) signalTags.push('⚡ 帶量剛翻多起漲');
+    signalTags.push('💎 低基期右側轉強');
+
+    const entryCenter = t.suggestedEntryPrice && t.suggestedEntryPrice > 0 ? t.suggestedEntryPrice : t.price;
+    const entryRangeText = `$${Number((entryCenter * 0.99).toFixed(1))} ~ $${Number((entryCenter * 1.015).toFixed(1))}`;
+    const stopLoss = Number((t.trailingStopPrice && t.trailingStopPrice > 0 ? t.trailingStopPrice : t.stopLossPrice).toFixed(1));
+    const displayName = (t.name || '').trim() || getStockName(symbol);
+
+    const existing = candidateMap.get(symbol);
     if (!existing || score > existing.score) {
-      const isJustLaunching = existing?.isJustLaunching ?? false;
-      candidateMap.set(t.symbol, {
-        symbol: t.symbol,
-        name: t.name,
+      candidateMap.set(symbol, {
+        symbol,
+        name: displayName,
         price: t.price,
         changePercent: t.changePercent,
         score,
         alphaToday: alpha,
-        isJustLaunching,
-        strategyTag: isJustLaunching ? `⚡ 剛起漲發動｜${tierTag}` : tierTag,
+        volRatio,
+        isBreakoutSignal: evalRes.isBreakoutSignal,
+        isLaunchSignal: evalRes.isLaunchSignal,
+        strategyTag: signalTags.join('｜'),
         entryRangeText,
         stopLossPrice: stopLoss,
       });
     }
   }
 
-  // 過濾當日已通知標的（force=true 時略過去重）並依評分降序取前 5 檔
+  // 過濾當日已通知標的（force=true 時略過去重）並依評分 / 雙訊號優先降序取前 5 檔
   const freshCandidates = Array.from(candidateMap.values())
     .filter((c) => force || !lineScreenerAlertedToday.has(`${todayTaipeiDate}:${c.symbol}`))
     .sort((a, b) => {
+      const aBoth = a.isBreakoutSignal && a.isLaunchSignal ? 1 : 0;
+      const bBoth = b.isBreakoutSignal && b.isLaunchSignal ? 1 : 0;
+      if (bBoth !== aBoth) return bBoth - aBoth;
       if (b.score !== a.score) return b.score - a.score;
-      if (a.isJustLaunching !== b.isJustLaunching) return a.isJustLaunching ? -1 : 1;
       return b.alphaToday - a.alphaToday;
     })
     .slice(0, 5);
@@ -9410,14 +9851,15 @@ async function checkIntradayScreenerAndNotify(options?: { force?: boolean }): Pr
   }
 
   const brakeBanner = isBearMarketBrake
-    ? '🛡️ 大盤偏空煞車啟動（已見盤中止跌，僅精選抗跌股／低基期試單）\n\n'
+    ? '🛡️ 大盤偏空煞車啟動（已見盤中止跌，僅精選符合攻擊底線之抗跌發動股）\n\n'
     : '';
 
   const stockLines = freshCandidates.map((c, idx) => {
     const chgStr = `${c.changePercent >= 0 ? '+' : ''}${c.changePercent.toFixed(2)}%`;
+    const displayName = (c.name || '').trim() || getStockName(c.symbol);
     return (
-      `${idx + 1}. ${c.symbol} ${c.name}｜$${c.price.toFixed(1)} (${chgStr})｜評分 ${c.score}\n` +
-      `   標籤：${c.strategyTag}\n` +
+      `${idx + 1}. ${c.symbol} ${displayName}｜$${c.price.toFixed(1)} (${chgStr})｜量比 ${c.volRatio.toFixed(1)}x｜評分 ${c.score}\n` +
+      `   訊號：${c.strategyTag}\n` +
       `   進場：${c.entryRangeText}｜硬停損：$${c.stopLossPrice}`
     );
   });
@@ -9451,13 +9893,466 @@ async function checkIntradayScreenerAndNotify(options?: { force?: boolean }): Pr
   };
 }
 
+/**
+ * v3.8.0：積極觀察清單 (Watch Radar) 盤中進場訊號自動巡檢與 LINE 推播 (09:05 ~ 13:25 每 5 分鐘)
+ * 條件 1 (回測低接訊號)：現價回測至 targetEntryPrice ±1.5% 區間內且當日跌幅 > -2%
+ * 條件 2 (出量起漲訊號)：當日漲幅落在 +1.5% ~ +5.0%、收紅 K (現價 >= 開盤價) 且預估量比 >= 1.2x
+ */
+const watchRadarAvgVolCache = new Map<string, { date: string; avg5d: number }>();
+
+async function resolveAvg5dVolumeLots(symbol: string, itemAvg?: number): Promise<number> {
+  if (itemAvg && itemAvg > 0) return itemAvg;
+  const today = getTaipeiDateString();
+  const cached = watchRadarAvgVolCache.get(symbol);
+  if (cached && cached.date === today && cached.avg5d > 0) return cached.avg5d;
+
+  // 從既有選股快取查找
+  const fromScreener = screenerCache?.data?.allStocks?.find((s: any) => s.symbol === symbol)?.volumeAvg5d;
+  if (fromScreener && fromScreener > 0) {
+    watchRadarAvgVolCache.set(symbol, { date: today, avg5d: fromScreener });
+    return fromScreener;
+  }
+  const fromTurnaround = turnaroundCache?.data?.allStocks?.find((s: any) => s.symbol === symbol)?.volumeAvg5d;
+  if (fromTurnaround && fromTurnaround > 0) {
+    watchRadarAvgVolCache.set(symbol, { date: today, avg5d: fromTurnaround });
+    return fromTurnaround;
+  }
+
+  // 輕量備援：查詢 Yahoo 1mo 日 K 近 5 日均量 (張)
+  for (const suffix of ['.TW', '.TWO']) {
+    try {
+      const url = `https://query1.finance.yahoo.com/v8/finance/chart/${symbol}${suffix}?range=1mo&interval=1d`;
+      const res = await fetchWithTimeout(url, { headers: { 'User-Agent': 'Mozilla/5.0' } }, 4000);
+      if (res.ok) {
+        const json = await safeParseJsonResponse(res, `WatchRadar-Vol-${symbol}`);
+        const vols: number[] = (json?.chart?.result?.[0]?.indicators?.quote?.[0]?.volume || [])
+          .filter((v: any) => typeof v === 'number' && !isNaN(v) && v > 0);
+        if (vols.length >= 3) {
+          const slice = vols.slice(-6, -1).length >= 3 ? vols.slice(-6, -1) : vols.slice(-5);
+          const avgLots = Math.round(slice.reduce((a, b) => a + b, 0) / slice.length / 1000);
+          if (avgLots > 0) {
+            watchRadarAvgVolCache.set(symbol, { date: today, avg5d: avgLots });
+            return avgLots;
+          }
+        }
+      }
+    } catch {}
+  }
+  return 0;
+}
+
+async function checkWatchRadarAlertsAndNotify(options?: { force?: boolean }): Promise<{
+  pushed: boolean;
+  count: number;
+  symbols: string[];
+  preview: string;
+}> {
+  const force = Boolean(options?.force);
+  const todayTaipeiDate = getTaipeiDateString();
+
+  if (lineWatchRadarAlertLastDate && lineWatchRadarAlertLastDate !== todayTaipeiDate) {
+    lineWatchRadarAlertedToday.clear();
+  }
+  lineWatchRadarAlertLastDate = todayTaipeiDate;
+  for (const existingKey of Array.from(lineWatchRadarAlertedToday)) {
+    if (!existingKey.startsWith(`${todayTaipeiDate}:`)) {
+      lineWatchRadarAlertedToday.delete(existingKey);
+    }
+  }
+
+  const userData = await getUserData();
+  const watchList = Array.isArray(userData.watchRadarList) ? userData.watchRadarList : [];
+  if (watchList.length === 0) {
+    return { pushed: false, count: 0, symbols: [], preview: '' };
+  }
+
+  const symbols = Array.from(
+    new Set(watchList.map((w) => String(w.symbol || '').trim()).filter((s) => /^[1-9][0-9]{3}$/.test(s)))
+  );
+  if (symbols.length === 0) {
+    return { pushed: false, count: 0, symbols: [], preview: '' };
+  }
+
+  const quoteMap = await fetchBatchTWSEMisQuotes(symbols);
+  const marketStatus = getTaipeiMarketStatus();
+
+  interface TriggeredRadarItem {
+    symbol: string;
+    name: string;
+    price: number;
+    changePercent: number;
+    targetEntryPrice: number;
+    stopLossPrice: number;
+    estVolumeRatio: number;
+    reasons: string[];
+  }
+
+  const triggered: TriggeredRadarItem[] = [];
+
+  for (const item of watchList) {
+    const symbol = String(item.symbol || '').trim();
+    if (!/^[1-9][0-9]{3}$/.test(symbol)) continue;
+    const dedupKey = `${todayTaipeiDate}:${symbol}`;
+    if (!force && lineWatchRadarAlertedToday.has(dedupKey)) continue;
+
+    const q = quoteMap.get(symbol);
+    if (!q || q.price <= 0) continue;
+
+    const price = q.price;
+    const prevClose = q.prevClose > 0 ? q.prevClose : price;
+    const changePercent = Number((((price - prevClose) / prevClose) * 100).toFixed(2));
+    const openPrice = q.open && q.open > 0 ? q.open : prevClose;
+
+    const avg5dLots = await resolveAvg5dVolumeLots(symbol, item.volumeAvg5d);
+    let estVolumeRatio = 0;
+    if (avg5dLots > 0 && q.volumeLots > 0) {
+      if (marketStatus.isIntradayTrading && marketStatus.elapsed >= 5) {
+        const progress = Math.min(1, Math.max(0.06, marketStatus.elapsed / 270));
+        estVolumeRatio = Number(((q.volumeLots / progress) / avg5dLots).toFixed(2));
+      } else {
+        estVolumeRatio = Number((q.volumeLots / avg5dLots).toFixed(2));
+      }
+    }
+
+    const reasons: string[] = [];
+
+    // 1) 回測低接訊號：現價回測至 targetEntryPrice ±1.5% 區間內且當日跌幅 > -2%
+    if (item.targetEntryPrice > 0) {
+      const distPct = Math.abs(((price - item.targetEntryPrice) / item.targetEntryPrice) * 100);
+      if (distPct <= 1.5 && changePercent > -2.0) {
+        reasons.push(`回測低接訊號（距目標進場 $${item.targetEntryPrice} 僅 ${distPct.toFixed(2)}%，守穩不破）`);
+      }
+    }
+
+    // 2) 出量起漲訊號：當日漲幅落在 +1.5% ~ +5.0%、收紅 K (現價 >= 開盤價) 且預估量比 >= 1.2x
+    if (changePercent >= 1.5 && changePercent <= 5.0 && price >= openPrice && estVolumeRatio >= 1.2) {
+      reasons.push(`出量起漲訊號（紅 K 漲 ${changePercent >= 0 ? '+' : ''}${changePercent}%、預估量比 ${estVolumeRatio}x）`);
+    }
+
+    if (reasons.length > 0) {
+      triggered.push({
+        symbol,
+        name: getStockName(symbol, item.name || q.name),
+        price,
+        changePercent,
+        targetEntryPrice: item.targetEntryPrice,
+        stopLossPrice: item.stopLossPrice,
+        estVolumeRatio,
+        reasons,
+      });
+    }
+  }
+
+  if (triggered.length === 0) {
+    return { pushed: false, count: 0, symbols: [], preview: '' };
+  }
+
+  const taipeiTimeStr = new Date().toLocaleTimeString('zh-TW', {
+    timeZone: 'Asia/Taipei',
+    hour12: false,
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+
+  const blocks = triggered.map((t, idx) => {
+    const chgStr = `${t.changePercent >= 0 ? '+' : ''}${t.changePercent.toFixed(2)}%`;
+    const stopStr = t.stopLossPrice > 0 ? `$${t.stopLossPrice}` : '依 20MA / -7% 防守';
+    return (
+      `${idx + 1}. ${t.symbol} ${t.name}｜現價 $${t.price.toFixed(2)} (${chgStr})\n` +
+      `   觸發：${t.reasons.join(' ＋ ')}\n` +
+      `   防守價：${stopStr}${t.targetEntryPrice > 0 ? `｜觀察進場價：$${t.targetEntryPrice}` : ''}`
+    );
+  });
+
+  const message =
+    `🎯【積極觀察股・進場訊號觸發】(${todayTaipeiDate} ${taipeiTimeStr})\n\n` +
+    `${blocks.join('\n\n')}\n\n` +
+    `🔗 立即前往確認買點並一鍵轉入自選建倉：\n${SITE_PUBLIC_URL}`;
+
+  const sent = await sendLinePushMessage(message);
+  if (sent && !force) {
+    for (const t of triggered) {
+      lineWatchRadarAlertedToday.add(`${todayTaipeiDate}:${t.symbol}`);
+    }
+  }
+  if (sent) {
+    console.log(
+      `[LINE WatchRadar] 🎯 Sent entry alert for ${triggered.length} stocks (${triggered.map((t) => t.symbol).join(', ')}, force=${force}).`
+    );
+  }
+
+  return {
+    pushed: sent,
+    count: triggered.length,
+    symbols: triggered.map((t) => t.symbol),
+    preview: message,
+  };
+}
+
+/**
+ * v3.8.0：大盤關鍵點位（突破壓力 / 測壓失敗 / 跌破支撐）盤中 LINE 即時警報 (09:15 ~ 13:25 每 5 分鐘)
+ * 讀取 Fugle IX0001 即時 price / high / low 對照當日鎖定 R1 / R2 / Pivot / S1 / 20MA（每事件單日最多推播 1 次）
+ */
+async function checkTaiexKeyLevelsAndNotify(options?: { force?: boolean }): Promise<{
+  pushed: boolean;
+  events: string[];
+  snapshot: {
+    price: number;
+    high: number;
+    low: number;
+    pivotPoint: number;
+    resistance1: number;
+    resistance2: number;
+    support1: number;
+    ma20: number;
+  } | null;
+  preview: string;
+}> {
+  const force = Boolean(options?.force);
+  const todayTaipeiDate = getTaipeiDateString();
+
+  if (lineTaiexLevelAlertLastDate && lineTaiexLevelAlertLastDate !== todayTaipeiDate) {
+    lineTaiexLevelAlertedToday.clear();
+  }
+  lineTaiexLevelAlertLastDate = todayTaipeiDate;
+  for (const existingKey of Array.from(lineTaiexLevelAlertedToday)) {
+    if (!existingKey.startsWith(`${todayTaipeiDate}:`)) {
+      lineTaiexLevelAlertedToday.delete(existingKey);
+    }
+  }
+
+  if (taiexBreakoutStreak.date !== todayTaipeiDate) {
+    taiexBreakoutStreak = { date: todayTaipeiDate, r1Count: 0, r2Count: 0 };
+  }
+
+  const realtime = await fetchRealtimeTWSEIndices();
+  const taiex = realtime.taiex;
+  if (!taiex || !taiex.price || taiex.price <= 0) {
+    return { pushed: false, events: [], snapshot: null, preview: '' };
+  }
+
+  // 每日鎖定一次 R1 / R2 / Pivot / S1 / 20MA，確保盤中判定基準一致不飄移
+  if (!dailyLockedTaiexLevels || dailyLockedTaiexLevels.date !== todayTaipeiDate) {
+    const levels = await fetchTaiexKeyLevels(taiex.price, taiex.tradeValue);
+    if (levels.pivotPoint > 0) {
+      dailyLockedTaiexLevels = {
+        date: todayTaipeiDate,
+        pivotPoint: levels.pivotPoint,
+        resistance1: levels.resistance1,
+        resistance2: levels.resistance2,
+        support1: levels.support1,
+        ma20: levels.ma20,
+      };
+    }
+  }
+
+  if (!dailyLockedTaiexLevels) {
+    return { pushed: false, events: [], snapshot: null, preview: '' };
+  }
+
+  const { pivotPoint, resistance1, resistance2, support1, ma20 } = dailyLockedTaiexLevels;
+  const price = Number(taiex.price.toFixed(1));
+  const high = Number((taiex.high && taiex.high > 0 ? Math.max(taiex.high, price) : price).toFixed(1));
+  const low = Number((taiex.low && taiex.low > 0 ? Math.min(taiex.low, price) : price).toFixed(1));
+
+  const snapshot = { price, high, low, pivotPoint, resistance1, resistance2, support1, ma20 };
+
+  // 更新連續站上壓力計數 (每次 5 分鐘，連續 2 次 = 10 分鐘)
+  if (resistance1 > 0 && price >= resistance1 * 1.002) {
+    taiexBreakoutStreak.r1Count += 1;
+  } else {
+    taiexBreakoutStreak.r1Count = 0;
+  }
+  if (resistance2 > 0 && price >= resistance2 * 1.002) {
+    taiexBreakoutStreak.r2Count += 1;
+  } else {
+    taiexBreakoutStreak.r2Count = 0;
+  }
+
+  const triggeredAlerts: Array<{ key: string; code: string; text: string }> = [];
+
+  // 1) 🟢 突破壓力確認：現價站上 R1 / R2 超過 +0.2% 且連續 2 次巡檢（10 分鐘）維持在壓力之上
+  const r2Key = `${todayTaipeiDate}:BREAKOUT_R2`;
+  const r1Key = `${todayTaipeiDate}:BREAKOUT_R1`;
+  if (resistance2 > 0 && (taiexBreakoutStreak.r2Count >= 2 || (force && price >= resistance2 * 1.002))) {
+    if (force || !lineTaiexLevelAlertedToday.has(r2Key)) {
+      triggeredAlerts.push({
+        key: r2Key,
+        code: 'BREAKOUT_R2',
+        text: `🟢【大盤突破壓力】加權站穩第二重壓 R2 (${resistance2} 點，現報 ${price} 點，已連續站穩 10 分鐘)，多單可續抱觀察`,
+      });
+    }
+  } else if (resistance1 > 0 && (taiexBreakoutStreak.r1Count >= 2 || (force && price >= resistance1 * 1.002))) {
+    if (force || !lineTaiexLevelAlertedToday.has(r1Key)) {
+      triggeredAlerts.push({
+        key: r1Key,
+        code: 'BREAKOUT_R1',
+        text: `🟢【大盤突破壓力】加權站穩第一壓力 R1 (${resistance1} 點，現報 ${price} 點，已連續站穩 10 分鐘)，多單可續抱觀察`,
+      });
+    }
+  }
+
+  // 2) ⚠️ 測壓失敗警報：盤中高點曾觸及或突破 R1 / R2 / 20MA，但現價自高點拉回 > 0.5% (或 > 150 點) 且跌回壓力之下
+  const rejectKey = `${todayTaipeiDate}:REJECT_RESISTANCE`;
+  const resistanceCandidates = [
+    { label: 'R2 重壓', level: resistance2 },
+    { label: 'R1 壓力', level: resistance1 },
+    { label: '20MA 月線', level: ma20 },
+  ].filter((r) => r.level > 0);
+  const rejectedTarget = resistanceCandidates.find((r) => high >= r.level && price < r.level);
+  const pullbackPts = Number((high - price).toFixed(1));
+  const pullbackPct = high > 0 ? Number((((high - price) / high) * 100).toFixed(2)) : 0;
+  if (rejectedTarget && (pullbackPct >= 0.5 || pullbackPts >= 150)) {
+    if (force || !lineTaiexLevelAlertedToday.has(rejectKey)) {
+      triggeredAlerts.push({
+        key: rejectKey,
+        code: 'REJECT_RESISTANCE',
+        text: `⚠️【大盤測壓失敗】高點 ${high} 遇壓（${rejectedTarget.label} ${rejectedTarget.level}）拉回至 ${price}（回落 ${Math.round(pullbackPts)} 點 / -${pullbackPct}%，留長上影線），建議獲利持股分批減碼`,
+      });
+    }
+  }
+
+  // 3) 🛑 跌破關鍵支撐：現價跌破 S1 或 Pivot 超過 -0.2%
+  const breakS1Key = `${todayTaipeiDate}:BREAK_S1`;
+  const breakPivotKey = `${todayTaipeiDate}:BREAK_PIVOT`;
+  if (support1 > 0 && price <= support1 * 0.998) {
+    if (force || !lineTaiexLevelAlertedToday.has(breakS1Key)) {
+      triggeredAlerts.push({
+        key: breakS1Key,
+        code: 'BREAK_S1',
+        text: `🛑【大盤失守支撐】加權跌破關鍵支撐 S1 (${support1} 點，現報 ${price} 點)，啟動防守減碼紀律`,
+      });
+    }
+  } else if (pivotPoint > 0 && price <= pivotPoint * 0.998) {
+    if (force || !lineTaiexLevelAlertedToday.has(breakPivotKey)) {
+      triggeredAlerts.push({
+        key: breakPivotKey,
+        code: 'BREAK_PIVOT',
+        text: `🛑【大盤失守支撐】加權跌破多空分水嶺 Pivot (${pivotPoint} 點，現報 ${price} 點)，啟動防守減碼紀律`,
+      });
+    }
+  }
+
+  if (triggeredAlerts.length === 0) {
+    return { pushed: false, events: [], snapshot, preview: '' };
+  }
+
+  const taipeiTimeStr = new Date().toLocaleTimeString('zh-TW', {
+    timeZone: 'Asia/Taipei',
+    hour12: false,
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+
+  // v3.8.1：同步讀取目前庫存持股與最新即時現價，附上對應處置建議
+  let portfolioSection = '';
+  try {
+    const userData = await getUserData();
+    const portfolio = Array.isArray(userData?.portfolio) ? userData.portfolio : [];
+    const portfolioSymbols = Array.from(
+      new Set(
+        portfolio
+          .map((p: any) => String(p?.symbol || '').trim())
+          .filter((s: string) => /^[1-9][0-9]{3}$/.test(s))
+      )
+    );
+
+    if (portfolioSymbols.length > 0) {
+      const quoteMap = await fetchBatchTWSEMisQuotes(portfolioSymbols).catch(() => new Map());
+      const portfolioLines: string[] = [];
+
+      for (const item of portfolio) {
+        const symbol = String(item?.symbol || '').trim();
+        if (!/^[1-9][0-9]{3}$/.test(symbol)) continue;
+        const q = quoteMap.get(symbol);
+        const curPrice =
+          q?.price && q.price > 0
+            ? q.price
+            : Number(item?.currentPrice || item?.price || item?.entryPrice || 0);
+        const prevClose =
+          q?.prevClose && q.prevClose > 0
+            ? q.prevClose
+            : Number(item?.prevClose || 0);
+        const dayChgPct =
+          prevClose > 0 && curPrice > 0
+            ? Number((((curPrice - prevClose) / prevClose) * 100).toFixed(2))
+            : null;
+        const dayChgStr =
+          dayChgPct !== null
+            ? `${dayChgPct >= 0 ? '+' : ''}${dayChgPct.toFixed(2)}%`
+            : '—';
+
+        const entryPrice = Number(item?.entryPrice || 0);
+        const pnlPct =
+          entryPrice > 0 && curPrice > 0
+            ? Number((((curPrice - entryPrice) / entryPrice) * 100).toFixed(2))
+            : null;
+        const pnlStr =
+          pnlPct !== null
+            ? `${pnlPct >= 0 ? '+' : ''}${pnlPct.toFixed(2)}%`
+            : '—';
+
+        const stopLossPrice = Number(item?.stopLossPrice || 0);
+        const stopStr = stopLossPrice > 0 ? `$${stopLossPrice.toFixed(1)}` : '未設定';
+        const displayName = getStockName(symbol, item?.name || q?.name);
+
+        portfolioLines.push(
+          `• ${symbol} ${displayName}｜現價 $${curPrice > 0 ? curPrice.toFixed(1) : '—'} (今日 ${dayChgStr})｜成本 $${entryPrice > 0 ? entryPrice.toFixed(1) : '—'} (未實現 ${pnlStr})｜防線 ${stopStr}`
+        );
+      }
+
+      if (portfolioLines.length > 0) {
+        const alertCodes = new Set(triggeredAlerts.map((a) => a.code));
+        let portfolioHint = '👉 庫存提示：未破防線之獲利股可續抱，若獲利 >=5% 留意移動停利。';
+        if (alertCodes.has('BREAK_S1') || alertCodes.has('BREAK_PIVOT')) {
+          portfolioHint = '👉 庫存提示：大盤跌破支撐，請嚴格檢查各檔硬停損，不可凹單。';
+        } else if (alertCodes.has('REJECT_RESISTANCE')) {
+          portfolioHint = '👉 庫存提示：盤面遇壓震盪，獲利股建議逢高分批減碼、破防線果斷出場。';
+        }
+        portfolioSection =
+          `\n\n💼【目前庫存即時狀態】\n` +
+          `${portfolioLines.join('\n')}\n` +
+          `${portfolioHint}`;
+      }
+    }
+  } catch (err: any) {
+    console.warn('[LINE TAIEX Levels] Failed to enrich portfolio status:', err?.message || err);
+  }
+
+  const message =
+    `📡【大盤關鍵點位即時警報】(${todayTaipeiDate} ${taipeiTimeStr})\n\n` +
+    `${triggeredAlerts.map((a) => a.text).join('\n\n')}\n\n` +
+    `📊 今日點位基準：R2 ${resistance2}｜R1 ${resistance1}｜Pivot ${pivotPoint}｜S1 ${support1}` +
+    portfolioSection +
+    `\n\n🔗 即時盤勢與持股風控：\n${SITE_PUBLIC_URL}`;
+
+  const sent = await sendLinePushMessage(message);
+  if (sent && !force) {
+    for (const a of triggeredAlerts) {
+      lineTaiexLevelAlertedToday.add(a.key);
+    }
+  }
+  if (sent) {
+    console.log(
+      `[LINE TAIEX Levels] 📡 Sent key-level alert (${triggeredAlerts.map((a) => a.code).join(', ')}, force=${force}).`
+    );
+  }
+
+  return {
+    pushed: sent,
+    events: triggeredAlerts.map((a) => a.code),
+    snapshot,
+    preview: message,
+  };
+}
+
 // 手動測試 LINE Messaging API 推播端點 (註冊於 startServer() app.get('*') 之前)
 app.get('/api/line/test', async (_req: Request, res: Response) => {
   const ok = await sendLinePushMessage('✅ 台股量化波段雷達 LINE 推播連線測試成功！');
   res.json({ ok });
 });
 
-// 手動觸發一次持股停損 / 停利巡檢與推播測試端點 (註冊於 startServer() app.get('*') 之前)
+// 手動觸發一次持股停損 / 停利 / 移動保本巡檢與推播測試端點 (註冊於 startServer() app.get('*') 之前)
 app.get('/api/line/test-alerts', async (_req: Request, res: Response) => {
   try {
     const triggeredCount = await checkPortfolioAlertsAndNotify();
@@ -9477,6 +10372,30 @@ app.get('/api/line/test-screener', async (req: Request, res: Response) => {
   } catch (err: any) {
     console.error('[LINE Test Screener] Error:', err?.message || err);
     res.status(500).json({ ok: false, pushed: false, count: 0, symbols: [], error: err?.message });
+  }
+});
+
+// v3.8.0：手動觸發積極觀察清單進場訊號巡檢測試端點（支援 ?force=true）
+app.get('/api/line/test-watch-radar', async (req: Request, res: Response) => {
+  try {
+    const force = req.query.force === 'true' || req.query.force === '1';
+    const result = await checkWatchRadarAlertsAndNotify({ force });
+    res.json({ ok: true, force, ...result });
+  } catch (err: any) {
+    console.error('[LINE Test WatchRadar] Error:', err?.message || err);
+    res.status(500).json({ ok: false, pushed: false, count: 0, symbols: [], error: err?.message });
+  }
+});
+
+// v3.8.0：手動觸發大盤關鍵點位測壓／突破／破撐巡檢測試端點（支援 ?force=true）
+app.get('/api/line/test-taiex-levels', async (req: Request, res: Response) => {
+  try {
+    const force = req.query.force === 'true' || req.query.force === '1';
+    const result = await checkTaiexKeyLevelsAndNotify({ force });
+    res.json({ ok: true, force, ...result });
+  } catch (err: any) {
+    console.error('[LINE Test TAIEX Levels] Error:', err?.message || err);
+    res.status(500).json({ ok: false, pushed: false, events: [], error: err?.message });
   }
 });
 
@@ -9505,7 +10424,7 @@ function setupQuantCronSchedulers() {
           const lineDigest = formatMorningBriefingForLine(result.date || getTaipeiDateString(), result.markdown);
           const pushed = await sendLinePushMessage(lineDigest);
           if (pushed) {
-            console.log(`[Cron Scheduler 09:00] 📲 已推播早盤戰略報告精華至 LINE (${result.date})`);
+            console.log(`[Cron Scheduler 09:00] 📲 已推播早盤 6 大實戰精華至 LINE (${result.date})`);
           }
         }
       } catch (err: any) {
@@ -9517,7 +10436,10 @@ function setupQuantCronSchedulers() {
     }
   );
 
-  // 2. 盤中持股停損 / 停利自動巡檢：交易日 09:00 ~ 13:35 每 5 分鐘巡檢一次，單日同標的同條件僅推播一次
+  // 2. 盤中每 5 分鐘多維風控與進場訊號巡檢 (交易日 09:00 ~ 13:35)：
+  //    - 09:00 ~ 13:35：持股停損 / 停利 / 移動停利保本巡檢
+  //    - 09:05 ~ 13:25：積極觀察清單進場訊號巡檢
+  //    - 09:15 ~ 13:25：大盤關鍵點位 (突破壓力 / 測壓失敗 / 破撐) 巡檢
   cron.schedule(
     '*/5 9-13 * * 1-5',
     async () => {
@@ -9527,8 +10449,14 @@ function setupQuantCronSchedulers() {
         if (totalMins >= 9 * 60 && totalMins <= 13 * 60 + 35) {
           await checkPortfolioAlertsAndNotify();
         }
+        if (totalMins >= 9 * 60 + 5 && totalMins <= 13 * 60 + 25) {
+          await checkWatchRadarAlertsAndNotify({ force: false });
+        }
+        if (totalMins >= 9 * 60 + 15 && totalMins <= 13 * 60 + 25) {
+          await checkTaiexKeyLevelsAndNotify({ force: false });
+        }
       } catch (err: any) {
-        console.error('[Cron Scheduler Intraday Alert] ❌ 盤中持股巡檢失敗:', err?.message || err);
+        console.error('[Cron Scheduler Intraday Alert] ❌ 盤中巡檢失敗:', err?.message || err);
       }
     },
     {
@@ -9607,7 +10535,7 @@ function setupQuantCronSchedulers() {
     }
   );
 
-  console.log('[Cron] ✅ Quant scheduled jobs registered for 09:00 (Market 6-Module + LINE), 09:30/10:30/12:00 (Screener Breakout + LINE), */5 09:00-13:35 (Portfolio Alert), and 21:30 (Watchlist + LINE) Asia/Taipei.');
+  console.log('[Cron] ✅ Quant scheduled jobs registered for 09:00 (Market 6-Module + LINE), 09:30/10:30/12:00 (Screener Breakout + LINE), */5 09:00-13:35 (Portfolio + WatchRadar + TAIEX Levels), and 21:30 (Watchlist + LINE) Asia/Taipei.');
 }
 
 // Start Server and Mount Vite

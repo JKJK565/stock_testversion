@@ -314,6 +314,18 @@ export interface PortfolioStockItem {
   negativeNewsHits?: string[];
 }
 
+export interface WatchRadarItem {
+  symbol: string;
+  name: string;
+  strategyType: 'momentum' | 'turnaround';
+  targetEntryPrice: number;
+  stopLossPrice: number;
+  addedAt: string;
+  note?: string;
+  targetPrice?: number;
+  volumeAvg5d?: number;
+}
+
 export interface WatchlistAlertDetail {
   type: 'STOP_LOSS' | 'RATING_BEARISH' | 'MA_BEARISH' | 'TRUST_SELLING' | 'SHAKEOUT_HOLD' | 'CONFIRMED_STOP_LOSS';
   title: string;

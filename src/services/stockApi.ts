@@ -5,6 +5,7 @@ import {
   MorningBriefingResponse,
   StockDetailResponse,
   WatchlistBriefingResponse,
+  WatchRadarItem,
 } from '../types/stock';
 
 /**
@@ -157,6 +158,7 @@ export interface BatchQuoteItem {
   change: number;
   changePercent: number;
   prevClose: number;
+  open?: number;
   volumeLots: number;
   updateTime: string;
   industryTheme?: string;
@@ -223,6 +225,40 @@ export async function fetchWatchlistMorningBriefing(
   } catch (err) {
     console.error('Failed to fetch watchlist morning briefing:', err);
     return null;
+  }
+}
+
+/**
+ * Fetch Watch Radar list (積極觀察清單)
+ */
+export async function fetchWatchRadarList(): Promise<WatchRadarItem[] | null> {
+  try {
+    const res = await fetch('/api/user/watch-radar', {
+      headers: { Accept: 'application/json' },
+    });
+    if (!res.ok) return null;
+    const data = await res.json();
+    return Array.isArray(data?.watchRadarList) ? data.watchRadarList : [];
+  } catch (err) {
+    console.error('Failed to fetch watch radar list:', err);
+    return null;
+  }
+}
+
+/**
+ * Persist Watch Radar list to server / Supabase
+ */
+export async function saveWatchRadarListToServer(watchRadarList: WatchRadarItem[]): Promise<boolean> {
+  try {
+    const res = await fetch('/api/user/watch-radar', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ watchRadarList }),
+    });
+    return res.ok;
+  } catch (err) {
+    console.warn('Failed to save watch radar list:', err);
+    return false;
   }
 }
 

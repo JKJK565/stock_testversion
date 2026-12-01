@@ -1,15 +1,15 @@
 [
   {
-    "id": "1477-1793951225695",
-    "symbol": "1477",
-    "name": "聚陽",
-    "entryPrice": 213,
+    "id": "3596-1795756191232",
+    "symbol": "3596",
+    "name": "智易",
+    "entryPrice": 137,
     "sharesLots": 1,
     "feeDiscount": 60,
-    "stopLossPrice": 201.5,
-    "targetPrice": 287.6,
-    "entryDate": "2026-11-06",
-    "strategyType": "turnaround",
-    "notes": "【價值轉型】處於近一年 15.8% 低檔區，紡織纖維，最新單月營收年增達 +15.1%，近一年處於 15.8% 低檔基期，現價(213元)站上 20MA(207.55元)打底成型且均線走平翻揚。"
+    "stopLossPrice": 130,
+    "targetPrice": 149.5,
+    "entryDate": "2026-11-27",
+    "strategyType": "momentum",
+    "notes": "【強勢動能】投信觀察名單（10日 +1243張 / 5日法人 -383張），持續追蹤 [ATR% 4.65%]"
   }
 ]

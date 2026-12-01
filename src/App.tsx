@@ -14,6 +14,7 @@ import {
   EntryTactic,
   BuyRatingBreakdown,
   StrategyAuditResponse,
+  WatchRadarItem,
 } from './types/stock';
 import {
   fetchMarketOverview,
@@ -24,6 +25,7 @@ import {
   refreshTurnaroundScreenerData,
   fetchBatchQuotes,
   fetchWatchlistMorningBriefing,
+  saveWatchRadarListToServer,
   BatchQuoteItem,
 } from './services/stockApi';
 import { Navbar } from './components/Navbar';
@@ -67,6 +69,7 @@ import {
   Ban,
   ShieldCheck,
   X,
+  Eye,
 } from 'lucide-react';
 
 const formatPriceCompact = (v?: number) =>
@@ -242,8 +245,8 @@ export default function App() {
   // Navigation tabs between the three core modules
   const [activeModule, setActiveModule] = useState<'market' | 'screener' | 'watchlist'>('market');
 
-  // Screener Strategy Mode: 強勢動能突破 vs 低基期價值轉型
-  const [strategyMode, setStrategyMode] = useState<'momentum' | 'turnaround'>('momentum');
+  // Screener Strategy Mode: 強勢動能突破 vs 低基期價值轉型 vs 積極觀察中
+  const [strategyMode, setStrategyMode] = useState<'momentum' | 'turnaround' | 'watch_radar'>('momentum');
 
   // Screener sub-view filter
   const [screenerTab, setScreenerTab] = useState<'matched' | 'all' | 'portfolio'>('matched');
@@ -347,6 +350,20 @@ export default function App() {
   const [addDialogTargetPrice, setAddDialogTargetPrice] = useState<number>(0);
   const [addDialogNotes, setAddDialogNotes] = useState<string>('');
 
+  // v3.8.0：積極觀察清單 (尚未買進、專盯進場訊號)
+  const [watchRadarList, setWatchRadarList] = useState<WatchRadarItem[]>(() => {
+    try {
+      const saved = localStorage.getItem('tw_swing_watch_radar');
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (Array.isArray(parsed)) return parsed;
+      }
+    } catch {}
+    return [];
+  });
+  const [watchRadarQuotes, setWatchRadarQuotes] = useState<Record<string, BatchQuoteItem>>({});
+  const [isRefreshingWatchRadar, setIsRefreshingWatchRadar] = useState(false);
+
   // 操盤手已平倉歷史戰績交易日記 (Trade Diary)
   const [tradeHistory, setTradeHistory] = useState<TradeRecordItem[]>(() => {
     try {
@@ -431,6 +448,21 @@ export default function App() {
               // 伺服器/Supabase 為空但本機有，自動補上傳寫入 Supabase
               setPortfolio(localItems);
               syncUserPortfolioToServer(localItems, serverData.initialCapital || initialCapital);
+            }
+
+            // 2-1. Watch Radar List: 雙向同步
+            let localRadar: WatchRadarItem[] = [];
+            try {
+              const savedRadar = localStorage.getItem('tw_swing_watch_radar');
+              if (savedRadar) localRadar = JSON.parse(savedRadar);
+            } catch {}
+
+            if (Array.isArray(serverData.watchRadarList) && serverData.watchRadarList.length > 0) {
+              setWatchRadarList(serverData.watchRadarList);
+              localStorage.setItem('tw_swing_watch_radar', JSON.stringify(serverData.watchRadarList));
+            } else if (localRadar.length > 0) {
+              setWatchRadarList(localRadar);
+              saveWatchRadarListToServer(localRadar);
             }
 
             // 3. Trade History: 雙向同步 (解決本機已有平倉戰績但 Supabase 仍是空的問題)
@@ -762,13 +794,45 @@ export default function App() {
     }
   }, [portfolioSymbolsKey, loadWatchlistBriefing]);
 
+  // v3.8.0：刷新積極觀察清單即時報價
+  const refreshWatchRadarQuotes = useCallback(async () => {
+    if (watchRadarList.length === 0) return;
+    setIsRefreshingWatchRadar(true);
+    try {
+      const symbols = watchRadarList.map((w) => w.symbol);
+      const quotes = await fetchBatchQuotes(symbols);
+      if (quotes.length > 0) {
+        const nextMap: Record<string, BatchQuoteItem> = {};
+        for (const q of quotes) {
+          nextMap[q.symbol] = q;
+        }
+        setWatchRadarQuotes((prev) => ({ ...prev, ...nextMap }));
+      }
+    } catch (e) {
+      console.error('Failed to refresh watch radar quotes:', e);
+    } finally {
+      setIsRefreshingWatchRadar(false);
+    }
+  }, [watchRadarList]);
+
+  useEffect(() => {
+    if (activeModule !== 'screener' || strategyMode !== 'watch_radar' || watchRadarList.length === 0) {
+      return;
+    }
+    refreshWatchRadarQuotes();
+    const timer = setInterval(refreshWatchRadarQuotes, 30000);
+    return () => clearInterval(timer);
+  }, [activeModule, strategyMode, watchRadarList.length, refreshWatchRadarQuotes]);
+
   // Force Refresh Screener Handler
   const handleForceRefresh = async () => {
     if (isRefreshing) return;
     setIsRefreshing(true);
     setErrorMessage(null);
 
-    if (strategyMode === 'momentum') {
+    if (strategyMode === 'watch_radar') {
+      await refreshWatchRadarQuotes();
+    } else if (strategyMode === 'momentum') {
       const result = await refreshScreenerData();
       if (result.success && result.data) {
         setScreenerData(result.data);
@@ -880,7 +944,138 @@ export default function App() {
       return next;
     });
 
+    // 若該標的原本在「積極觀察清單」中，確認建倉後自動移出觀察清單避免重複推播
+    setWatchRadarList((prev) => {
+      if (!prev.some((w) => w.symbol === pendingAddDraft.symbol)) return prev;
+      const next = prev.filter((w) => w.symbol !== pendingAddDraft.symbol);
+      try {
+        localStorage.setItem('tw_swing_watch_radar', JSON.stringify(next));
+      } catch {}
+      saveWatchRadarListToServer(next);
+      return next;
+    });
+
     setPendingAddDraft(null);
+  };
+
+  // v3.8.0：切換加入／移出「👁️ 積極觀察清單」（強勢動能）
+  const handleToggleMomentumWatchRadar = (stock: ScreenerStockItem) => {
+    setWatchRadarList((prev) => {
+      const exists = prev.some((w) => w.symbol === stock.symbol);
+      let next: WatchRadarItem[];
+      if (exists) {
+        next = prev.filter((w) => w.symbol !== stock.symbol);
+      } else {
+        const stopLoss =
+          stock.trailingStopPrice && stock.trailingStopPrice > 0
+            ? stock.trailingStopPrice
+            : stock.stopLossPrice;
+        const newItem: WatchRadarItem = {
+          symbol: stock.symbol,
+          name: stock.name,
+          strategyType: 'momentum',
+          targetEntryPrice: Number((stock.suggestedEntryPrice || stock.price).toFixed(2)),
+          stopLossPrice: Number(stopLoss.toFixed(2)),
+          targetPrice: Number(stock.targetPrice.toFixed(2)),
+          volumeAvg5d: stock.volumeAvg5d,
+          addedAt: new Date().toISOString(),
+          note: stock.actionNote || `強勢動能 (評分 ${stock.buyRatingScore ?? '-'})`,
+        };
+        next = [newItem, ...prev];
+      }
+      try {
+        localStorage.setItem('tw_swing_watch_radar', JSON.stringify(next));
+      } catch {}
+      saveWatchRadarListToServer(next);
+      return next;
+    });
+  };
+
+  // v3.8.0：切換加入／移出「👁️ 積極觀察清單」（低基期轉型）
+  const handleToggleTurnaroundWatchRadar = (stock: TurnaroundStockItem) => {
+    setWatchRadarList((prev) => {
+      const exists = prev.some((w) => w.symbol === stock.symbol);
+      let next: WatchRadarItem[];
+      if (exists) {
+        next = prev.filter((w) => w.symbol !== stock.symbol);
+      } else {
+        const isLeftOrWatch =
+          stock.turnaroundTier === 'LEFT_PROBE' || stock.turnaroundTier === 'WATCH_POOL';
+        const resolvedTarget =
+          isLeftOrWatch && stock.ma20 !== undefined
+            ? Number(stock.ma20.toFixed(1))
+            : stock.targetPrice ?? Number((stock.price * 1.35).toFixed(1));
+        const resolvedStop =
+          stock.trailingStopPrice && stock.trailingStopPrice > 0
+            ? stock.trailingStopPrice
+            : stock.stopLossPrice;
+        const newItem: WatchRadarItem = {
+          symbol: stock.symbol,
+          name: stock.name,
+          strategyType: 'turnaround',
+          targetEntryPrice: Number((stock.suggestedEntryPrice || stock.price).toFixed(2)),
+          stopLossPrice: Number(resolvedStop.toFixed(2)),
+          targetPrice: resolvedTarget,
+          volumeAvg5d: stock.volumeAvg5d,
+          addedAt: new Date().toISOString(),
+          note: stock.positionLabel || '低基期價值轉型觀察',
+        };
+        next = [newItem, ...prev];
+      }
+      try {
+        localStorage.setItem('tw_swing_watch_radar', JSON.stringify(next));
+      } catch {}
+      saveWatchRadarListToServer(next);
+      return next;
+    });
+  };
+
+  const handleRemoveWatchRadarItem = (symbol: string) => {
+    setWatchRadarList((prev) => {
+      const next = prev.filter((w) => w.symbol !== symbol);
+      try {
+        localStorage.setItem('tw_swing_watch_radar', JSON.stringify(next));
+      } catch {}
+      saveWatchRadarListToServer(next);
+      return next;
+    });
+  };
+
+  const handleConvertWatchRadarToPortfolio = (item: WatchRadarItem) => {
+    const liveQuote = watchRadarQuotes[item.symbol];
+    const fromMomentum = screenerData?.allStocks?.find((s) => s.symbol === item.symbol);
+    const fromTurnaround = turnaroundData?.allStocks?.find((s) => s.symbol === item.symbol);
+
+    const livePrice =
+      (liveQuote && liveQuote.price > 0 ? liveQuote.price : 0) ||
+      fromMomentum?.price ||
+      fromTurnaround?.price ||
+      item.targetEntryPrice;
+
+    openAddPortfolioDialog({
+      symbol: item.symbol,
+      name: item.name,
+      currentPrice: livePrice,
+      suggestedEntryPrice: item.targetEntryPrice || livePrice,
+      stopLossPrice: item.stopLossPrice > 0 ? item.stopLossPrice : Number((livePrice * 0.93).toFixed(2)),
+      targetPrice:
+        item.targetPrice && item.targetPrice > 0
+          ? item.targetPrice
+          : Number((livePrice * 1.2).toFixed(2)),
+      strategyType: item.strategyType,
+      defaultNotes: item.note
+        ? `【積極觀察轉建倉】${item.note}`
+        : `【積極觀察轉建倉】目標價 $${item.targetEntryPrice}`,
+      ma5: fromMomentum?.ma5 ?? fromTurnaround?.ma5,
+      ma10: fromMomentum?.ma10,
+      ma20: fromMomentum?.ma20 ?? fromTurnaround?.ma20,
+      trustNetBuyDays: fromMomentum?.consecutiveTrustDays,
+      trustNetBuyLots: fromMomentum?.trustNetLots,
+      change: liveQuote?.change ?? fromMomentum?.change ?? fromTurnaround?.change,
+      changePercent:
+        liveQuote?.changePercent ?? fromMomentum?.changePercent ?? fromTurnaround?.changePercent,
+      updateTime: liveQuote?.updateTime,
+    });
   };
 
   // Add / Remove from Portfolio (Momentum) — 加入時先彈出開倉確認視窗
@@ -1155,6 +1350,16 @@ export default function App() {
     return false;
   }, []);
 
+  // v3.8.1 雙重流動性濾網（<100元：均量 >=3,000張且均額 >=1.5億；>=100元：均量 >=1,500張且均額 >=2億）
+  const passesLiquidityFilter = useCallback((price?: number, volumeAvg5d?: number) => {
+    if (!price || price <= 0 || !volumeAvg5d || volumeAvg5d <= 0) return false;
+    const avgTurnover5d = price * volumeAvg5d * 1000;
+    if (price < 100) {
+      return volumeAvg5d >= 3000 && avgTurnover5d >= 150_000_000;
+    }
+    return volumeAvg5d >= 1500 && avgTurnover5d >= 200_000_000;
+  }, []);
+
   // Filtered Momentum stocks
   const displayedMomentumStocks = useMemo(() => {
     if (!screenerData) return [];
@@ -1163,9 +1368,10 @@ export default function App() {
     // 嚴格剔除產業黑名單
     list = list.filter((s) => !isBlacklisted(s.symbol, s.name));
 
-    // 嚴格剔除跌破 20MA (BEARISH_BROKEN)、評分低於 50 分及 Beta < 0.5 死水股（保留 EARLY_REBOUND 早期反彈觀察）
+    // v3.8.1 雙重流動性門檻 + 嚴格剔除跌破 20MA (BEARISH_BROKEN)、評分低於 50 分及 Beta < 0.5 死水股（保留 EARLY_REBOUND 早期反彈觀察）
     list = list.filter(
       (s) =>
+        passesLiquidityFilter(s.price, s.volumeAvg5d) &&
         (s.entryTactic === 'EARLY_REBOUND' || (s.entryTactic !== 'BEARISH_BROKEN' && s.price >= s.ma20)) &&
         (s.buyRatingScore ?? 0) >= 50 &&
         !(s.beta1Y !== undefined && s.beta1Y < 0.5)
@@ -1230,13 +1436,13 @@ export default function App() {
     }
     // 預設依建議買入評分 (0 ~ 100分) 由大到小排序
     return [...list].sort((a, b) => (b.buyRatingScore ?? 0) - (a.buyRatingScore ?? 0));
-  }, [screenerData, screenerTab, searchQuery, selectedIndustryFilter, isBlacklisted]);
+  }, [screenerData, screenerTab, searchQuery, selectedIndustryFilter, isBlacklisted, passesLiquidityFilter]);
 
   // Shared filters for Turnaround actionable buys & WATCH_POOL
   const matchesTurnaroundCommonFilters = useCallback(
     (s: TurnaroundStockItem) => {
       if (isBlacklisted(s.symbol, s.name)) return false;
-      if ((s.volumeAvg5d ?? 0) < 2000) return false;
+      if (!passesLiquidityFilter(s.price, s.volumeAvg5d)) return false;
       if (s.beta1Y !== undefined && s.beta1Y < 0.5) return false;
 
       if (selectedIndustryFilter !== 'all') {
@@ -1314,7 +1520,7 @@ export default function App() {
       }
       return true;
     },
-    [selectedIndustryFilter, searchQuery, isBlacklisted]
+    [selectedIndustryFilter, searchQuery, isBlacklisted, passesLiquidityFilter]
   );
 
   // Filtered Turnaround actionable buys (主清單僅顯示 RIGHT_BUY / LEFT_PROBE 且 >= 50 分)
@@ -1782,17 +1988,22 @@ export default function App() {
                   </div>
                 </div>
 
-                {/* 5日均量流動性 */}
+                {/* 5日均量／成交金額流動性 */}
                 <div className="p-2.5 rounded-xl border text-xs bg-slate-950 border-slate-800 text-slate-300">
-                  <div className="text-[10px] text-slate-500 mb-0.5 truncate">5日均量流動性</div>
+                  <div className="text-[10px] text-slate-500 mb-0.5 truncate">5日均量 / 均額流動性</div>
                   <div className="font-bold text-sky-400 truncate">
                     {stock.volumeAvg5d ? `${stock.volumeAvg5d.toLocaleString()} 張` : '-'}
+                    {stock.volumeAvg5d && stock.price ? (
+                      <span className="text-[10px] text-slate-400 font-normal ml-1">
+                        ({((stock.price * stock.volumeAvg5d * 1000) / 1e8).toFixed(1)}億)
+                      </span>
+                    ) : null}
                     <span
                       className={`text-[10px] font-normal ml-1 ${
-                        (stock.volumeAvg5d ?? 0) >= 2000 ? 'text-emerald-400' : 'text-rose-400'
+                        passesLiquidityFilter(stock.price, stock.volumeAvg5d) ? 'text-emerald-400' : 'text-rose-400'
                       }`}
                     >
-                      {(stock.volumeAvg5d ?? 0) >= 2000 ? '≥2,000張達標' : '未達標 (不足兩千張)'}
+                      {passesLiquidityFilter(stock.price, stock.volumeAvg5d) ? '雙重達標' : '流動性不足'}
                     </span>
                   </div>
                 </div>
@@ -1944,7 +2155,7 @@ export default function App() {
             )}
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <button
               onClick={() => handleOpenStockDetail(stock.symbol)}
               className="px-2.5 py-1.5 rounded-xl text-xs font-bold bg-indigo-600/20 hover:bg-indigo-600 text-indigo-300 hover:text-white border border-indigo-500/40 flex items-center gap-1 transition cursor-pointer shadow-sm"
@@ -1953,6 +2164,24 @@ export default function App() {
               <Building2 className="w-3.5 h-3.5" />
               <span>主力籌碼</span>
             </button>
+
+            {(() => {
+              const inWatchRadar = watchRadarList.some((w) => w.symbol === stock.symbol);
+              return (
+                <button
+                  onClick={() => handleToggleTurnaroundWatchRadar(stock)}
+                  className={`px-2.5 py-1.5 rounded-xl text-xs font-semibold flex items-center gap-1 transition cursor-pointer border ${
+                    inWatchRadar
+                      ? 'bg-cyan-500/20 text-cyan-300 border-cyan-500/50 hover:bg-cyan-500/30'
+                      : 'bg-slate-800/80 hover:bg-cyan-950/60 text-cyan-300 border-cyan-500/30'
+                  }`}
+                  title="加入積極觀察清單，盤中每 5 分鐘自動追蹤回測低接與出量起漲訊號並推播 LINE"
+                >
+                  <Eye className="w-3.5 h-3.5" />
+                  <span>{inWatchRadar ? '觀察中' : '積極觀察'}</span>
+                </button>
+              );
+            })()}
 
             <button
               onClick={() => handleToggleTurnaroundPortfolio(stock)}
@@ -2637,11 +2866,11 @@ export default function App() {
             })()}
 
             {/* Top Strategy Mode Switcher Tabs */}
-            <div className="flex flex-col sm:flex-row items-center justify-between gap-4 p-2 rounded-2xl bg-slate-900 border border-slate-800">
-              <div className="grid grid-cols-2 gap-2 w-full sm:w-auto">
+            <div className="flex flex-col lg:flex-row items-center justify-between gap-3 p-2 rounded-2xl bg-slate-900 border border-slate-800">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 w-full lg:w-auto">
                 <button
                   onClick={() => setStrategyMode('momentum')}
-                  className={`flex items-center justify-center gap-2 px-5 py-2.5 rounded-xl text-sm font-bold transition-all ${
+                  className={`flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl text-sm font-bold transition-all cursor-pointer ${
                     strategyMode === 'momentum'
                       ? 'bg-gradient-to-r from-rose-600 to-rose-700 text-white shadow-lg shadow-rose-900/30'
                       : 'text-slate-400 hover:text-white bg-slate-950/50 hover:bg-slate-800'
@@ -2658,7 +2887,7 @@ export default function App() {
 
                 <button
                   onClick={() => setStrategyMode('turnaround')}
-                  className={`flex items-center justify-center gap-2 px-5 py-2.5 rounded-xl text-sm font-bold transition-all ${
+                  className={`flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl text-sm font-bold transition-all cursor-pointer ${
                     strategyMode === 'turnaround'
                       ? 'bg-gradient-to-r from-indigo-600 to-indigo-700 text-white shadow-lg shadow-indigo-900/30'
                       : 'text-slate-400 hover:text-white bg-slate-950/50 hover:bg-slate-800'
@@ -2672,15 +2901,42 @@ export default function App() {
                     </span>
                   )}
                 </button>
+
+                <button
+                  onClick={() => setStrategyMode('watch_radar')}
+                  className={`flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl text-sm font-bold transition-all cursor-pointer ${
+                    strategyMode === 'watch_radar'
+                      ? 'bg-gradient-to-r from-cyan-600 to-teal-700 text-white shadow-lg shadow-cyan-900/30'
+                      : 'text-slate-300 hover:text-white bg-slate-950/50 hover:bg-slate-800 border border-cyan-500/20'
+                  }`}
+                >
+                  <Eye className="w-4 h-4 text-cyan-300" />
+                  <span>👁️ 積極觀察中</span>
+                  <span
+                    className={`px-1.5 py-0.2 rounded-full text-xs font-bold ${
+                      strategyMode === 'watch_radar'
+                        ? 'bg-cyan-400/25 text-white'
+                        : 'bg-cyan-500/20 text-cyan-300'
+                    }`}
+                  >
+                    {watchRadarList.length}
+                  </span>
+                </button>
               </div>
 
               <div className="text-xs text-slate-400 px-3 py-1 flex items-center gap-2">
                 <span className="w-2 h-2 rounded-full bg-emerald-400" />
-                <span>排除低波動存股，鎖定動能突破與產業白名單</span>
+                <span>
+                  {strategyMode === 'watch_radar'
+                    ? '09:05~13:25 每 5 分鐘自動巡檢進場訊號並推播 LINE'
+                    : '排除低波動存股，鎖定動能突破與產業白名單'}
+                </span>
               </div>
             </div>
 
-            {/* 產業屬性與客觀量化波動度雙重過濾機制 */}
+            {/* 產業屬性與客觀量化波動度雙重過濾機制（積極觀察分頁時隱藏以保持精簡） */}
+            {strategyMode !== 'watch_radar' && (
+            <>
             <div className="p-3.5 sm:p-4 rounded-2xl bg-slate-900/80 border border-slate-800 shadow-sm space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800/60 pb-2">
                 <div className="flex items-center gap-2">
@@ -2715,7 +2971,7 @@ export default function App() {
                     <span>2. 波動度與量能</span>
                   </div>
                   <p className="text-slate-300 text-[11px] leading-relaxed">
-                    20日 ATR 波動度 <strong className="text-white">≥ 2.5%</strong>、5日均量 <strong className="text-white">動能 &gt; 1,000 / 轉型 ≥ 2,000 張</strong>、股價 <strong className="text-white">15 ~ 500 元</strong>。
+                    20日 ATR <strong className="text-white">≥ 2.5%</strong>、股價 <strong className="text-white">15~500 元</strong>、雙重流動性：<strong className="text-white">&lt;100元 ≥3,000張且≥1.5億／≥100元 ≥1,500張且≥2億</strong>。
                   </p>
                 </div>
 
@@ -2841,6 +3097,8 @@ export default function App() {
                 </button>
               </div>
             </div>
+            </>
+            )}
 
             {/* TAB 1: MOMENTUM SCREENER CARDS */}
             {strategyMode === 'momentum' && (
@@ -3111,13 +3369,18 @@ export default function App() {
                                     </div>
                                   </div>
 
-                                  {/* 5日均量流動性 */}
+                                  {/* 5日均量／成交金額流動性 */}
                                   <div className="p-2.5 rounded-xl border text-xs bg-slate-950 border-slate-800 text-slate-300">
-                                    <div className="text-[10px] text-slate-500 mb-0.5 truncate">5日均量流動性</div>
+                                    <div className="text-[10px] text-slate-500 mb-0.5 truncate">5日均量 / 均額流動性</div>
                                     <div className="font-bold text-sky-400 truncate">
                                       {stock.volumeAvg5d ? `${stock.volumeAvg5d.toLocaleString()} 張` : '-'}
-                                      <span className={`text-[10px] font-normal ml-1 ${(stock.volumeAvg5d ?? 0) >= 1000 ? 'text-emerald-400' : 'text-rose-400'}`}>
-                                        {(stock.volumeAvg5d ?? 0) >= 1000 ? '≥1,000張達標' : '未達標 (不足千張)'}
+                                      {stock.volumeAvg5d && stock.price ? (
+                                        <span className="text-[10px] text-slate-400 font-normal ml-1">
+                                          ({((stock.price * stock.volumeAvg5d * 1000) / 1e8).toFixed(1)}億)
+                                        </span>
+                                      ) : null}
+                                      <span className={`text-[10px] font-normal ml-1 ${passesLiquidityFilter(stock.price, stock.volumeAvg5d) ? 'text-emerald-400' : 'text-rose-400'}`}>
+                                        {passesLiquidityFilter(stock.price, stock.volumeAvg5d) ? '雙重達標' : '流動性不足'}
                                       </span>
                                     </div>
                                   </div>
@@ -3344,7 +3607,7 @@ export default function App() {
                               )}
                             </div>
 
-                            <div className="flex items-center gap-2">
+                            <div className="flex flex-wrap items-center gap-2">
                               <button
                                 onClick={() => handleOpenStockDetail(stock.symbol)}
                                 className="px-2.5 py-1.5 rounded-xl text-xs font-bold bg-indigo-600/20 hover:bg-indigo-600 text-indigo-300 hover:text-white border border-indigo-500/40 flex items-center gap-1 transition cursor-pointer shadow-sm"
@@ -3353,6 +3616,26 @@ export default function App() {
                                 <Building2 className="w-3.5 h-3.5" />
                                 <span>主力籌碼</span>
                               </button>
+
+                              {(() => {
+                                const inWatchRadar = watchRadarList.some(
+                                  (w) => w.symbol === stock.symbol
+                                );
+                                return (
+                                  <button
+                                    onClick={() => handleToggleMomentumWatchRadar(stock)}
+                                    className={`px-2.5 py-1.5 rounded-xl text-xs font-semibold flex items-center gap-1 transition cursor-pointer border ${
+                                      inWatchRadar
+                                        ? 'bg-cyan-500/20 text-cyan-300 border-cyan-500/50 hover:bg-cyan-500/30'
+                                        : 'bg-slate-800/80 hover:bg-cyan-950/60 text-cyan-300 border-cyan-500/30'
+                                    }`}
+                                    title="加入積極觀察清單，盤中每 5 分鐘自動追蹤回測低接與出量起漲訊號並推播 LINE"
+                                  >
+                                    <Eye className="w-3.5 h-3.5" />
+                                    <span>{inWatchRadar ? '觀察中' : '積極觀察'}</span>
+                                  </button>
+                                );
+                              })()}
 
                               <button
                                 onClick={() => handleToggleMomentumPortfolio(stock)}
@@ -3425,7 +3708,7 @@ export default function App() {
                               今日無符合低基期轉型之安全買點標的
                             </p>
                             <p className="text-xs text-slate-400 mt-2 max-w-lg mx-auto leading-relaxed">
-                              系統遵循嚴格量化紀律（可操作買點需達買入評分 &ge; 50 分、近一年位階 &le; 35% 低檔、單月營收 YoY &ge; 8% 且累計營收 YoY &gt; 0%、5日均量 &ge; 2,000張），絕不濫竽充數。
+                              系統遵循嚴格量化紀律（可操作買點需達買入評分 &ge; 50 分、近一年位階 &le; 35% 低檔、單月營收 YoY &ge; 8% 且累計營收 YoY &gt; 0%、雙重流動性 &lt;100元 &ge;3,000張且&ge;1.5億 / &ge;100元 &ge;1,500張且&ge;2億），絕不濫竽充數。
                             </p>
                           </div>
                         );
@@ -3470,6 +3753,248 @@ export default function App() {
                       </div>
                     )}
                   </>
+                )}
+              </div>
+            )}
+
+            {/* TAB 3: 👁️ 積極觀察中（尚未買進、專盯進場訊號） */}
+            {strategyMode === 'watch_radar' && (
+              <div className="space-y-4">
+                <div className="p-4 rounded-2xl bg-cyan-950/25 border border-cyan-500/30 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div className="space-y-1">
+                    <div className="flex items-center gap-2 text-cyan-300 font-bold text-sm">
+                      <Eye className="w-4 h-4 text-cyan-400" />
+                      <span>👁️ 積極觀察中（{watchRadarList.length} 檔・尚未買進，專盯進場訊號）</span>
+                    </div>
+                    <p className="text-xs text-slate-300 leading-relaxed">
+                      盤中 09:05～13:25 每 5 分鐘自動巡檢：① 回測至建議進場價 ±1.5% 且守穩（跌幅 &gt; -2%）；② 出量起漲（漲幅 +1.5%～+5.0%、收紅K且預估量比 ≥ 1.2x），觸發即推播 LINE 進場快訊。
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={refreshWatchRadarQuotes}
+                    disabled={isRefreshingWatchRadar || watchRadarList.length === 0}
+                    className="px-3.5 py-2 rounded-xl bg-cyan-600 hover:bg-cyan-500 disabled:opacity-50 text-white text-xs font-bold flex items-center gap-1.5 transition cursor-pointer flex-shrink-0 shadow"
+                  >
+                    <RefreshCw
+                      className={`w-3.5 h-3.5 ${isRefreshingWatchRadar ? 'animate-spin' : ''}`}
+                    />
+                    <span>{isRefreshingWatchRadar ? '更新報價中...' : '刷新即時報價'}</span>
+                  </button>
+                </div>
+
+                {watchRadarList.length === 0 ? (
+                  <div className="p-10 rounded-3xl bg-slate-900/70 border border-slate-800 text-center space-y-3">
+                    <Eye className="w-10 h-10 text-cyan-500/60 mx-auto" />
+                    <div className="text-base font-bold text-white">尚未加入任何積極觀察標的</div>
+                    <p className="text-xs text-slate-400 max-w-md mx-auto leading-relaxed">
+                      在「強勢動能突破選股」或「低基期價值轉型選股」卡片右下角點擊「👁️ 積極觀察」，即可收進此清單並啟動盤中 LINE 進場訊號自動巡檢。
+                    </p>
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-1 xl:grid-cols-2 gap-4">
+                    {watchRadarList.map((item) => {
+                      const liveQuote = watchRadarQuotes[item.symbol];
+                      const fromMomentum = screenerData?.allStocks?.find((s) => s.symbol === item.symbol);
+                      const fromTurnaround = turnaroundData?.allStocks?.find((s) => s.symbol === item.symbol);
+
+                      const livePrice =
+                        (liveQuote && liveQuote.price > 0 ? liveQuote.price : 0) ||
+                        fromMomentum?.price ||
+                        fromTurnaround?.price ||
+                        item.targetEntryPrice;
+                      const changePct =
+                        liveQuote?.changePercent ??
+                        fromMomentum?.changePercent ??
+                        fromTurnaround?.changePercent ??
+                        0;
+                      const distPct =
+                        item.targetEntryPrice > 0
+                          ? Number(
+                              (((livePrice - item.targetEntryPrice) / item.targetEntryPrice) * 100).toFixed(2)
+                            )
+                          : 0;
+                      const avg5d =
+                        item.volumeAvg5d || fromMomentum?.volumeAvg5d || fromTurnaround?.volumeAvg5d || 0;
+                      const liveVolLots =
+                        liveQuote?.volumeLots ?? fromMomentum?.volume ?? fromTurnaround?.volume ?? 0;
+
+                      let volRatio: number | null =
+                        fromMomentum?.estVolumeRatio ??
+                        fromMomentum?.volumeRatio ??
+                        (avg5d > 0 && liveVolLots > 0 ? Number((liveVolLots / avg5d).toFixed(2)) : null);
+                      if (liveQuote && avg5d > 0 && liveQuote.volumeLots > 0) {
+                        const nowParts = new Intl.DateTimeFormat('en-GB', {
+                          timeZone: 'Asia/Taipei',
+                          hour: '2-digit',
+                          minute: '2-digit',
+                          hour12: false,
+                        })
+                          .format(new Date())
+                          .split(':');
+                        const hh = Number(nowParts[0] || 0);
+                        const mm = Number(nowParts[1] || 0);
+                        const totalMins = hh * 60 + mm;
+                        if (totalMins >= 9 * 60 + 5 && totalMins <= 13 * 60 + 30) {
+                          const progress = Math.min(1, Math.max(0.06, (totalMins - 540) / 270));
+                          volRatio = Number(((liveQuote.volumeLots / progress) / avg5d).toFixed(2));
+                        } else {
+                          volRatio = Number((liveQuote.volumeLots / avg5d).toFixed(2));
+                        }
+                      }
+
+                      const isPullbackReady =
+                        item.targetEntryPrice > 0 && Math.abs(distPct) <= 1.5 && changePct > -2.0;
+                      const isOpenRed = liveQuote?.open ? livePrice >= liveQuote.open : changePct > 0;
+                      const isVolumeLaunch =
+                        changePct >= 1.5 &&
+                        changePct <= 5.0 &&
+                        isOpenRed &&
+                        volRatio !== null &&
+                        volRatio >= 1.2;
+                      const inPortfolio = portfolio.some((p) => p.symbol === item.symbol);
+
+                      return (
+                        <div
+                          key={item.symbol}
+                          className={`p-5 rounded-3xl bg-slate-900 border transition-all shadow-lg space-y-3.5 ${
+                            isPullbackReady || isVolumeLaunch
+                              ? 'border-emerald-500/60 shadow-emerald-950/30'
+                              : 'border-slate-800 hover:border-cyan-500/40'
+                          }`}
+                        >
+                          <div className="flex items-start justify-between gap-3">
+                            <div>
+                              <div className="flex flex-wrap items-center gap-2">
+                                <span className="text-lg font-black text-white">{item.name}</span>
+                                <span className="px-2 py-0.5 rounded-lg bg-slate-800 text-slate-300 font-mono text-xs font-bold">
+                                  {item.symbol}
+                                </span>
+                                <span
+                                  className={`px-2 py-0.5 rounded-lg text-[11px] font-bold border ${
+                                    item.strategyType === 'turnaround'
+                                      ? 'bg-indigo-500/15 border-indigo-500/40 text-indigo-300'
+                                      : 'bg-rose-500/15 border-rose-500/40 text-rose-300'
+                                  }`}
+                                >
+                                  {item.strategyType === 'turnaround' ? '低基期轉型' : '強勢動能'}
+                                </span>
+                                {isPullbackReady && (
+                                  <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-500/20 border border-emerald-500/50 text-emerald-300">
+                                    🎯 回測低接訊號
+                                  </span>
+                                )}
+                                {isVolumeLaunch && (
+                                  <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-500/20 border border-amber-500/50 text-amber-300">
+                                    ⚡ 出量起漲訊號
+                                  </span>
+                                )}
+                              </div>
+                              {item.note && (
+                                <p className="text-xs text-slate-400 mt-1 line-clamp-1">{item.note}</p>
+                              )}
+                            </div>
+
+                            <div className="text-right flex-shrink-0">
+                              <div className="text-xl font-black font-mono text-white">
+                                ${livePrice > 0 ? livePrice.toFixed(2) : '—'}
+                              </div>
+                              <div
+                                className={`text-xs font-mono font-bold ${
+                                  changePct > 0
+                                    ? 'text-rose-400'
+                                    : changePct < 0
+                                    ? 'text-emerald-400'
+                                    : 'text-slate-400'
+                                }`}
+                              >
+                                {changePct >= 0 ? '+' : ''}
+                                {changePct.toFixed(2)}%
+                              </div>
+                            </div>
+                          </div>
+
+                          <div className="grid grid-cols-3 gap-2 text-center font-mono text-xs">
+                            <div className="p-2.5 rounded-xl bg-slate-950 border border-slate-800">
+                              <div className="text-[10px] text-slate-400 mb-0.5">建議進場價</div>
+                              <div className="text-white font-bold text-sm">
+                                ${item.targetEntryPrice > 0 ? item.targetEntryPrice.toFixed(1) : '—'}
+                              </div>
+                              <div
+                                className={`text-[10px] mt-0.5 font-semibold ${
+                                  Math.abs(distPct) <= 1.5
+                                    ? 'text-emerald-400'
+                                    : distPct > 0
+                                    ? 'text-amber-300'
+                                    : 'text-sky-300'
+                                }`}
+                              >
+                                距進場 {distPct >= 0 ? '+' : ''}
+                                {distPct}%
+                              </div>
+                            </div>
+
+                            <div className="p-2.5 rounded-xl bg-slate-950 border border-slate-800">
+                              <div className="text-[10px] text-slate-400 mb-0.5">今日量比</div>
+                              <div
+                                className={`font-bold text-sm ${
+                                  volRatio !== null && volRatio >= 1.2
+                                    ? 'text-amber-300'
+                                    : 'text-slate-200'
+                                }`}
+                              >
+                                {volRatio !== null ? `${volRatio}x` : '—'}
+                              </div>
+                              <div className="text-[10px] text-slate-500 mt-0.5">
+                                {liveVolLots > 0 ? `${liveVolLots.toLocaleString()} 張` : '等待量能'}
+                              </div>
+                            </div>
+
+                            <div className="p-2.5 rounded-xl bg-amber-950/30 border border-amber-900/50">
+                              <div className="text-[10px] text-amber-400 mb-0.5">建議防守停損</div>
+                              <div className="text-amber-300 font-bold text-sm">
+                                ${item.stopLossPrice > 0 ? item.stopLossPrice.toFixed(1) : '—'}
+                              </div>
+                              <div className="text-[10px] text-slate-500 mt-0.5">
+                                加入 {item.addedAt.slice(5, 10)}
+                              </div>
+                            </div>
+                          </div>
+
+                          <div className="pt-2.5 border-t border-slate-800/80 flex flex-wrap items-center justify-between gap-2">
+                            <button
+                              type="button"
+                              onClick={() => handleRemoveWatchRadarItem(item.symbol)}
+                              className="px-2.5 py-1.5 rounded-xl text-xs font-semibold text-slate-400 hover:text-rose-400 hover:bg-rose-950/40 border border-slate-800 flex items-center gap-1 transition cursor-pointer"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                              <span>移出觀察</span>
+                            </button>
+
+                            <div className="flex items-center gap-2">
+                              <button
+                                type="button"
+                                onClick={() => handleOpenStockDetail(item.symbol)}
+                                className="px-2.5 py-1.5 rounded-xl text-xs font-bold bg-indigo-600/20 hover:bg-indigo-600 text-indigo-300 hover:text-white border border-indigo-500/40 flex items-center gap-1 transition cursor-pointer"
+                              >
+                                <Building2 className="w-3.5 h-3.5" />
+                                <span>主力籌碼</span>
+                              </button>
+
+                              <button
+                                type="button"
+                                onClick={() => handleConvertWatchRadarToPortfolio(item)}
+                                className="px-3 py-1.5 rounded-xl text-xs font-bold bg-emerald-600 hover:bg-emerald-500 text-white flex items-center gap-1.5 transition cursor-pointer shadow"
+                              >
+                                <Plus className="w-3.5 h-3.5" />
+                                <span>{inPortfolio ? '調整自選建倉' : '轉入正式自選建倉'}</span>
+                              </button>
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
                 )}
               </div>
             )}
@@ -3685,7 +4210,7 @@ export default function App() {
                 />
               </div>
 
-              {/* 即時試算預估交割扣款金額（含手續費） */}
+              {/* 即時試算預估交割扣款金額（含手續費）與 2% 單筆固定風險倉位提示 */}
               {(() => {
                 const costAmt = Math.max(0, addDialogEntryPrice) * Math.max(1, addDialogLots) * 1000;
                 const safeDiscount = Math.min(100, Math.max(10, addDialogFeeDiscount || 60));
@@ -3695,22 +4220,52 @@ export default function App() {
                     : 0;
                 const totalSettlement = costAmt + buyFee;
 
+                const riskPerShare = addDialogEntryPrice - addDialogStopLoss;
+                const riskPerLot = riskPerShare * 1000;
+                const maxRiskBudget = initialCapital * 0.02;
+                const suggestedMaxLots =
+                  riskPerLot > 0 && maxRiskBudget > 0
+                    ? Math.max(1, Math.floor(maxRiskBudget / riskPerLot))
+                    : null;
+                const isOverRiskHint = suggestedMaxLots !== null && addDialogLots > suggestedMaxLots;
+
                 return (
-                  <div className="p-3 rounded-xl bg-slate-950 border border-slate-800 text-xs font-mono space-y-1.5">
-                    <div className="flex items-center justify-between text-slate-400">
-                      <span>成交價金 ({addDialogLots} 張)</span>
-                      <span className="text-slate-200">${Math.round(costAmt).toLocaleString()}</span>
+                  <div className="space-y-2">
+                    <div className="p-3 rounded-xl bg-slate-950 border border-slate-800 text-xs font-mono space-y-1.5">
+                      <div className="flex items-center justify-between text-slate-400">
+                        <span>成交價金 ({addDialogLots} 張)</span>
+                        <span className="text-slate-200">${Math.round(costAmt).toLocaleString()}</span>
+                      </div>
+                      <div className="flex items-center justify-between text-slate-400">
+                        <span>預估買進手續費 ({safeDiscount} 折)</span>
+                        <span className="text-slate-200">${buyFee.toLocaleString()}</span>
+                      </div>
+                      <div className="flex items-center justify-between border-t border-slate-800 pt-1.5">
+                        <span className="text-slate-300 font-semibold">預估交割扣款金額（含手續費）</span>
+                        <span className="text-indigo-400 font-black text-sm">
+                          ${Math.round(totalSettlement).toLocaleString()} TWD
+                        </span>
+                      </div>
                     </div>
-                    <div className="flex items-center justify-between text-slate-400">
-                      <span>預估買進手續費 ({safeDiscount} 折)</span>
-                      <span className="text-slate-200">${buyFee.toLocaleString()}</span>
-                    </div>
-                    <div className="flex items-center justify-between border-t border-slate-800 pt-1.5">
-                      <span className="text-slate-300 font-semibold">預估交割扣款金額（含手續費）</span>
-                      <span className="text-indigo-400 font-black text-sm">
-                        ${Math.round(totalSettlement).toLocaleString()} TWD
-                      </span>
-                    </div>
+
+                    {suggestedMaxLots !== null ? (
+                      <div
+                        className={`px-3 py-2 rounded-xl border text-[11px] leading-relaxed ${
+                          isOverRiskHint
+                            ? 'bg-amber-950/40 border-amber-500/50 text-amber-200'
+                            : 'bg-sky-950/30 border-sky-500/30 text-sky-200'
+                        }`}
+                      >
+                        💡 風控參考：若單筆最大虧損控制在總資金 2%（$
+                        {Math.round(maxRiskBudget).toLocaleString()}），建議買進上限約{' '}
+                        <strong className="text-white font-mono">{suggestedMaxLots} 張</strong>
+                        {isOverRiskHint ? '（目前張數略高於建議值，請自行評估倉位風險）' : ''}
+                      </div>
+                    ) : (
+                      <div className="px-3 py-2 rounded-xl border bg-slate-950/60 border-slate-800 text-[11px] text-slate-400">
+                        💡 風控參考：將停損防守價設於買進成本價下方，系統將自動試算 2% 單筆風險建議買進上限張數。
+                      </div>
+                    )}
                   </div>
                 );
               })()}
