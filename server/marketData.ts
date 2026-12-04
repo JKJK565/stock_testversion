@@ -454,24 +454,25 @@ export const FUGLE_CORE_SECTORS: Array<{
   name: string;
   matchKeywords: string[];
 }> = [
-  { symbol: 'IX0027', name: '半導體', matchKeywords: ['半導體', 'CoWoS', '先進封裝', 'IC設計', '晶圓', '封測', '探針卡', 'MCU'] },
-  { symbol: 'IX0033', name: '資訊服務（資安軟體）', matchKeywords: ['資訊服務', '資安', '軟體', '雲端', '系統整合'] },
+  { symbol: 'IX0028', name: '半導體', matchKeywords: ['半導體', 'CoWoS', '先進封裝', 'IC設計', '晶圓', '封測', '探針卡', 'MCU'] },
+  { symbol: 'IX0034', name: '資訊服務（資安軟體）', matchKeywords: ['資訊服務', '資安', '軟體', '雲端', '系統整合'] },
   { symbol: 'IX0032', name: '電子零組件（PCB/被動）', matchKeywords: ['電子零組件', 'PCB', 'CCL', '銅箔基板', '載板', 'ABF', '被動元件', '散熱', '連接器', '電源'] },
   { symbol: 'IX0029', name: '電腦及週邊', matchKeywords: ['電腦及週邊', 'AI硬體', '伺服器', '機殼', '滑軌', '導軌', '水冷', 'NB'] },
   { symbol: 'IX0031', name: '通信網路（低軌衛星/CPO）', matchKeywords: ['通信網路', 'CPO', '矽光子', '光通訊', '網通', '低軌衛星', '交換器', '光纖'] },
   { symbol: 'IX0030', name: '光電', matchKeywords: ['光電', '面板', 'LED', '光學', '鏡頭'] },
-  { symbol: 'IX0034', name: '其他電子', matchKeywords: ['其他電子', '設備', '廠務', '自動化', '機器人'] },
-  { symbol: 'IX0016', name: '電機機械', matchKeywords: ['電機機械', '重電', '電網', '儲能', '工具機', '變壓器'] },
-  { symbol: 'IX0022', name: '航運', matchKeywords: ['航運', '海運', '航空', '貨櫃', '散裝'] },
+  { symbol: 'IX0033', name: '電子通路', matchKeywords: ['電子通路', 'IC通路', '通路', '半導體通路'] },
+  { symbol: 'IX0035', name: '其他電子', matchKeywords: ['其他電子', '設備', '廠務', '自動化', '機器人'] },
+  { symbol: 'IX0017', name: '電機機械', matchKeywords: ['電機機械', '重電', '電網', '儲能', '工具機', '變壓器'] },
+  { symbol: 'IX0037', name: '航運', matchKeywords: ['航運', '海運', '航空', '貨櫃', '散裝'] },
   { symbol: 'IX0012', name: '塑膠', matchKeywords: ['塑膠', '塑化'] },
-  { symbol: 'IX0019', name: '鋼鐵', matchKeywords: ['鋼鐵', '不鏽鋼'] },
+  { symbol: 'IX0024', name: '鋼鐵', matchKeywords: ['鋼鐵', '不鏽鋼'] },
 ];
 
 const FUGLE_SECTOR_CACHE_TTL_MS = 3 * 60 * 1000;
 let fugleSectorCache: { fetchedAt: number; sectors: FugleSectorQuote[] } | null = null;
 
 /**
- * 並行查詢富果 Fugle MarketData v1.0 官方上市 11 大主流類股即時指數漲跌幅（每 3 分鐘快取一次）
+ * 並行查詢富果 Fugle MarketData v1.0 官方上市 12 大主流類股即時指數漲跌幅（每 3 分鐘快取一次）
  * 若未設定 FUGLE_API_KEY 或全數查詢失敗則回傳 null，供上層退回選股池統計
  */
 export async function fetchFugleSectorIndices(force = false): Promise<FugleSectorQuote[] | null> {

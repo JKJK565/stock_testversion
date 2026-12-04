@@ -602,7 +602,7 @@ export default function App() {
   // 備份匯出 (JSON 下載)
   const handleExportBackup = useCallback(() => {
     const backupData = {
-      version: '4.0.0',
+      version: '4.1.0',
       exportedAt: new Date().toISOString(),
       initialCapital,
       portfolio,
