@@ -39,6 +39,7 @@ export interface LineNotifierDeps {
     timeoutMs?: number
   ) => Promise<globalThis.Response>;
   safeParseJsonResponse: (res: globalThis.Response, contextLabel: string) => Promise<any>;
+  estimateIntradayVolume: (curVolumeLots: number, elapsedMinutes: number) => number;
 }
 
 let notifierDeps: LineNotifierDeps | null = null;
@@ -82,22 +83,96 @@ export let dailyLockedTaiexLevels: {
   ma20: number;
 } | null = null;
 
+export type NotificationChannel = 'telegram' | 'line' | 'none';
+
+export function isTelegramEnabled(): boolean {
+  const tgToken = (process.env.TELEGRAM_BOT_TOKEN || '').trim();
+  const tgChatId = (process.env.TELEGRAM_CHAT_ID || '').trim();
+  return Boolean(tgToken && tgChatId);
+}
+
+export function getActiveNotificationChannel(): NotificationChannel {
+  if (isTelegramEnabled()) {
+    return 'telegram';
+  }
+  const lineToken = (process.env.LINE_CHANNEL_ACCESS_TOKEN || '').trim();
+  const lineUserId = (process.env.LINE_USER_ID || '').trim();
+  if (lineToken && lineUserId) {
+    return 'line';
+  }
+  return 'none';
+}
+
+function splitTelegramChunks(text: string, maxChunkLen = 3900): string[] {
+  if (text.length <= maxChunkLen) {
+    return [text];
+  }
+  // 超過 3,900 字自動依換行切為兩段（符合 Telegram 單則 4,096 字上限）
+  let splitIdx = text.lastIndexOf('\n', maxChunkLen);
+  if (splitIdx < Math.floor(maxChunkLen * 0.5)) {
+    splitIdx = maxChunkLen;
+  }
+  const part1 = text.slice(0, splitIdx).trim();
+  let part2 = text.slice(splitIdx).trim();
+  if (part2.length > maxChunkLen) {
+    const suffix = `\n\n...(內容過長已截斷，完整戰報請至網頁查看：${SITE_PUBLIC_URL})`;
+    part2 = part2.slice(0, maxChunkLen - suffix.length) + suffix;
+  }
+  return part2 ? [part1, part2] : [part1];
+}
+
 /**
- * 共用 LINE 主動推播函式
- * 若未設定 LINE_CHANNEL_ACCESS_TOKEN 或 LINE_USER_ID，靜默回傳 false 不報錯
+ * 共用主動推播函式（保留 sendLinePushMessage 名稱相容既有呼叫端，另匯出 sendNotificationMessage 別名）
+ * 1) 優先使用 Telegram Bot API（完全免費無則數上限；設定 TELEGRAM_BOT_TOKEN & TELEGRAM_CHAT_ID 時即啟用，不消耗 LINE 額度）
+ * 2) 若未設定 Telegram 變數，自動退回 LINE Messaging API
+ * 3) 若兩者皆未設定，靜默回傳 false 不報錯
  */
 export async function sendLinePushMessage(text: string): Promise<boolean> {
+  const rawText = String(text || '').trim();
+  if (!rawText) {
+    return false;
+  }
+
+  // 1. 優先使用 Telegram Bot API
+  const tgToken = (process.env.TELEGRAM_BOT_TOKEN || '').trim();
+  const tgChatId = (process.env.TELEGRAM_CHAT_ID || '').trim();
+  if (tgToken && tgChatId) {
+    const chunks = splitTelegramChunks(rawText, 3900);
+    try {
+      for (const chunk of chunks) {
+        const res = await fetch(`https://api.telegram.org/bot${tgToken}/sendMessage`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            chat_id: tgChatId,
+            text: chunk,
+            disable_web_page_preview: true,
+          }),
+        });
+
+        if (!res.ok) {
+          const errBody = await res.text().catch(() => '');
+          console.warn(`[Telegram Push] API returned ${res.status}: ${errBody.slice(0, 200)}`);
+          return false;
+        }
+      }
+      return true;
+    } catch (err: any) {
+      console.warn('[Telegram Push] Failed to send message:', err?.message || err);
+      return false;
+    }
+  }
+
+  // 2. 退回 LINE Messaging API
   const token = (process.env.LINE_CHANNEL_ACCESS_TOKEN || '').trim();
   const userId = (process.env.LINE_USER_ID || '').trim();
   if (!token || !userId) {
     return false;
   }
 
-  let safeText = String(text || '').trim();
-  if (!safeText) {
-    return false;
-  }
-
+  let safeText = rawText;
   if (safeText.length > 4800) {
     const suffix = `\n\n...(內容過長已截斷，完整戰報請至網頁查看：${SITE_PUBLIC_URL})`;
     safeText = safeText.slice(0, 4800 - suffix.length) + suffix;
@@ -128,6 +203,8 @@ export async function sendLinePushMessage(text: string): Promise<boolean> {
     return false;
   }
 }
+
+export const sendNotificationMessage = sendLinePushMessage;
 
 /**
  * v3.8.0：鎖定早報 6 大實戰模組完整性，為每個模組分配固定字數上限 (260~350 字，總計約 2,000 字)，
@@ -235,8 +312,15 @@ export function formatWatchlistBriefingForLine(
  * 盤中持股停損 / 停利自動巡檢與防重複推播機制
  */
 export async function checkPortfolioAlertsAndNotify(): Promise<number> {
-  const { getTaipeiDateString, fetchBatchTWSEMisQuotes, getStockName } = getDeps();
+  const {
+    getTaipeiDateString,
+    getTaipeiMarketStatus,
+    fetchBatchTWSEMisQuotes,
+    getStockName,
+    estimateIntradayVolume,
+  } = getDeps();
   const todayTaipeiDate = getTaipeiDateString();
+  const marketStatus = getTaipeiMarketStatus();
 
   // 跨日時自動清空舊紀錄，確保每日去重 Set 乾淨
   if (lineAlertLastDate && lineAlertLastDate !== todayTaipeiDate) {
@@ -272,13 +356,16 @@ export async function checkPortfolioAlertsAndNotify(): Promise<number> {
     key: string;
     symbol: string;
     name: string;
-    type: 'STOP_LOSS' | 'TAKE_PROFIT' | 'TRAILING_BREAKEVEN';
+    type: 'STOP_LOSS' | 'TAKE_PROFIT' | 'TRAILING_BREAKEVEN' | 'CLIMAX_SELL';
     currentPrice: number;
     entryPrice: number;
     stopLossPrice: number;
     triggerPrice: number;
     pnlPct: number;
     ma5?: number;
+    highPrice?: number;
+    volRatio?: number;
+    dropFromHighPct?: number;
   }
 
   const pendingAlerts: PendingAlert[] = [];
@@ -356,6 +443,45 @@ export async function checkPortfolioAlertsAndNotify(): Promise<number> {
         });
       }
     }
+    // 4. v4.0.0 盤中「爆量出貨警戒 (CLIMAX_SELL)」：
+    // 盤中最高漲幅曾達 >= +4%、預估量比 >= 2.5x，且現價已自盤中高點回落 > 3.0%（單日每檔去重）
+    const dayHigh = Number(q?.high || 0);
+    const prevClose = Number(q?.prevClose || 0);
+    const curVolumeLots = Number(q?.volumeLots || 0);
+    if (dayHigh > 0 && prevClose > 0 && curVolumeLots > 0) {
+      const highGainPct = ((dayHigh - prevClose) / prevClose) * 100;
+      const dropFromHighPct = ((dayHigh - currentPrice) / dayHigh) * 100;
+      if (highGainPct >= 4.0 && dropFromHighPct > 3.0) {
+        const key = `${todayTaipeiDate}:${symbol}:CLIMAX_SELL`;
+        if (!lineAlertedToday.has(key) && !seenKeysThisRun.has(key)) {
+          const avg5dLots = await resolveAvg5dVolumeLots(symbol);
+          if (avg5dLots > 0) {
+            const estVolLots =
+              marketStatus.isIntradayTrading && marketStatus.elapsed > 0
+                ? estimateIntradayVolume(curVolumeLots, marketStatus.elapsed)
+                : curVolumeLots;
+            const volRatio = Number((estVolLots / avg5dLots).toFixed(2));
+            if (volRatio >= 2.5) {
+              seenKeysThisRun.add(key);
+              pendingAlerts.push({
+                key,
+                symbol,
+                name,
+                type: 'CLIMAX_SELL',
+                currentPrice,
+                entryPrice,
+                stopLossPrice,
+                triggerPrice: dayHigh,
+                pnlPct,
+                highPrice: Number(dayHigh.toFixed(2)),
+                volRatio,
+                dropFromHighPct: Number(dropFromHighPct.toFixed(1)),
+              });
+            }
+          }
+        }
+      }
+    }
   }
 
   if (pendingAlerts.length === 0) {
@@ -371,6 +497,9 @@ export async function checkPortfolioAlertsAndNotify(): Promise<number> {
 
   const lines = pendingAlerts.map((a) => {
     const pnlStr = `${a.pnlPct >= 0 ? '+' : ''}${a.pnlPct}%`;
+    if (a.type === 'CLIMAX_SELL') {
+      return `⚠️【爆量出貨警戒】${a.symbol} ${a.name} 盤中急拉至 $${a.highPrice} 後爆量 (${a.volRatio}x) 回落至 $${a.currentPrice}（自高點回吐 -${a.dropFromHighPct}%），疑似主力出貨，建議獲利部位分批減碼鎖利！`;
+    }
     if (a.type === 'TRAILING_BREAKEVEN') {
       const ma5Hint = a.ma5 ? ` 或 5MA ($${a.ma5})` : ' 或 5MA';
       return (
@@ -385,8 +514,11 @@ export async function checkPortfolioAlertsAndNotify(): Promise<number> {
   });
 
   const onlyBreakeven = pendingAlerts.every((a) => a.type === 'TRAILING_BREAKEVEN');
+  const onlyClimaxSell = pendingAlerts.every((a) => a.type === 'CLIMAX_SELL');
   const headerTitle = onlyBreakeven
     ? `🛡️【移動停利保本提醒】(${todayTaipeiDate} ${taipeiTimeStr})`
+    : onlyClimaxSell
+    ? `⚠️【爆量出貨警戒】(${todayTaipeiDate} ${taipeiTimeStr})`
     : `🚨【盤中持股風控快訊】(${todayTaipeiDate} ${taipeiTimeStr})`;
   const message = `${headerTitle}\n\n${lines.join('\n\n')}\n\n🔗 前往調整持股與停損設定：\n${SITE_PUBLIC_URL}`;
 
@@ -441,8 +573,9 @@ export async function checkIntradayScreenerAndNotify(options?: { force?: boolean
     }
   }
 
-  // v3.8.2 每日選股快訊上限保護（最多 4 則/日，控管 LINE 免費方案 200 則/月額度）
-  if (!force && lineScreenerPushCountToday >= MAX_DAILY_LINE_SCREENER_PUSHES) {
+  // v3.8.2 每日選股快訊上限保護（僅在 LINE 免費方案下限制最多 4 則/日；啟用 Telegram Bot 時完全解除上限，僅保留同日同檔去重）
+  const telegramActive = isTelegramEnabled();
+  if (!force && !telegramActive && lineScreenerPushCountToday >= MAX_DAILY_LINE_SCREENER_PUSHES) {
     console.log(
       `[LINE Screener] 🛡️ Daily push cap reached (${lineScreenerPushCountToday}/${MAX_DAILY_LINE_SCREENER_PUSHES}), skipping.`
     );

@@ -5,6 +5,7 @@ import {
   marketCache,
   fetchYahooTaiwanIndex,
   fetchRealtimeTWSEIndices,
+  fetchFugleSectorIndices,
   getMarketRegime,
   type MarketRegime,
 } from './marketData';
@@ -89,7 +90,7 @@ export interface ScreenerDeps {
   fetchBatchTWSEMisQuotes: (
     codes: string[]
   ) => Promise<
-    Map<string, { price: number; open?: number; low?: number; prevClose: number; volumeLots: number; time: string; name: string }>
+    Map<string, { price: number; open?: number; high?: number; low?: number; prevClose: number; volumeLots: number; time: string; name: string }>
   >;
   getStockHistoricalKlines: (
     code: string,
@@ -209,6 +210,21 @@ export interface ScreenerStockItem {
   foreignNet5d?: number;
   instNet5d?: number;
   consecutiveForeignDays?: number;
+  // v4.0.0 外資鎖碼池與族群資金熱度標記
+  isForeignLocked?: boolean;
+  chipSourceTag?: 'JOINT_LOCKED' | 'TRUST_ADOPTED' | 'FOREIGN_LOCKED';
+  isHotSector?: boolean;
+}
+
+export interface HotSectorItem {
+  industryTheme: string;
+  advancingCount: number;
+  totalCount: number;
+  avgChangePct: number;
+  isStrongCluster: boolean;
+  source?: 'fugle' | 'pool';
+  sectorCode?: string;
+  matchKeywords?: string[];
 }
 
 export type EntryTactic = 'PULLBACK_BUY' | 'BREAKOUT_BUY' | 'WAIT_PULLBACK' | 'BEARISH_BROKEN' | 'EARLY_REBOUND';
@@ -231,6 +247,8 @@ export interface ScreenerResponse {
   totalMatched: number;
   screenerList: ScreenerStockItem[];
   allStocks: ScreenerStockItem[];
+  hotSectors?: HotSectorItem[];
+  hotSectorsSource?: 'fugle' | 'pool';
   mode: ScreenerMode;
   modeLabel: string;
   isMarketOpen: boolean;
@@ -342,6 +360,8 @@ export interface BuyRatingResult {
 export interface ScanAllResult {
   allStocks: ScreenerStockItem[];
   matchedList: ScreenerStockItem[];
+  hotSectors: HotSectorItem[];
+  hotSectorsSource: 'fugle' | 'pool';
   mode: ScreenerMode;
   modeLabel: string;
   isMarketOpen: boolean;
@@ -427,6 +447,9 @@ export function calculateBuyRatingScore(params: {
   revenueYoY?: number;
   eps4Q?: number | null;
   consecutiveTrustDays?: number;
+  consecutiveForeignDays?: number;
+  foreignNet5d?: number;
+  isForeignLocked?: boolean;
   foreignNetLots?: number | null;
   trustNetLots?: number;
   isMajorLocked?: boolean;
@@ -491,15 +514,19 @@ export function calculateBuyRatingScore(params: {
       chipScore += 2;
     }
   } else {
-    // 規則 B（動能突破策略）：
-    // 1. 投信連續買超天數：>= 3 天給 15 分；1~2 天給 10 分
+    // 規則 B（動能突破策略，v4.0.0 納入外資鎖碼主流股）：
+    // 1. 投信連續買超天數 或 外資連續鎖碼天數：>= 3 天給 15 分；1~2 天給 10 分
     const trustDays = params.consecutiveTrustDays ?? 0;
+    const foreignDays = params.consecutiveForeignDays ?? 0;
+    const isForeignLocked = Boolean(params.isForeignLocked);
     if (trustDays >= 3) {
       chipScore += 15;
     } else if (trustDays >= 1) {
       chipScore += 10;
     } else if ((params.trustNetLots ?? 0) > 0) {
       chipScore += 8;
+    } else if (isForeignLocked) {
+      chipScore += foreignDays >= 3 ? 14 : 11;
     }
 
     // 2. 外資同向買超：外資最新一日淨買超 > 0 給 10 分；若大賣超則得 0 分
@@ -523,17 +550,21 @@ export function calculateBuyRatingScore(params: {
       chipScore += 10;
     } else if ((params.trustNetLots ?? 0) > 500 && (foreignLots ?? 0) >= 0) {
       chipScore += 9;
+    } else if (isForeignLocked && (params.foreignNet5d ?? 0) >= 3000) {
+      chipScore += 9;
+    } else if (isForeignLocked) {
+      chipScore += 7;
     } else if ((params.trustNetLots ?? 0) > 0) {
       chipScore += 6;
     } else {
       chipScore += 3;
     }
 
-    // 計算投信買超佔 5 日均量比：若 trustNetLots < 50 且 trustRatio < 0.01（象徵性微買如 +9 張），上限不得超過 18 分
+    // 計算投信買超佔 5 日均量比：若非外資鎖碼且 trustNetLots < 50 且 trustRatio < 0.01（象徵性微買如 +9 張），上限不得超過 18 分
     const trustLots = params.trustNetLots ?? 0;
     const avgVol = Math.max(1, params.volumeAvg5d ?? 1000);
     const trustRatio = trustLots / avgVol;
-    if (trustLots < 50 && trustRatio < 0.01) {
+    if (!isForeignLocked && trustLots < 50 && trustRatio < 0.01) {
       chipScore = Math.min(18, chipScore);
     }
   }
@@ -917,6 +948,7 @@ export async function scanAllMarketTrustBuys(marketRegime?: MarketRegime): Promi
   const {
     getTaipeiMarketStatus,
     getCachedOrFreshTrustBuys,
+    isBlacklistedStock,
     isFinancialStock,
     fetchBatchTWSEMisQuotes,
     getTaiex1YHistoricalCloses,
@@ -938,12 +970,13 @@ export async function scanAllMarketTrustBuys(marketRegime?: MarketRegime): Promi
   // 1. 籌碼基底：盤中直接讀取伺服器已快取之投信連續買超名單（嚴禁呼叫 FinMind）
   const candidates = await getCachedOrFreshTrustBuys(!isIntraday);
 
-  // 【核心過濾 1】：嚴格剔除金控股與金融保險個股，並排除假突破/法人倒貨股
+  // 【核心過濾 1】：嚴格剔除黑名單與金融保險個股，並排除假突破/法人倒貨股；v4.0.0 納入外資連續鎖碼候選池
   const validCandidates = candidates.filter((c) => {
-    if (isFinancialStock(c.code, c.name)) return false;
-    // 嚴格確保今日/最新投信買超或近10日累計 >= 300 張
-    if (c.day2TrustLots <= 0 && c.trustNet10d < 300) return false;
-    // 三大法人合計買賣超不得小於 -500 張（防止投信小買、外資自營倒貨巨量之假拉抬股）
+    if (isBlacklistedStock(c.code, c.name) || isFinancialStock(c.code, c.name)) return false;
+    const isForeignLocked = (c.consecutiveForeignDays ?? 0) >= 2 && (c.foreignNet5d ?? 0) >= 1500;
+    // 嚴格確保符合「投信買超/10日>=300張」或「外資連買>=2日且5日>=1,500張」
+    if (c.day2TrustLots <= 0 && c.trustNet10d < 300 && !isForeignLocked) return false;
+    // 三大法人合計買賣超不得小於 -500 張（防止單邊小買、其他法人倒貨巨量之假拉抬股）
     const totalInstSum = c.day2TrustLots + (c.foreignNetLots || 0) + (c.dealerNetLots || 0);
     if (totalInstSum <= -500) return false;
     return true;
@@ -1016,17 +1049,31 @@ export async function scanAllMarketTrustBuys(marketRegime?: MarketRegime): Promi
       const range = yearHigh - yearLow;
       const positionPct = range > 0 ? Number((((curClose - yearLow) / range) * 100).toFixed(1)) : 50;
 
-      // v3.6.0 量價與籌碼防雷：
+      // v3.6.0 & v4.0.0 量價與籌碼防雷：
       // 1) volumeRatio >= 1.3 必須綁定「當日收紅 K (現價 >= 開盤價) 且漲幅 > 0%」，過濾爆量出貨長黑 K
-      // 2) 籌碼門檻升級：投信近10日 >= 300 張 且 法人合計 (外資+投信) 近5日為淨買超，並納入 alphaToday > 0 (抗跌)
+      // 2) 籌碼門檻：投信近10日 >= 300 張 或 外資連續鎖碼 (連買 >= 2 日且近 5 日 >= 1,500 張)，且法人合計近5日為淨買超
       const isBullishMa = curClose >= ma5 && curClose > ma20 && ma5 > ma10 && ma10 > ma20;
       const isRedCandlePositive = curClose >= openPrice && changePercent > 0;
-      const isChipQualified = (c.trustNet10d ?? 0) >= 300 && (c.instNet5d ?? 0) > 0;
+      const isForeignLocked = (c.consecutiveForeignDays ?? 0) >= 2 && (c.foreignNet5d ?? 0) >= 1500;
+      const isMajorLocked =
+        c.foreignNetLots !== null &&
+        c.foreignNetLots !== undefined &&
+        c.foreignNetLots > 0 &&
+        c.day2TrustLots > 0;
+      const chipSourceTag: 'JOINT_LOCKED' | 'TRUST_ADOPTED' | 'FOREIGN_LOCKED' =
+        isMajorLocked || (isForeignLocked && (c.trustNet10d ?? 0) >= 300)
+          ? 'JOINT_LOCKED'
+          : isForeignLocked
+          ? 'FOREIGN_LOCKED'
+          : 'TRUST_ADOPTED';
+      const isChipQualified = ((c.trustNet10d ?? 0) >= 300 || isForeignLocked) && (c.instNet5d ?? 0) > 0;
       const isAlphaResilient = alphaToday > 0;
       const isOverheated = bias20ma > 10;
 
-      // v3.6.0 自動判定持有週期與出場線
-      const isJointSwing = c.consecutiveTrustDays >= 3 && (c.foreignNet5d ?? 0) > 0;
+      // v3.6.0 & v4.0.0 自動判定持有週期與出場線
+      const isJointSwing =
+        (c.consecutiveTrustDays >= 3 && (c.foreignNet5d ?? 0) > 0) ||
+        (isForeignLocked && (c.consecutiveForeignDays ?? 0) >= 3 && (c.instNet5d ?? 0) >= 2000);
       const holdingPeriodLabel = isJointSwing ? '🌊 波段 2~4 週' : '⚡ 短線 3~5 天';
       const hardStopPct = isJointSwing ? 6 : 5;
       const trailingStopPrice = isJointSwing
@@ -1035,6 +1082,11 @@ export async function scanAllMarketTrustBuys(marketRegime?: MarketRegime): Promi
       const trailingStopLabel = isJointSwing
         ? `10MA ($${ma10.toFixed(1)}) / -6% 硬停損`
         : `5MA ($${ma5.toFixed(1)}) / -5% 硬停損`;
+
+      const chipSummaryText =
+        chipSourceTag === 'FOREIGN_LOCKED'
+          ? `外資連${c.consecutiveForeignDays}日買超/5日+${c.foreignNet5d}張`
+          : `投信10日+${c.trustNet10d}張`;
 
       let estVolume = curVolumeLots;
       let estVolumeRatio = 1.0;
@@ -1056,11 +1108,11 @@ export async function scanAllMarketTrustBuys(marketRegime?: MarketRegime): Promi
         } else if (estVolumeRatio >= 1.3 && !isRedCandlePositive) {
           actionNote = `⚠️爆量黑K防雷警戒：預估量比 ${estVolumeRatio}x 但未收紅K或漲幅未正，已自動過濾不列為突破買點`;
         } else if (isIntradaySignal) {
-          actionNote = `🟢 盤中強勢突破 [${holdingPeriodLabel}]：站穩20MA紅K出量 ${estVolumeRatio}x、投信10日+${c.trustNet10d}張、5日法人+${c.instNet5d}張、Alpha +${alphaToday}%！防守 ${trailingStopLabel}`;
+          actionNote = `🟢 盤中強勢突破 [${holdingPeriodLabel}]：站穩20MA紅K出量 ${estVolumeRatio}x、${chipSummaryText}、5日法人+${c.instNet5d}張、Alpha +${alphaToday}%！防守 ${trailingStopLabel}`;
         } else if (isBullishMa && isChipQualified) {
-          actionNote = `⏳均線多頭且籌碼達標 (投信10日+${c.trustNet10d}張)，靜待紅K量比 ≥1.3x 且強於大盤啟動 [${holdingPeriodLabel}]`;
+          actionNote = `⏳均線多頭且籌碼達標 (${chipSummaryText})，靜待紅K量比 ≥1.3x 且強於大盤啟動 [${holdingPeriodLabel}]`;
         } else {
-          actionNote = `投信觀察名單（10日 ${c.trustNet10d >= 0 ? '+' : ''}${c.trustNet10d}張 / 5日法人 ${c.instNet5d >= 0 ? '+' : ''}${c.instNet5d}張），持續追蹤 [ATR% ${atrPct}%]`;
+          actionNote = `法人觀察名單（${chipSourceTag === 'FOREIGN_LOCKED' ? `外資5日 ${c.foreignNet5d >= 0 ? '+' : ''}${c.foreignNet5d}張` : `投信10日 ${c.trustNet10d >= 0 ? '+' : ''}${c.trustNet10d}張`} / 5日法人 ${c.instNet5d >= 0 ? '+' : ''}${c.instNet5d}張），持續追蹤 [ATR% ${atrPct}%]`;
         }
       } else {
         estVolume = curVolumeLots;
@@ -1071,11 +1123,11 @@ export async function scanAllMarketTrustBuys(marketRegime?: MarketRegime): Promi
         if (estVolumeRatio >= 1.3 && !isRedCandlePositive) {
           actionNote = `⚠️盤後爆量黑K過濾：量比 ${estVolumeRatio}x 但收黑K/未漲，嚴防主力出貨，不列追價精選`;
         } else if (isMatched) {
-          actionNote = `🔵 盤後精選 [${holdingPeriodLabel}]：紅K出量 ${estVolumeRatio}x、投信10日+${c.trustNet10d}張、5日法人+${c.instNet5d}張、Alpha +${alphaToday}%！防守 ${trailingStopLabel}`;
+          actionNote = `🔵 盤後精選 [${holdingPeriodLabel}]：紅K出量 ${estVolumeRatio}x、${chipSummaryText}、5日法人+${c.instNet5d}張、Alpha +${alphaToday}%！防守 ${trailingStopLabel}`;
         } else if (isBullishMa && isChipQualified) {
-          actionNote = `投信籌碼達標（10日+${c.trustNet10d}張），等待紅K放量突破 ≥1.3x 確認攻擊 [${holdingPeriodLabel}]`;
+          actionNote = `法人籌碼達標（${chipSummaryText}），等待紅K放量突破 ≥1.3x 確認攻擊 [${holdingPeriodLabel}]`;
         } else {
-          actionNote = `投信觀察名單（10日 ${c.trustNet10d >= 0 ? '+' : ''}${c.trustNet10d}張 / 5日法人 ${c.instNet5d >= 0 ? '+' : ''}${c.instNet5d}張），列入明日盤後持續觀察池 [ATR% ${atrPct}%]`;
+          actionNote = `法人觀察名單（${chipSourceTag === 'FOREIGN_LOCKED' ? `外資5日 ${c.foreignNet5d >= 0 ? '+' : ''}${c.foreignNet5d}張` : `投信10日 ${c.trustNet10d >= 0 ? '+' : ''}${c.trustNet10d}張`} / 5日法人 ${c.instNet5d >= 0 ? '+' : ''}${c.instNet5d}張），列入明日盤後持續觀察池 [ATR% ${atrPct}%]`;
         }
       }
 
@@ -1115,9 +1167,12 @@ export async function scanAllMarketTrustBuys(marketRegime?: MarketRegime): Promi
         alphaToday,
         volumeAvg5d,
         consecutiveTrustDays: c.consecutiveTrustDays,
+        consecutiveForeignDays: c.consecutiveForeignDays,
+        foreignNet5d: c.foreignNet5d,
+        isForeignLocked,
         foreignNetLots: c.foreignNetLots,
         trustNetLots: c.day2TrustLots,
-        isMajorLocked: (c.foreignNetLots ?? 0) > 0 && c.day2TrustLots > 0,
+        isMajorLocked,
         isBullishMa,
         priceAboveMa5: curClose >= ma5,
         isMa20FlatOrRising,
@@ -1157,11 +1212,9 @@ export async function scanAllMarketTrustBuys(marketRegime?: MarketRegime): Promi
         isVolumeExpanding,
         isTrustAccumulating: (c.consecutiveTrustDays ?? 0) >= 2,
         isOverheated,
-        isMajorLocked:
-          c.foreignNetLots !== null &&
-          c.foreignNetLots !== undefined &&
-          c.foreignNetLots > 0 &&
-          c.day2TrustLots > 0,
+        isMajorLocked,
+        isForeignLocked,
+        chipSourceTag,
         consecutiveTrustDays: c.consecutiveTrustDays ?? 0,
         foreignNetLots: c.foreignNetLots !== undefined ? c.foreignNetLots : null,
         trustNetLots: c.day2TrustLots,
@@ -1227,6 +1280,92 @@ export async function scanAllMarketTrustBuys(marketRegime?: MarketRegime): Promi
     return (b.estVolumeRatio || b.volumeRatio) - (a.estVolumeRatio || a.volumeRatio);
   });
 
+  // v4.0.0：🔥 全市場資金熱度 Top 3 類股雷達
+  // 1) 優先採用富果 Fugle 官方上市 11 大類股即時指數（3 分鐘快取），僅保留 changePercent > 0 的真實上漲類股前 3 名
+  // 2) 若 Fugle 類股指數無法取得，退回選股池統計，嚴格強制過濾 advancingCount >= 1 && avgChangePct > 0
+  const matchesSectorKeywords = (stock: ScreenerStockItem, keywords: string[], exactTheme: string): boolean => {
+    const theme = (stock.industryTheme || stock.industry || '').trim();
+    if (theme === exactTheme) return true;
+    const text = `${stock.industryTheme || ''} ${stock.industry || ''} ${stock.name || ''}`.toLowerCase();
+    return keywords.some((kw) => text.includes(kw.toLowerCase()));
+  };
+
+  let hotSectors: HotSectorItem[] = [];
+  let hotSectorsSource: 'fugle' | 'pool' = 'pool';
+
+  const fugleSectors = await fetchFugleSectorIndices().catch(() => null);
+  if (fugleSectors && fugleSectors.length > 0) {
+    hotSectorsSource = 'fugle';
+    hotSectors = fugleSectors
+      .filter((sec) => sec.changePercent > 0)
+      .sort((a, b) => b.changePercent - a.changePercent)
+      .slice(0, 3)
+      .map((sec) => {
+        const poolStocks = qualifiedList.filter((s) => matchesSectorKeywords(s, sec.matchKeywords, sec.name));
+        const advancingCount = poolStocks.filter(
+          (s) => s.changePercent > 0 && (s.estVolumeRatio ?? s.volumeRatio ?? 0) >= 1.2
+        ).length;
+        return {
+          industryTheme: sec.name,
+          advancingCount,
+          totalCount: poolStocks.length,
+          avgChangePct: sec.changePercent,
+          isStrongCluster: sec.changePercent >= 1.0 || advancingCount >= 3,
+          source: 'fugle' as const,
+          sectorCode: sec.symbol,
+          matchKeywords: sec.matchKeywords,
+        };
+      });
+
+    const strongHotSectors = hotSectors.filter((h) => h.isStrongCluster);
+    for (const s of qualifiedList) {
+      s.isHotSector = strongHotSectors.some((h) =>
+        matchesSectorKeywords(s, h.matchKeywords || [], h.industryTheme)
+      );
+    }
+  } else {
+    hotSectorsSource = 'pool';
+    const sectorStatsMap = new Map<string, { advancingCount: number; totalCount: number; sumChangePct: number }>();
+    for (const s of qualifiedList) {
+      const theme = (s.industryTheme || s.industry || '').trim();
+      if (!theme) continue;
+      const prev = sectorStatsMap.get(theme) || { advancingCount: 0, totalCount: 0, sumChangePct: 0 };
+      prev.totalCount += 1;
+      prev.sumChangePct += s.changePercent;
+      const ratio = s.estVolumeRatio ?? s.volumeRatio ?? 0;
+      if (s.changePercent > 0 && ratio >= 1.2) {
+        prev.advancingCount += 1;
+      }
+      sectorStatsMap.set(theme, prev);
+    }
+
+    hotSectors = Array.from(sectorStatsMap.entries())
+      .map(([industryTheme, stat]) => ({
+        industryTheme,
+        advancingCount: stat.advancingCount,
+        totalCount: stat.totalCount,
+        avgChangePct: Number((stat.sumChangePct / Math.max(1, stat.totalCount)).toFixed(2)),
+        isStrongCluster: stat.advancingCount >= 3,
+        source: 'pool' as const,
+      }))
+      // 嚴格過濾底線：絕不把「0 檔放量漲」或「下跌族群」列為熱度
+      .filter((item) => item.advancingCount >= 1 && item.avgChangePct > 0)
+      .sort((a, b) => {
+        if (b.advancingCount !== a.advancingCount) return b.advancingCount - a.advancingCount;
+        if (b.avgChangePct !== a.avgChangePct) return b.avgChangePct - a.avgChangePct;
+        return b.totalCount - a.totalCount;
+      })
+      .slice(0, 3);
+
+    const strongHotSectorSet = new Set(
+      hotSectors.filter((h) => h.advancingCount >= 3).map((h) => h.industryTheme)
+    );
+    for (const s of qualifiedList) {
+      const theme = (s.industryTheme || s.industry || '').trim();
+      s.isHotSector = Boolean(theme && strongHotSectorSet.has(theme));
+    }
+  }
+
   // v3.6.0 & v3.7.0 大盤空頭硬煞車與出量止跌閘門：
   // 1) 若大盤尚未出量止跌 (isMarketNotStabilized)，不硬選標的，清空推薦主清單並明確標示空手觀望
   // 2) 若大盤偏空煞車但盤中已見止跌訊號，僅保留 alphaToday > 0 且土洋合買的極少數抗跌股
@@ -1241,7 +1380,7 @@ export async function scanAllMarketTrustBuys(marketRegime?: MarketRegime): Promi
         (s.alphaToday ?? 0) > 0 &&
         s.isMajorLocked &&
         (s.foreignNet5d ?? 0) > 0 &&
-        (s.trustNet10d ?? 0) >= 300
+        ((s.trustNet10d ?? 0) >= 300 || Boolean(s.isForeignLocked))
     );
     bearBrakeMessage =
       matchedList.length > 0
@@ -1260,6 +1399,8 @@ export async function scanAllMarketTrustBuys(marketRegime?: MarketRegime): Promi
   return {
     allStocks: qualifiedList,
     matchedList,
+    hotSectors,
+    hotSectorsSource,
     mode,
     modeLabel,
     isMarketOpen: isIntraday,
@@ -2612,6 +2753,8 @@ export async function getScreenerData(force = false): Promise<ScreenerResponse> 
       totalMatched: scanResult.matchedList.length,
       screenerList: scanResult.matchedList,
       allStocks: scanResult.allStocks,
+      hotSectors: scanResult.hotSectors,
+      hotSectorsSource: scanResult.hotSectorsSource,
       mode: scanResult.mode,
       modeLabel: scanResult.modeLabel,
       isMarketOpen: scanResult.isMarketOpen,

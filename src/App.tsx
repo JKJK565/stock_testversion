@@ -256,6 +256,8 @@ export default function App() {
   const [selectedIndustryFilter, setSelectedIndustryFilter] = useState<
     'all' | 'ai' | 'cowos' | 'cpo' | 'power' | 'turnaround'
   >('all');
+  // v4.0.0 今日資金熱度 Top 3 族群快速篩選
+  const [selectedHotSector, setSelectedHotSector] = useState<string | null>(null);
 
   // 選股卡片展開折疊狀態
   const [expandedCardSymbols, setExpandedCardSymbols] = useState<Record<string, boolean>>({});
@@ -600,7 +602,7 @@ export default function App() {
   // 備份匯出 (JSON 下載)
   const handleExportBackup = useCallback(() => {
     const backupData = {
-      version: '3.9.0',
+      version: '4.0.0',
       exportedAt: new Date().toISOString(),
       initialCapital,
       portfolio,
@@ -1425,6 +1427,21 @@ export default function App() {
       });
     }
 
+    // v4.0.0 全市場／今日資金熱度族群精準篩選（支援 Fugle 類股關鍵字對應與選股池精確比對）
+    if (selectedHotSector) {
+      const activeSector = screenerData.hotSectors?.find((h) => h.industryTheme === selectedHotSector);
+      const keywords = activeSector?.matchKeywords || [];
+      list = list.filter((s) => {
+        const theme = (s.industryTheme || s.industry || '').trim();
+        if (theme === selectedHotSector) return true;
+        if (keywords.length > 0) {
+          const text = `${s.industryTheme || ''} ${s.industry || ''} ${s.name || ''}`.toLowerCase();
+          return keywords.some((kw) => text.includes(kw.toLowerCase()));
+        }
+        return false;
+      });
+    }
+
     if (searchQuery.trim()) {
       const q = searchQuery.trim().toLowerCase();
       list = list.filter(
@@ -1436,7 +1453,15 @@ export default function App() {
     }
     // 預設依建議買入評分 (0 ~ 100分) 由大到小排序
     return [...list].sort((a, b) => (b.buyRatingScore ?? 0) - (a.buyRatingScore ?? 0));
-  }, [screenerData, screenerTab, searchQuery, selectedIndustryFilter, isBlacklisted, passesLiquidityFilter]);
+  }, [
+    screenerData,
+    screenerTab,
+    searchQuery,
+    selectedIndustryFilter,
+    selectedHotSector,
+    isBlacklisted,
+    passesLiquidityFilter,
+  ]);
 
   // Shared filters for Turnaround actionable buys & WATCH_POOL
   const matchesTurnaroundCommonFilters = useCallback(
@@ -2711,89 +2736,6 @@ export default function App() {
         {/* ========================================================================= */}
         {activeModule === 'screener' && (
           <div className="space-y-6 animate-fadeIn">
-            {/* 大盤多空位階總開關 (Market Regime Filter) 醒目橫幅 */}
-            {(() => {
-              const regime =
-                screenerData?.marketRegime ||
-                turnaroundData?.marketRegime ||
-                marketData?.marketRegime;
-              if (!regime) return null;
-              const { isBullish, taiexPrice, taiexMa20, biasPct, suggestionText } = regime;
-              const isBrake = Boolean(screenerData?.isBearMarketBrake || regime?.isBearMarketBrake);
-              const isNotStabilized = Boolean(regime?.isMarketNotStabilized);
-              const isMa20Transition = Boolean(!isBullish && regime?.isMa20Falling && taiexMa20 > 0 && taiexPrice >= taiexMa20);
-              return (
-                <div
-                  className={`p-4 sm:p-5 rounded-3xl border shadow-xl transition-all ${
-                    isBullish
-                      ? 'bg-gradient-to-r from-emerald-950/90 via-slate-900 to-teal-950/70 border-emerald-500/60 shadow-emerald-950/30'
-                      : isMa20Transition
-                      ? 'bg-gradient-to-r from-amber-950/90 via-slate-900 to-orange-950/70 border-amber-500/60 shadow-amber-950/30'
-                      : 'bg-gradient-to-r from-rose-950/90 via-slate-900 to-amber-950/70 border-rose-500/60 shadow-rose-950/30'
-                  }`}
-                >
-                  <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3">
-                    <div className="flex items-center gap-3.5">
-                      <div
-                        className={`w-11 h-11 rounded-2xl flex items-center justify-center flex-shrink-0 shadow-inner ${
-                          isBullish
-                            ? 'bg-emerald-500/20 border border-emerald-500/50 text-emerald-400'
-                            : isMa20Transition
-                            ? 'bg-amber-500/20 border border-amber-500/50 text-amber-400'
-                            : 'bg-rose-500/20 border border-rose-500/50 text-rose-400'
-                        }`}
-                      >
-                        <ShieldAlert
-                          className={`w-6 h-6 ${
-                            isBullish
-                              ? 'text-emerald-400'
-                              : isMa20Transition
-                              ? 'text-amber-400'
-                              : 'text-rose-400'
-                          }`}
-                        />
-                      </div>
-                      <div>
-                        <div className="flex flex-wrap items-center gap-2">
-                          <span
-                            className={`text-xs px-2.5 py-0.5 rounded-full font-bold border ${
-                              isBullish
-                                ? 'bg-emerald-500/20 border-emerald-500/40 text-emerald-300'
-                                : isMa20Transition
-                                ? 'bg-amber-500/20 border-amber-500/40 text-amber-300'
-                                : 'bg-rose-500/20 border-rose-500/40 text-rose-300'
-                            }`}
-                          >
-                            大盤多空位階總開關
-                          </span>
-                          {isMa20Transition && (
-                            <span className="text-[10px] px-2 py-0.5 rounded-full bg-amber-500/25 border border-amber-400/60 text-amber-200 font-bold tracking-wide">
-                              🟡 月線 20MA 下彎轉折期
-                            </span>
-                          )}
-                          {isNotStabilized && (
-                            <span className="text-[10px] px-2 py-0.5 rounded-full bg-amber-500/25 border border-amber-400/60 text-amber-200 font-bold tracking-wide">
-                              🛑 未出量止跌・空手觀望
-                            </span>
-                          )}
-                          {isBrake && (
-                            <span className="text-[10px] px-2 py-0.5 rounded-full bg-rose-500/25 border border-rose-500/60 text-rose-200 font-mono font-bold tracking-wide">
-                              BEAR BRAKE ACTIVE
-                            </span>
-                          )}
-                          <span className="text-xs font-mono text-slate-400">
-                            加權現價 {taiexPrice.toLocaleString()} 點 / 月線 20MA {taiexMa20.toLocaleString()} 點 (乖離 {biasPct > 0 ? '+' : ''}{biasPct}%)
-                          </span>
-                        </div>
-                        <h2 className="text-sm sm:text-base font-black text-white mt-1 tracking-tight">
-                          {suggestionText}
-                        </h2>
-                      </div>
-                    </div>
-                  </div>
-                </div>
-              );
-            })()}
 
             {/* 雙軌時間自動切換頂部醒目標示 */}
             {(() => {
@@ -3022,9 +2964,12 @@ export default function App() {
                     return (
                       <button
                         key={filter.id}
-                        onClick={() => setSelectedIndustryFilter(filter.id as any)}
+                        onClick={() => {
+                          setSelectedIndustryFilter(filter.id as any);
+                          setSelectedHotSector(null);
+                        }}
                         className={`px-3 py-1.5 rounded-xl text-xs font-medium transition-all flex items-center gap-1.5 cursor-pointer ${
-                          isSelected
+                          isSelected && !selectedHotSector
                             ? 'bg-rose-600 text-white shadow-md shadow-rose-900/30 ring-1 ring-rose-400'
                             : 'bg-slate-800 text-slate-300 hover:bg-slate-700 hover:text-white'
                         }`}
@@ -3036,6 +2981,97 @@ export default function App() {
                   })}
                 </div>
               </div>
+
+              {/* v4.0.0 🔥 全市場／今日資金熱度 Top 3 類股精簡橫條（嚴格過濾 0 檔放量漲與下跌族群） */}
+              {strategyMode === 'momentum' && screenerData && (() => {
+                const validHotSectors = (screenerData.hotSectors || []).filter((sec) =>
+                  sec.source === 'fugle'
+                    ? sec.avgChangePct > 0
+                    : sec.advancingCount >= 1 && sec.avgChangePct > 0
+                );
+                const isFugleMarketHeat =
+                  screenerData.hotSectorsSource === 'fugle' ||
+                  validHotSectors.some((sec) => sec.source === 'fugle');
+
+                return (
+                  <div className="pt-2.5 border-t border-slate-800/80 flex flex-wrap items-center gap-2">
+                    <div className="text-xs font-bold text-amber-300 flex items-center gap-1.5 mr-1 whitespace-nowrap">
+                      <Flame className="w-3.5 h-3.5 text-amber-400 flex-shrink-0" />
+                      <span>
+                        {isFugleMarketHeat ? '🔥 全市場資金熱度 Top 3 類股：' : '🔥 今日資金熱度 Top 3 族群：'}
+                      </span>
+                    </div>
+
+                    {validHotSectors.length === 0 ? (
+                      <span className="px-2.5 py-1 rounded-xl text-xs font-medium bg-slate-800/80 border border-slate-700/80 text-slate-300">
+                        ❄️ 今日無明顯強勢主流族群（盤面普跌）
+                      </span>
+                    ) : (
+                      <>
+                        {validHotSectors.map((sector, idx) => {
+                          const isActive = selectedHotSector === sector.industryTheme;
+                          const isFugleItem = sector.source === 'fugle';
+                          return (
+                            <button
+                              key={sector.sectorCode || sector.industryTheme}
+                              type="button"
+                              onClick={() => {
+                                if (isActive) {
+                                  setSelectedHotSector(null);
+                                } else {
+                                  setSelectedHotSector(sector.industryTheme);
+                                  setSelectedIndustryFilter('all');
+                                  const kws = sector.matchKeywords || [];
+                                  const matchedHasSector = screenerData.screenerList.some((s) => {
+                                    const theme = (s.industryTheme || s.industry || '').trim();
+                                    if (theme === sector.industryTheme) return true;
+                                    if (kws.length > 0) {
+                                      const text = `${s.industryTheme || ''} ${s.industry || ''} ${s.name || ''}`.toLowerCase();
+                                      return kws.some((kw) => text.includes(kw.toLowerCase()));
+                                    }
+                                    return false;
+                                  });
+                                  if (screenerTab === 'matched' && !matchedHasSector) {
+                                    setScreenerTab('all');
+                                  }
+                                }
+                              }}
+                              className={`px-2.5 py-1 rounded-xl text-xs font-semibold transition-all flex items-center gap-1.5 cursor-pointer border ${
+                                isActive
+                                  ? 'bg-amber-500/25 border-amber-400 text-amber-200 shadow-sm shadow-amber-900/40'
+                                  : sector.isStrongCluster
+                                  ? 'bg-rose-500/10 border-rose-500/35 text-rose-200 hover:bg-rose-500/20'
+                                  : 'bg-slate-800/90 border-slate-700 text-slate-200 hover:bg-slate-700'
+                              }`}
+                              title="點擊即時篩選此類股對應之選股池個股（再點一次取消）"
+                            >
+                              <span className="text-[10px] font-mono text-amber-400 font-black">#{idx + 1}</span>
+                              <span>{sector.industryTheme}</span>
+                              <span className="text-[11px] font-mono font-bold text-rose-400">
+                                +{sector.avgChangePct.toFixed(2)}%
+                              </span>
+                              <span className="text-[11px] font-mono text-emerald-300">
+                                {isFugleItem
+                                  ? `選股池 ${sector.totalCount} 檔`
+                                  : `${sector.advancingCount}檔放量漲`}
+                              </span>
+                            </button>
+                          );
+                        })}
+                        {selectedHotSector && (
+                          <button
+                            type="button"
+                            onClick={() => setSelectedHotSector(null)}
+                            className="px-2 py-1 rounded-lg text-[11px] font-medium bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700 cursor-pointer transition"
+                          >
+                            清除族群篩選
+                          </button>
+                        )}
+                      </>
+                    )}
+                  </div>
+                );
+              })()}
             </div>
 
             {/* Sub-Tabs: Matched / All / Portfolio */}
@@ -3074,7 +3110,7 @@ export default function App() {
                   <SlidersHorizontal className="w-3.5 h-3.5" />
                   <span>
                     {strategyMode === 'momentum'
-                      ? `投信連買監控池 (${screenerData?.totalScanned ?? 0} 檔)`
+                      ? `法人動能監控池 (${screenerData?.totalScanned ?? 0} 檔)`
                       : `潛在價值轉型池 (${turnaroundData?.totalScanned ?? 0} 檔)`}
                   </span>
                 </button>
@@ -3212,6 +3248,24 @@ export default function App() {
                                   <Sparkles className="w-3 h-3 text-rose-400 flex-shrink-0" />
                                   <span>{stock.industryTheme || stock.industry}</span>
                                 </span>
+                                {stock.chipSourceTag === 'JOINT_LOCKED' || stock.isMajorLocked ? (
+                                  <span className="text-[11px] px-2.5 py-0.5 rounded-full bg-emerald-500/15 border border-emerald-500/40 text-emerald-300 font-bold whitespace-nowrap flex-shrink-0">
+                                    🔥 土洋合買
+                                  </span>
+                                ) : stock.chipSourceTag === 'FOREIGN_LOCKED' || stock.isForeignLocked ? (
+                                  <span className="text-[11px] px-2.5 py-0.5 rounded-full bg-sky-500/15 border border-sky-500/40 text-sky-300 font-bold whitespace-nowrap flex-shrink-0">
+                                    🌐 外資鎖碼
+                                  </span>
+                                ) : (
+                                  <span className="text-[11px] px-2.5 py-0.5 rounded-full bg-purple-500/15 border border-purple-500/40 text-purple-300 font-bold whitespace-nowrap flex-shrink-0">
+                                    🏦 投信認養
+                                  </span>
+                                )}
+                                {stock.isHotSector && (
+                                  <span className="text-[11px] px-2.5 py-0.5 rounded-full bg-amber-500/20 border border-amber-400/50 text-amber-200 font-bold whitespace-nowrap flex-shrink-0">
+                                    🔥 主流齊漲族群
+                                  </span>
+                                )}
                                 {stock.holdingPeriodLabel && (
                                   <span
                                     className={`text-[11px] px-2.5 py-0.5 rounded-full border font-bold whitespace-nowrap flex-shrink-0 ${
@@ -3422,7 +3476,11 @@ export default function App() {
                                       {stock.foreignNetLots !== null && stock.foreignNetLots > 0 && stock.trustNetLots > 0 ? (
                                         <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 flex items-center gap-1.5 animate-pulse">
                                           <span className="w-1.5 h-1.5 rounded-full bg-emerald-400"></span>
-                                          土洋同步作多
+                                          🔥 土洋合買
+                                        </span>
+                                      ) : stock.chipSourceTag === 'FOREIGN_LOCKED' || stock.isForeignLocked ? (
+                                        <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-sky-500/20 text-sky-300 border border-sky-500/40">
+                                          🌐 外資鎖碼
                                         </span>
                                       ) : stock.foreignNetLots !== null && stock.foreignNetLots < 0 && stock.trustNetLots > 0 ? (
                                         <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-500/20 text-amber-300 border border-amber-500/40 flex items-center gap-1.5">
@@ -3431,15 +3489,19 @@ export default function App() {
                                         </span>
                                       ) : stock.trustNetLots > 0 ? (
                                         <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-purple-500/20 text-purple-300 border border-purple-500/40">
-                                          投信單獨認養
+                                          🏦 投信認養
                                         </span>
                                       ) : null}
                                     </div>
-                                    {stock.consecutiveTrustDays > 0 && (
+                                    {stock.consecutiveTrustDays > 0 ? (
                                       <span className="text-[10px] text-purple-300 font-mono">
-                                        連 {stock.consecutiveTrustDays} 日買超
+                                        投信連 {stock.consecutiveTrustDays} 日買超
                                       </span>
-                                    )}
+                                    ) : (stock.consecutiveForeignDays ?? 0) >= 2 ? (
+                                      <span className="text-[10px] text-sky-300 font-mono">
+                                        外資連 {stock.consecutiveForeignDays} 日買超
+                                      </span>
+                                    ) : null}
                                   </div>
                                   <div className="grid grid-cols-3 gap-1.5 sm:gap-2 pt-1 font-mono text-center">
                                     <div className="p-1.5 rounded-xl bg-slate-900/90 border border-slate-800/80">

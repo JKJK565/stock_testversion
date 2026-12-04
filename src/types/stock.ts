@@ -137,6 +137,21 @@ export interface ScreenerStockItem {
   foreignNet5d?: number;
   instNet5d?: number;
   consecutiveForeignDays?: number;
+  // v4.0.0 外資鎖碼池與族群資金熱度標記
+  isForeignLocked?: boolean;
+  chipSourceTag?: 'JOINT_LOCKED' | 'TRUST_ADOPTED' | 'FOREIGN_LOCKED';
+  isHotSector?: boolean;
+}
+
+export interface HotSectorItem {
+  industryTheme: string;
+  advancingCount: number;
+  totalCount: number;
+  avgChangePct: number;
+  isStrongCluster: boolean;
+  source?: 'fugle' | 'pool';
+  sectorCode?: string;
+  matchKeywords?: string[];
 }
 
 export type EntryTactic = 'PULLBACK_BUY' | 'BREAKOUT_BUY' | 'WAIT_PULLBACK' | 'BEARISH_BROKEN' | 'EARLY_REBOUND';
@@ -161,6 +176,8 @@ export interface ScreenerResponse {
   totalMatched: number;
   screenerList: ScreenerStockItem[];
   allStocks: ScreenerStockItem[];
+  hotSectors?: HotSectorItem[];
+  hotSectorsSource?: 'fugle' | 'pool';
   mode: ScreenerMode;
   modeLabel: string;
   isMarketOpen: boolean;

@@ -246,6 +246,8 @@ export async function fetchLatestIndustryNews(): Promise<string[]> {
     `https://news.google.com/rss/search?q=${encodeURIComponent('台股 外資 目標價 OR 評等 OR 記憶體 OR 半導體 when:1d')}&hl=zh-TW&gl=TW&ceid=TW:zh-Hant`,
     `https://news.google.com/rss/search?q=${encodeURIComponent('台股 重大訊息 OR 營收 OR 法說會 OR AI伺服器 when:1d')}&hl=zh-TW&gl=TW&ceid=TW:zh-Hant`,
     `https://news.google.com/rss/search?q=${encodeURIComponent('本週財經行事曆 OR 財報 OR FOMC OR 零售銷售 when:3d')}&hl=zh-TW&gl=TW&ceid=TW:zh-Hant`,
+    `https://news.google.com/rss/search?q=${encodeURIComponent('美股 科技巨頭 OR 量子電腦 OR 比特幣 OR BTC OR 資安 OR 聯準會 when:1d')}&hl=zh-TW&gl=TW&ceid=TW:zh-Hant`,
+    `https://news.google.com/rss/search?q=${encodeURIComponent('台股 PCB OR 低軌衛星 OR 機器人 OR CPO OR 資安 OR 散熱 when:1d')}&hl=zh-TW&gl=TW&ceid=TW:zh-Hant`,
     'https://tw.stock.yahoo.com/rss?category=tw-market',
     'https://tw.news.yahoo.com/rss/finance',
   ];
@@ -299,7 +301,7 @@ export async function fetchLatestIndustryNews(): Promise<string[]> {
     }
   }
 
-  return newsList.slice(0, 20);
+  return newsList.slice(0, 21);
 }
 
 export async function generateGeminiDeepMorningBriefing(force: boolean = false): Promise<MorningBriefingResponse> {
@@ -368,7 +370,7 @@ export async function generateGeminiDeepMorningBriefing(force: boolean = false):
     : '（官方盤後主流族群暫未取得）';
 
   const industryNewsStr = industryNews.length > 0
-    ? industryNews.slice(0, 5).map((n, i) => `${i + 1}. ${n}`).join('\n')
+    ? industryNews.slice(0, 14).map((n, i) => `${i + 1}. ${n}`).join('\n')
     : '（過去 24 小時新聞暫未取得，請勿憑空編造新聞事件）';
 
   const twdFxPromptText =
@@ -449,9 +451,11 @@ ${industryNewsStr}
 - 台幣匯率（**${twdFxPromptText}**）對外資提款／回補的實戰解讀。
 - 點名投信買超前 3 檔焦點股（${topPicks.topTrustBuys.slice(0, 3).map(s => `${s.name}(${s.code})`).join('、') || '官方籌碼明細暫未取得，請勿編造'}）${isNotStabilized ? '——務必加註「大盤未止跌，僅列觀察清單、嚴禁追價」' : '，點出內資鎖碼保護傘'}。
 
-### 5. 今日產業與重點個股重大新聞（限 3 條）
-- 嚴格依據上述近 24 小時 RSS 新聞與 Google Search 即時聯網查證結果，精選最影響今日族群強弱的 **3 條產業／重點個股重大新聞或外資評等變動**（嚴禁憑空捏造假消息）。
-- 每條嚴格限 **1~2 句精簡文字**，開頭必須明確標註 **\`【偏多催化】\`** 或 **\`【利空調節】\`** 並點出受影響族群與個股。
+### 5. 今日產業與重點個股重大新聞（3～5 條深度重點）
+- 嚴格依據上述近 24 小時 RSS 新聞與 Google Search 即時聯網查證結果，精選最影響今日盤面強弱的 **3～5 條深度重點新聞**（嚴禁憑空捏造假消息）：
+  * **必含 1～2 條國際科技／加密貨幣／資安／總經等重大宏觀脈動**（例如美股科技巨頭、量子電腦、比特幣/BTC、資安事件或聯準會動態）。
+  * **必含 2～3 條台股強勢輪動族群（如 PCB、低軌衛星、機器人、CPO、散熱、記憶體、AI）與外資評等／目標價變動**。
+- **嚴禁只寫空泛標題**：每條必須簡潔點出「事件核心 → 對今日台股盤面的實質傳導邏輯」，開頭明確標註 **\`【偏多催化】\`** 或 **\`【利空調節】\`** 並點出受影響族群與個股。
 
 ### 6. 今日盤中作戰 SOP & 未來一週關鍵事件
 - **建議總倉位**：明確寫出單一明確區間（${isNotStabilized ? '大盤未出量止跌，請建議 0% 空手觀望或 <=10% 極輕倉防守' : '例如 40%~55%'}）。
@@ -460,10 +464,10 @@ ${industryNewsStr}
 `;
 
   // 預先組裝真實數據第 5、6 節備援（確保即使模型偶發截斷也 100% 鎖定完整 6 大模組）
-  const fallbackIndustryTop3 =
+  const fallbackIndustryTop =
     industryNews.length > 0
       ? industryNews
-          .slice(0, 3)
+          .slice(0, 5)
           .map((n) => {
             const isNeg = /下修|調降|衰退|利空|砍單|跌破|重挫|虧損|警示/.test(n);
             const tag = isNeg ? '【利空調節】' : '【偏多催化】';
@@ -478,7 +482,7 @@ ${industryNewsStr}
     ? '**15% ~ 25%**（嚴格輕倉防守，不追價）'
     : '**45% ~ 60%**（保留四成以上現金應對波動）';
 
-  const fallbackSection5 = `### 5. 今日產業與重點個股重大新聞（限 3 條）\n${fallbackIndustryTop3}`;
+  const fallbackSection5 = `### 5. 今日產業與重點個股重大新聞（3～5 條深度重點）\n${fallbackIndustryTop}`;
   const fallbackSection6 =
     `### 6. 今日盤中作戰 SOP & 未來一週關鍵事件\n` +
     `- **建議總倉位**：${suggestedPosFallback}。\n` +
@@ -490,15 +494,16 @@ ${industryNewsStr}
     `  * 📅【美國總經與利率焦點】關注本週即將公布之美國通膨與就業數據（美東盤前／台灣時間晚間公布），牽動美元與費半走勢。\n` +
     `  * 📅【權值與產業法說】追蹤 AI 伺服器、先進封裝與記憶體族群最新營收與法說展望。`;
 
-  // Candidate models: Primary flagship model gemini-3.8-flash, followed by latest aliases
+  // Candidate models: Stable production Gemini models in priority order
   const candidateModels = [
-    'gemini-3.8-flash',
+    'gemini-2.5-flash',
+    'gemini-2.5-pro',
     'gemini-flash-latest',
-    'gemini-3.1-flash-lite',
   ];
 
   let generatedMarkdown = '';
-  let usedModel = 'gemini-3.8-flash';
+  let usedModel = 'gemini-2.5-flash';
+  const modelErrors: string[] = [];
 
   const ai = await getAiClient();
 
@@ -517,8 +522,10 @@ ${industryNewsStr}
         usedModel = modelName;
         break;
       }
+      modelErrors.push(`${modelName}(search): empty response`);
     } catch (searchErr: any) {
-      console.warn(`Model ${modelName} with Google Search failed, falling back to standard prompt:`, searchErr?.message);
+      const searchMsg = searchErr?.message || String(searchErr);
+      console.warn(`Model ${modelName} with Google Search failed, falling back to standard prompt:`, searchMsg);
       // 若帶 tools 失敗，自動降級為不帶 tools 呼叫，確保 100% 成功
       try {
         const fallbackRes = await ai.models.generateContent({
@@ -530,8 +537,11 @@ ${industryNewsStr}
           usedModel = modelName;
           break;
         }
+        modelErrors.push(`${modelName}(plain): empty response (search err: ${searchMsg})`);
       } catch (err: any) {
-        console.warn(`Model ${modelName} failed in morning briefing:`, err?.message);
+        const plainMsg = err?.message || String(err);
+        console.warn(`Model ${modelName} failed in morning briefing:`, plainMsg);
+        modelErrors.push(`${modelName}: search=[${searchMsg}] / plain=[${plainMsg}]`);
       }
     }
   }
@@ -549,6 +559,10 @@ ${industryNewsStr}
   }
 
   if (!generatedMarkdown) {
+    usedModel = 'STATIC_FALLBACK';
+    console.error(
+      `[MorningBriefing] 所有 Gemini 模型呼叫失敗，退回 STATIC_FALLBACK 備援模板。錯誤明細: ${modelErrors.join(' | ') || 'unknown error'}`
+    );
     // 實戰 6 大模組量化定稿備援
     const headlineTone = isNotStabilized
       ? '【空頭未止跌格局｜大盤尚未出量止跌，空手觀望】'
@@ -662,7 +676,7 @@ export function countTradingDaysSince(entryDateStr: string, todayDateStr: string
 }
 
 /**
- * 搜尋近 7 日 Google News RSS 負面關鍵字（降評|下修|目標價|原料|毛利率|砍單|虧損）
+ * 搜尋近 7 日 Google News RSS 負面關鍵字（精準複合詞組，排除毛利率恢復成長／調升目標價等利多新聞）
  */
 export async function fetchStockNegativeNews7d(symbol: string, name: string): Promise<string[]> {
   const { fetchWithTimeout } = getDeps();
@@ -685,9 +699,10 @@ export async function fetchStockNegativeNews7d(symbol: string, name: string): Pr
     if (res.ok) {
       const xml = await res.text();
       const itemRegex = /<item>[\s\S]*?<title>([\s\S]*?)<\/title>/g;
-      const negKeywordRegex = /降評|下修|目標價|原料|毛利率|砍單|虧損/;
-      const purePositiveTargetRegex = /(調升目標價|上調目標價|上修目標價|看好目標價)/;
-      const hardNegRegex = /降評|下修|砍單|虧損|調降|衰退|侵蝕|承壓/;
+      const negKeywordRegex =
+        /降評|下修|調降|砍單|虧損|衰退|利空|毛利率(?:下滑|衰退|承壓|腰斬|轉負|惡化)|原料(?:飆漲|大漲|缺料|上漲衝擊)|下修目標價|調降目標價|目標價下修|目標價調降/;
+      const positiveExcludeRegex =
+        /毛利率恢復成長|毛利率創高|調升目標價|上調目標價|上修目標價|看好目標價/;
 
       let m;
       while ((m = itemRegex.exec(xml)) !== null) {
@@ -703,8 +718,8 @@ export async function fetchStockNegativeNews7d(symbol: string, name: string): Pr
         if (!rawTitle.includes(symbol) && cleanName && !rawTitle.includes(cleanName)) continue;
 
         if (negKeywordRegex.test(rawTitle)) {
-          // 過濾純粹正向「上調目標價」且無任何負面詞之新聞
-          if (purePositiveTargetRegex.test(rawTitle) && !hardNegRegex.test(rawTitle)) {
+          // 排除明顯利多詞（如毛利率恢復成長、毛利率創高、調升/上修目標價）
+          if (positiveExcludeRegex.test(rawTitle)) {
             continue;
           }
           const cleanTitle = rawTitle.replace(/\s+-\s+[^-]+$/, '').trim().slice(0, 72);

@@ -112,7 +112,10 @@ export type {
 
 import {
   registerLineNotifierDeps,
+  isTelegramEnabled,
+  getActiveNotificationChannel,
   sendLinePushMessage,
+  sendNotificationMessage,
   formatMorningBriefingForLine,
   formatWatchlistBriefingForLine,
   checkPortfolioAlertsAndNotify,
@@ -189,6 +192,7 @@ registerLineNotifierDeps({
   },
   fetchWithTimeout,
   safeParseJsonResponse,
+  estimateIntradayVolume,
 });
 
 const app = express();
@@ -1633,17 +1637,18 @@ async function getCachedOrFreshTrustBuys(forceRefresh = false): Promise<CachedTr
         parsed?.date &&
         (parsed.date === settledDate ||
           Math.abs((new Date(settledDate).getTime() - new Date(parsed.date).getTime()) / 86400000) <= 3);
-      const hasV36Fields =
+      const hasV40ForeignPool =
+        parsed?.v4ForeignPool === true &&
         Array.isArray(parsed?.candidates) &&
         parsed.candidates.length > 0 &&
         typeof parsed.candidates[0]?.trustNet10d === 'number' &&
         typeof parsed.candidates[0]?.instNet5d === 'number';
 
-      if (isDateValid && hasV36Fields) {
+      if (isDateValid && hasV40ForeignPool) {
         return parsed.candidates;
       } else {
         console.log(
-          `[Trust Buys] Cache date (${parsed?.date}) stale or missing v3.6.0 10d fields. Forcing fresh fetch...`
+          `[Trust Buys] Cache date (${parsed?.date}) stale or missing v4.0.0 foreign pool fields. Forcing fresh fetch...`
         );
       }
     } catch (e) {
@@ -1695,11 +1700,9 @@ async function getCachedOrFreshTrustBuys(forceRefresh = false): Promise<CachedTr
           }
           const instNet5d = trustNet5d + foreignNet5d;
 
-          if (day2Trust <= 0 && totalTrust <= 0 && trustNet10d < 300) continue;
-
           const q = marketQuotes.get(code);
           const name = getStockName(code, q?.name);
-          if (isFinancialStock(code, name)) continue;
+          if (isBlacklistedStock(code, name) || isFinancialStock(code, name)) continue;
 
           let consecutiveTrustDays = 0;
           for (const dayObj of validInstDays) {
@@ -1720,6 +1723,11 @@ async function getCachedOrFreshTrustBuys(forceRefresh = false): Promise<CachedTr
               break;
             }
           }
+
+          // v4.0.0：除了原本的投信買超池外，同步納入「外資連買 >= 2 日且近 5 日外資累計買超 >= 1,500 張」強勢主流候選
+          const isTrustCandidate = day2Trust > 0 || totalTrust > 0 || trustNet10d >= 300;
+          const isForeignLockedCandidate = consecutiveForeignDays >= 2 && foreignNet5d >= 1500;
+          if (!isTrustCandidate && !isForeignLockedCandidate) continue;
 
           const foreignNetLots =
             inst0.foreignNetLots !== undefined && inst0.foreignNetLots !== null
@@ -1749,18 +1757,22 @@ async function getCachedOrFreshTrustBuys(forceRefresh = false): Promise<CachedTr
         }
 
         candidates.sort((a, b) => {
-          const passA = a.trustNet10d >= 300 && a.instNet5d > 0 ? 1 : 0;
-          const passB = b.trustNet10d >= 300 && b.instNet5d > 0 ? 1 : 0;
+          const isForeignA = a.consecutiveForeignDays >= 2 && a.foreignNet5d >= 1500;
+          const isForeignB = b.consecutiveForeignDays >= 2 && b.foreignNet5d >= 1500;
+          const passA = (a.trustNet10d >= 300 || isForeignA) && a.instNet5d > 0 ? 1 : 0;
+          const passB = (b.trustNet10d >= 300 || isForeignB) && b.instNet5d > 0 ? 1 : 0;
           if (passA !== passB) return passB - passA;
-          return b.trustNet10d - a.trustNet10d || b.totalTrustLots - a.totalTrustLots;
+          const scoreA = Math.max(a.trustNet10d, isForeignA ? Math.round(a.foreignNet5d / 2) : 0);
+          const scoreB = Math.max(b.trustNet10d, isForeignB ? Math.round(b.foreignNet5d / 2) : 0);
+          return scoreB - scoreA || b.instNet5d - a.instNet5d;
         });
-        const topCandidates = candidates.slice(0, 80);
+        const topCandidates = candidates.slice(0, 110);
 
         if (topCandidates.length > 0) {
           try {
             fs.writeFileSync(
               TRUST_BUYS_CACHE_FILE,
-              JSON.stringify({ date: latestDate, candidates: topCandidates }, null, 2),
+              JSON.stringify({ date: latestDate, v4ForeignPool: true, candidates: topCandidates }, null, 2),
               'utf-8'
             );
           } catch (e) {
@@ -1831,28 +1843,35 @@ async function getCachedOrFreshTrustBuys(forceRefresh = false): Promise<CachedTr
                   const foreignNet5d = recent5.reduce((sum, d) => sum + (dateMap.get(d)?.foreign || 0), 0);
                   const instNet5d = trustNet5d + foreignNet5d;
 
-                  if (latestInst.trust > 0 || trustNet10d >= 300) {
-                    let consecutiveTrustDays = 0;
-                    for (let idx = sortedDates.length - 1; idx >= 0; idx--) {
-                      if (dateMap.get(sortedDates[idx])!.trust > 0) {
-                        consecutiveTrustDays++;
-                      } else {
-                        break;
-                      }
+                  let consecutiveTrustDays = 0;
+                  for (let idx = sortedDates.length - 1; idx >= 0; idx--) {
+                    if (dateMap.get(sortedDates[idx])!.trust > 0) {
+                      consecutiveTrustDays++;
+                    } else {
+                      break;
                     }
+                  }
 
-                    let consecutiveForeignDays = 0;
-                    for (let idx = sortedDates.length - 1; idx >= 0; idx--) {
-                      if (dateMap.get(sortedDates[idx])!.foreign > 0) {
-                        consecutiveForeignDays++;
-                      } else {
-                        break;
-                      }
+                  let consecutiveForeignDays = 0;
+                  for (let idx = sortedDates.length - 1; idx >= 0; idx--) {
+                    if (dateMap.get(sortedDates[idx])!.foreign > 0) {
+                      consecutiveForeignDays++;
+                    } else {
+                      break;
                     }
+                  }
 
+                  const stockName = getStockName(code);
+                  const isTrustCandidate = latestInst.trust > 0 || trustNet10d >= 300;
+                  const isForeignLockedCandidate = consecutiveForeignDays >= 2 && foreignNet5d >= 1500;
+                  if (
+                    !isBlacklistedStock(code, stockName) &&
+                    !isFinancialStock(code, stockName) &&
+                    (isTrustCandidate || isForeignLockedCandidate)
+                  ) {
                     fallbackCandidates.push({
                       code,
-                      name: getStockName(code),
+                      name: stockName,
                       day1TrustLots: prevInst.trust,
                       day2TrustLots: latestInst.trust,
                       totalTrustLots: prevInst.trust + latestInst.trust,
@@ -1877,20 +1896,24 @@ async function getCachedOrFreshTrustBuys(forceRefresh = false): Promise<CachedTr
 
     if (fallbackCandidates.length > 0) {
       fallbackCandidates.sort((a, b) => {
-        const passA = a.trustNet10d >= 300 && a.instNet5d > 0 ? 1 : 0;
-        const passB = b.trustNet10d >= 300 && b.instNet5d > 0 ? 1 : 0;
+        const isForeignA = a.consecutiveForeignDays >= 2 && a.foreignNet5d >= 1500;
+        const isForeignB = b.consecutiveForeignDays >= 2 && b.foreignNet5d >= 1500;
+        const passA = (a.trustNet10d >= 300 || isForeignA) && a.instNet5d > 0 ? 1 : 0;
+        const passB = (b.trustNet10d >= 300 || isForeignB) && b.instNet5d > 0 ? 1 : 0;
         if (passA !== passB) return passB - passA;
-        return b.trustNet10d - a.trustNet10d || b.totalTrustLots - a.totalTrustLots;
+        const scoreA = Math.max(a.trustNet10d, isForeignA ? Math.round(a.foreignNet5d / 2) : 0);
+        const scoreB = Math.max(b.trustNet10d, isForeignB ? Math.round(b.foreignNet5d / 2) : 0);
+        return scoreB - scoreA || b.instNet5d - a.instNet5d;
       });
-      const topFallback = fallbackCandidates.slice(0, 80);
+      const topFallback = fallbackCandidates.slice(0, 110);
       try {
         fs.writeFileSync(
           TRUST_BUYS_CACHE_FILE,
-          JSON.stringify({ date: settledDate, candidates: topFallback }, null, 2),
+          JSON.stringify({ date: settledDate, v4ForeignPool: true, candidates: topFallback }, null, 2),
           'utf-8'
         );
       } catch (e) {}
-      console.log(`[Trust Buys] FinMind 備援成功建立 ${topFallback.length} 檔最新投信認養名單 (date: ${settledDate})`);
+      console.log(`[Trust Buys] FinMind 備援成功建立 ${topFallback.length} 檔投信/外資鎖碼候選名單 (date: ${settledDate})`);
       return topFallback;
     }
   } catch (err) {
@@ -1906,8 +1929,8 @@ async function getCachedOrFreshTrustBuys(forceRefresh = false): Promise<CachedTr
  */
 async function fetchRealtimeBatchQuotes(
   codes: string[]
-): Promise<Map<string, { price: number; open?: number; low?: number; prevClose: number; volumeLots: number; time: string; name: string }>> {
-  const map = new Map<string, { price: number; open?: number; low?: number; prevClose: number; volumeLots: number; time: string; name: string }>();
+): Promise<Map<string, { price: number; open?: number; high?: number; low?: number; prevClose: number; volumeLots: number; time: string; name: string }>> {
+  const map = new Map<string, { price: number; open?: number; high?: number; low?: number; prevClose: number; volumeLots: number; time: string; name: string }>();
   const uniqueCodes = Array.from(new Set(codes.filter((c) => /^[1-9][0-9]{3}$/.test(c))));
   if (uniqueCodes.length === 0) return map;
 
@@ -1924,6 +1947,7 @@ async function fetchRealtimeBatchQuotes(
             const d = await safeParseJsonResponse(res, `Fugle-Quote-${code}`);
             const price = Number(d?.lastPrice || d?.closePrice || d?.avgPrice || 0);
             const open = Number(d?.openPrice || 0) || undefined;
+            const high = Number(d?.highPrice || 0) || undefined;
             const low = Number(d?.lowPrice || 0) || undefined;
             const prevClose = Number(d?.previousClose || price);
             const volumeLots = Math.round(Number(d?.total?.tradeVolume || 0));
@@ -1934,6 +1958,7 @@ async function fetchRealtimeBatchQuotes(
               map.set(code, {
                 price,
                 open,
+                high,
                 low,
                 prevClose: prevClose > 0 ? prevClose : price,
                 volumeLots,
@@ -1967,6 +1992,7 @@ async function fetchRealtimeBatchQuotes(
                 if (meta) {
                   const regularPrice = Number(meta.regularMarketPrice || 0);
                   const openPrice = Number(meta.regularMarketOpen || 0) || undefined;
+                  const dayHigh = Number(meta.regularMarketDayHigh || 0) || undefined;
                   const dayLow = Number(meta.regularMarketDayLow || 0) || undefined;
                   const prevClose = Number(meta.chartPreviousClose || meta.previousClose || regularPrice);
                   const volumeLots = Math.round((Number(meta.regularMarketVolume) || 0) / 1000);
@@ -1980,6 +2006,7 @@ async function fetchRealtimeBatchQuotes(
                     map.set(code, {
                       price: regularPrice,
                       open: openPrice,
+                      high: dayHigh,
                       low: dayLow,
                       prevClose: prevClose > 0 ? prevClose : regularPrice,
                       volumeLots,
@@ -2002,8 +2029,8 @@ async function fetchRealtimeBatchQuotes(
 
 async function fetchBatchTWSEMisQuotes(
   codes: string[]
-): Promise<Map<string, { price: number; open?: number; low?: number; prevClose: number; volumeLots: number; time: string; name: string }>> {
-  const map = new Map<string, { price: number; open?: number; low?: number; prevClose: number; volumeLots: number; time: string; name: string }>();
+): Promise<Map<string, { price: number; open?: number; high?: number; low?: number; prevClose: number; volumeLots: number; time: string; name: string }>> {
+  const map = new Map<string, { price: number; open?: number; high?: number; low?: number; prevClose: number; volumeLots: number; time: string; name: string }>();
   const validCodes = Array.from(new Set(codes.filter((c) => /^[1-9][0-9]{3}$/.test(c))));
   if (validCodes.length === 0) return map;
 
@@ -2020,6 +2047,7 @@ async function fetchBatchTWSEMisQuotes(
             const d = await safeParseJsonResponse(res, `Fugle-Quote-${code}`);
             const price = Number(d?.lastPrice || d?.closePrice || d?.avgPrice || 0);
             const open = Number(d?.openPrice || 0) || undefined;
+            const high = Number(d?.highPrice || 0) || undefined;
             const low = Number(d?.lowPrice || 0) || undefined;
             const prevClose = Number(d?.previousClose || price);
             const volumeLots = Math.round(Number(d?.total?.tradeVolume || 0));
@@ -2030,6 +2058,7 @@ async function fetchBatchTWSEMisQuotes(
               map.set(code, {
                 price,
                 open,
+                high,
                 low,
                 prevClose: prevClose > 0 ? prevClose : price,
                 volumeLots,
@@ -2094,6 +2123,7 @@ async function fetchBatchTWSEMisQuotes(
             else p = parseFloat(m.y);
 
             const openVal = m.o && m.o !== '-' && !isNaN(parseFloat(m.o)) ? parseFloat(m.o) : undefined;
+            const highVal = m.h && m.h !== '-' && !isNaN(parseFloat(m.h)) ? parseFloat(m.h) : undefined;
             const lowVal = m.l && m.l !== '-' && !isNaN(parseFloat(m.l)) ? parseFloat(m.l) : undefined;
             const prevClose = parseFloat(m.y || '0');
             const volumeLots = parseInt(m.v || '0', 10);
@@ -2101,6 +2131,7 @@ async function fetchBatchTWSEMisQuotes(
               map.set(m.c, {
                 price: p,
                 open: openVal,
+                high: highVal,
                 low: lowVal,
                 prevClose: prevClose > 0 ? prevClose : p,
                 volumeLots,
@@ -3452,11 +3483,15 @@ app.get('/api/stocks/:symbol/strategy-audit', async (req: Request, res: Response
 // LINE Messaging API 主動推播與 4 大盤中警報模組已拆出至 server/lineNotifier.ts
 // -------------------------------------------------------------------------
 
-// 手動測試 LINE Messaging API 推播端點 (註冊於 startServer() app.get('*') 之前)
-app.get('/api/line/test', async (_req: Request, res: Response) => {
-  const ok = await sendLinePushMessage('✅ 台股量化波段雷達 LINE 推播連線測試成功！');
-  res.json({ ok });
-});
+// 手動測試主動推播端點（優先 Telegram Bot，未設定則退回 LINE Messaging API，回傳 { ok, channel }）
+const handleNotifyTest = async (_req: Request, res: Response) => {
+  const channel = getActiveNotificationChannel();
+  const channelLabel = channel === 'telegram' ? 'Telegram' : channel === 'line' ? 'LINE' : '未設定通道';
+  const ok = await sendNotificationMessage(`✅ 台股量化波段雷達 ${channelLabel} 推播連線測試成功！`);
+  res.json({ ok, channel });
+};
+app.get('/api/line/test', handleNotifyTest);
+app.get('/api/notify/test', handleNotifyTest);
 
 // 手動觸發一次持股停損 / 停利 / 移動保本巡檢與推播測試端點 (註冊於 startServer() app.get('*') 之前)
 app.get('/api/line/test-alerts', async (_req: Request, res: Response) => {
@@ -3570,9 +3605,12 @@ function setupQuantCronSchedulers() {
     }
   );
 
-  // 2-1. v3.8.2 盤中選股發動主動推播：黃金 4 時段（09:20、10:00、11:00、12:30）自動掃描，每日上限 4 則（控管 LINE 免費額度）
+  // 2-1. 盤中選股發動主動推播：
+  //      - 啟用 Telegram Bot（免費無上限）：加密為 09:20 ~ 12:50 每 30 分鐘掃描一次（共 8 時段，僅保留同日同檔去重）
+  //      - 未啟用 Telegram（LINE 免費方案）：維持黃金 4 時段（09:20、10:00、11:00、12:30）且每日上限 4 則
   const runScheduledIntradayScreener = async (slotLabel: string) => {
-    console.log(`[Cron Scheduler ${slotLabel}] ⏰ 觸發盤中選股發動掃描與 LINE 主動推播...`);
+    const ch = getActiveNotificationChannel().toUpperCase();
+    console.log(`[Cron Scheduler ${slotLabel}] ⏰ 觸發盤中選股發動掃描與 ${ch} 主動推播...`);
     try {
       const res = await checkIntradayScreenerAndNotify({ force: false });
       console.log(
@@ -3583,10 +3621,27 @@ function setupQuantCronSchedulers() {
     }
   };
 
-  cron.schedule('20 9 * * 1-5', () => runScheduledIntradayScreener('09:20'), { timezone: 'Asia/Taipei' });
-  cron.schedule('0 10 * * 1-5', () => runScheduledIntradayScreener('10:00'), { timezone: 'Asia/Taipei' });
-  cron.schedule('0 11 * * 1-5', () => runScheduledIntradayScreener('11:00'), { timezone: 'Asia/Taipei' });
-  cron.schedule('30 12 * * 1-5', () => runScheduledIntradayScreener('12:30'), { timezone: 'Asia/Taipei' });
+  if (isTelegramEnabled()) {
+    console.log('[Cron] 📲 Telegram Bot mode enabled — scheduling intraday screener every 30 min (09:20 ~ 12:50, unlimited daily pushes).');
+    const telegramSlots: Array<[string, string]> = [
+      ['20 9 * * 1-5', '09:20'],
+      ['50 9 * * 1-5', '09:50'],
+      ['20 10 * * 1-5', '10:20'],
+      ['50 10 * * 1-5', '10:50'],
+      ['20 11 * * 1-5', '11:20'],
+      ['50 11 * * 1-5', '11:50'],
+      ['20 12 * * 1-5', '12:20'],
+      ['50 12 * * 1-5', '12:50'],
+    ];
+    for (const [expr, label] of telegramSlots) {
+      cron.schedule(expr, () => runScheduledIntradayScreener(label), { timezone: 'Asia/Taipei' });
+    }
+  } else {
+    cron.schedule('20 9 * * 1-5', () => runScheduledIntradayScreener('09:20'), { timezone: 'Asia/Taipei' });
+    cron.schedule('0 10 * * 1-5', () => runScheduledIntradayScreener('10:00'), { timezone: 'Asia/Taipei' });
+    cron.schedule('0 11 * * 1-5', () => runScheduledIntradayScreener('11:00'), { timezone: 'Asia/Taipei' });
+    cron.schedule('30 12 * * 1-5', () => runScheduledIntradayScreener('12:30'), { timezone: 'Asia/Taipei' });
+  }
 
   // 3. 自選持股深層籌碼健診戰報：每個交易日（週一至週五）晚上 21:30 (30 21 * * 1-5)
   cron.schedule(
