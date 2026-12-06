@@ -14,6 +14,7 @@ import {
   fetchTwdExchangeRate,
   fetchMarketMarginOverview,
   fetchTaiexKeyLevels,
+  fetchTaifexForeignNetOI,
 } from './marketData';
 
 const FINMIND_TOKEN = process.env.FINMIND_TOKEN || '';
@@ -326,14 +327,15 @@ export async function generateGeminiDeepMorningBriefing(force: boolean = false):
     }
   }
 
-  // 1. 並行取得全市場深度量化數據與過去 24 小時重大新聞（強制刷新大盤即時現價避免沿用盤前舊快取，並傳入 fetchTaiexKeyLevels）
-  const [market, inst, twdFx, marginData, topPicks, industryNews] = await Promise.all([
+  // 1. 並行取得全市場深度量化數據、外資台指期未平倉與過去 24 小時重大新聞
+  const [market, inst, twdFx, marginData, topPicks, industryNews, foreignFuturesOI] = await Promise.all([
     getMarketOverview(force),
     fetchTWSEInstitutionalSummary(),
     fetchTwdExchangeRate(),
     fetchMarketMarginOverview(settledDate),
     fetchTopInstitutionalPicks(settledDate),
     fetchLatestIndustryNews(),
+    fetchTaifexForeignNetOI(force),
   ]);
   const levels = await fetchTaiexKeyLevels(market.taiex?.price, market.taiex?.tradeValue);
 
@@ -378,6 +380,34 @@ export async function generateGeminiDeepMorningBriefing(force: boolean = false):
       ? `${twdFx.rate} (${twdFx.status} ${Math.abs(twdFx.changePct)}%)`
       : '即時匯率暫無法取得';
 
+  // v4.3.0 跨市場風險指標（外資台指期未平倉、VIX、美債 10 年殖利率、BTC 警示）與大盤中線防線（年線 240MA、近 20 日爆量 K、日 KD）
+  const vix = market.usIndices.vix;
+  const tnx = market.usIndices.tnx;
+  const btc = market.usIndices.btc;
+  const isVixHighRisk = Boolean(vix && (vix.price >= 25 || vix.changePercent >= 15));
+  const vixPromptText = vix
+    ? `${vix.price} (${vix.changePercent >= 0 ? '+' : ''}${vix.changePercent}%)${isVixHighRisk ? ' 🚨【高風險防守警戒：VIX ≥ 25 或單日飆漲 ≥ +15%】' : '（常態區間）'}`
+    : '暫無法取得';
+  const tnxPromptText = tnx
+    ? `${tnx.price}% (${tnx.change >= 0 ? '+' : ''}${tnx.change})`
+    : '暫無法取得';
+  const isBtcExtreme = Boolean(btc && Math.abs(btc.changePercent) >= 5);
+  const btcAlertLine = isBtcExtreme && btc
+    ? `🚨【跨市場 Risk-Off / 流動性劇烈波動警示】BTC-USD 24h 劇烈波動 ${btc.changePercent >= 0 ? '+' : ''}${btc.changePercent}%（現價 $${btc.price.toLocaleString()}），須嚴防全球風險資產與亞股開盤流動性外溢衝擊！`
+    : btc
+    ? `BTC-USD 報 $${btc.price.toLocaleString()} (${btc.changePercent >= 0 ? '+' : ''}${btc.changePercent}%，未達 ±5% 劇烈波動門檻，屬常態無須過度干擾)`
+    : 'BTC-USD 暫無極端波動警示';
+
+  const foreignFuturesOIText = foreignFuturesOI
+    ? `${foreignFuturesOI.netOI >= 0 ? '+' : ''}${foreignFuturesOI.netOI.toLocaleString()} 口（單日 ${foreignFuturesOI.dailyChange >= 0 ? '+' : ''}${foreignFuturesOI.dailyChange.toLocaleString()} 口，資料日 ${foreignFuturesOI.date}；${foreignFuturesOI.netOI <= -30000 ? '空單避險水位偏高，須防現貨買超但期貨壓盤' : foreignFuturesOI.netOI < 0 ? '偏空避險淨空單結構' : '淨多單偏多部位'}）`
+    : '暫無 FinMind 外資期貨直連值（請結合現貨買賣超與 08:45 正逆價差研判）';
+
+  const maxVolBarText = levels.maxVolBar20d
+    ? `${levels.maxVolBar20d.date}（收盤 ${levels.maxVolBar20d.close} 點／低點 ${levels.maxVolBar20d.low} 點）`
+    : '暫無近 20 日量能分布資料';
+
+  const taiexKdText = `K=${levels.kd9.k} / D=${levels.kd9.d}（前日 K=${levels.kd9.prevK} / D=${levels.kd9.prevD}）${levels.kd9.isKdGoldenCrossLow ? ' 📈【日KD低檔黃金交叉止跌確認】' : levels.kd9.k > levels.kd9.d ? '（KD多頭排列）' : '（KD偏弱修正中）'}`;
+
   const marketGateSummary = isNotStabilized
     ? '🛑【重要風控前提】大盤目前處於空頭架構且「尚未出量止跌」，嚴禁硬選推薦買進標的！請於模組 2 與模組 6 明確宣告「大盤尚未出量止跌，空手觀望」，建議總倉位壓低至 0%～10%（空手為主）。'
     : isBearBrake
@@ -392,21 +422,26 @@ ${marketGateSummary}
 ═════════════════════════════════════════════════════════════════
 【全市場真實即時量化數據】
 ═════════════════════════════════════════════════════════════════
-1. 即時指數與 08:45 台指期：
+1. 即時指數、08:45 台指期與跨市場風險風向球：
    - 臺灣加權指數 (TAIEX)：${taiexPrice} 點 (${(market.taiex?.change ?? 0) > 0 ? '+' : ''}${market.taiex?.change ?? 0} 點, ${taiexChangePct > 0 ? '+' : ''}${taiexChangePct}%)
    - 櫃買指數 (TPEx)：${market.tpex?.price ?? 0} 點 (${(market.tpex?.changePercent ?? 0) > 0 ? '+' : ''}${market.tpex?.changePercent ?? 0}%)
    - 台指期 (WTX&，08:45開盤)：${wtxPrice} 點 (${(market.wtx?.change ?? 0) > 0 ? '+' : ''}${market.wtx?.change ?? 0} 點, ${(market.wtx?.changePercent ?? 0) > 0 ? '+' : ''}${market.wtx?.changePercent ?? 0}%)，與現貨呈【${basisText}】
    - 昨夜費半 (^SOX)：${(market.usIndices.sox?.changePercent ?? 0) > 0 ? '+' : ''}${market.usIndices.sox?.changePercent ?? 0}%｜台積電 ADR (TSM)：${(market.usIndices.tsm?.changePercent ?? 0) > 0 ? '+' : ''}${market.usIndices.tsm?.changePercent ?? 0}%｜道瓊：${(market.usIndices.dow?.changePercent ?? 0) > 0 ? '+' : ''}${market.usIndices.dow?.changePercent ?? 0}%｜那指：${(market.usIndices.nasdaq?.changePercent ?? 0) > 0 ? '+' : ''}${market.usIndices.nasdaq?.changePercent ?? 0}%
+   - 恐慌指數 (^VIX)：${vixPromptText}｜美國 10 年期公債殖利率 (^TNX)：${tnxPromptText}
+   - 加密貨幣跨市場流動性風向：${btcAlertLine}
 
-2. 大盤均線、點位與量價結構：
-   - 5MA：${levels.ma5} 點（${isAboveMa5 ? '現價站穩 5MA 之上，5MA 為短期支撐' : '現價在 5MA 之下，5MA 為短均反壓'}）｜10MA：${levels.ma10} 點｜20MA 月線：${levels.ma20} 點｜60MA 季線：${levels.ma60} 點
+2. 大盤均線、點位、量價結構與日 KD：
+   - 5MA：${levels.ma5} 點（${isAboveMa5 ? '現價站穩 5MA 之上，5MA 為短期支撐' : '現價在 5MA 之下，5MA 為短均反壓'}）｜10MA：${levels.ma10} 點｜20MA 月線：${levels.ma20} 點｜60MA 季線：${levels.ma60} 點｜240MA 年線：${levels.ma240} 點
+   - 近 20 日最大量爆量換手 K 棒支撐區：${maxVolBarText}
+   - 加權日 KD(9,3,3)：${taiexKdText}
    - 前日高/低/收：${levels.prevHigh} / ${levels.prevLow} / ${levels.prevClose} 點
    - 多空分水嶺 (Pivot)：${pivotPoint} 點｜第一壓力 (R1)：${resistance1} 點｜第二重壓 (R2/60MA)：${resistance2} 點｜下檔支撐 (S1)：${support1} 點
    - 最新量能比（對照近 5 日均量）：${volRatioText}
    - 大盤體質判定：${regime?.suggestionText || (isAboveMa5 ? '偏多震盪' : '偏空防守')}
 
-3. 籌碼、融資與匯率（最新已結算日 ${settledDate}）：
-   - 三大法人合計：${inst.totalNetTwdBillion >= 0 ? '+' : ''}${inst.totalNetTwdBillion} 億（外資 ${inst.foreignNetTwdBillion >= 0 ? '+' : ''}${inst.foreignNetTwdBillion} 億 / 投信 ${inst.trustNetTwdBillion >= 0 ? '+' : ''}${inst.trustNetTwdBillion} 億 / 自營 ${inst.dealerNetTwdBillion >= 0 ? '+' : ''}${inst.dealerNetTwdBillion} 億）
+3. 籌碼、外資期貨未平倉、融資與匯率（最新已結算日 ${settledDate}）：
+   - 三大法人現貨合計：${inst.totalNetTwdBillion >= 0 ? '+' : ''}${inst.totalNetTwdBillion} 億（外資 ${inst.foreignNetTwdBillion >= 0 ? '+' : ''}${inst.foreignNetTwdBillion} 億 / 投信 ${inst.trustNetTwdBillion >= 0 ? '+' : ''}${inst.trustNetTwdBillion} 億 / 自營 ${inst.dealerNetTwdBillion >= 0 ? '+' : ''}${inst.dealerNetTwdBillion} 億）
+   - 外資台指期未平倉淨口數 (TX)：${foreignFuturesOIText}
    - 全市場融資餘額：${marginData.marginTotalBillion > 0 ? marginData.marginTotalBillion + ' 億' : marginData.marginTotalLots.toLocaleString() + ' 張'}（單日 ${marginData.marginChangeBillion >= 0 ? '+' : ''}${marginData.marginChangeBillion} 億）
    - 上市大盤融資維持率：${marginData.marginMaintenanceRatio !== null ? `${marginData.marginMaintenanceRatio}%（資料日 ${marginData.marginMaintenanceDate || settledDate}；<166% 警戒、135%~140% 斷頭高風險）` : `暫無直連值，請透過 Google Search 查證 ${settledDate} 最新上市融資維持率%`}
    - 美元兌新台幣匯率：${twdFxPromptText}
@@ -428,7 +463,7 @@ ${industryNewsStr}
 
 ### 1. 今日盤勢一句話定調與漲跌原因
 - 第一行直接給出「一句話定調」（例：【空頭弱彈逃命格局】或【多頭量增攻擊格局】）。
-- 用 2~3 點精簡條列拆解今日真正漲跌驅動源：昨夜費半 / TSM ADR 傳導、08:45 台指期正逆價差（${basisText}）、外資期現貨方向與融資追繳壓力。
+- 用 2~3 點精簡條列拆解今日真正漲跌驅動源：昨夜費半 / TSM ADR 傳導、08:45 台指期正逆價差（${basisText}）、外資期貨淨口數壓力（${foreignFuturesOIText}）、VIX (${vix ? vix.price : 'N/A'}) / 美債殖利率 (${tnx ? tnx.price + '%' : 'N/A'})${isBtcExtreme ? '與 BTC 極端波動引發之跨市場 Risk-Off 傳導' : ''}。
 
 ### 2. 量價結構與反彈性質判別
 - 運用實戰量價鐵律診斷目前結構：
@@ -436,19 +471,21 @@ ${industryNewsStr}
   * **價跌量縮** ＝ 殺盤竭盡惜售（觀察築底，等出量紅K確認）
   * **價跌量增** ＝ 法人倒貨或融資斷頭（嚴禁接刀、空手觀望）
   * **價漲量增** ＝ 真買盤換手攻擊（站穩關鍵位方可偏多操作）
+- 結合加權 **日 KD(9,3,3)（${taiexKdText}）** 輔助研判止跌轉折成熟度。
 - **明確回答實戰核心問題**：今日若出現反彈，究竟是「逃命減碼波」還是「可進場的真轉折」？給出**具體量化判別門檻**（例如：必須帶量收復 ${Math.max(pivotPoint, levels.ma5)} 點且預估量放大至 5 日均量以上，否則視為無量反彈逃命波）。${isNotStabilized ? '\n- **強制結論**：目前大盤尚未出量止跌，請直接明示「🛑 大盤尚未出量止跌，空手觀望」，切勿硬挑買進標的。' : ''}
 
-### 3. 今日大盤關鍵點位（含 Pivot / R1 / R2 / S1）
-- 列出 4 個核心點位＋一句觸價動作，絕不囉嗦：
+### 3. 今日大盤關鍵點位（含 Pivot / R1 / R2 / S1 與中線結構防線）
+- 列出核心點位＋一句觸價動作，絕不囉嗦：
   * **多空分水嶺 (Pivot)**：**${pivotPoint} 點**（站穩／跌破對應動作）
   * **上方第一壓力 (R1)**：**${resistance1} 點**（${isAboveMa5 ? '前高短線反壓，未放量突破慎防留上影線拉回' : '前高與 5MA 反壓區'}）
   * **上方第二重壓 (R2 / 60MA)**：**${resistance2} 點**（季線 60MA ${levels.ma60} 與波段重壓，觸及易湧獲利與解套賣壓）
   * **下檔防守支撐 (S1)**：**${support1} 點**（5MA ${levels.ma5} / 20MA ${levels.ma20} 防線，跌破果斷減碼停損）
+  * **中線結構防線（年線 240MA & 爆量換手區）**：**年線 240MA ${levels.ma240} 點**；**近 20 日爆量換手 K 棒區 ${maxVolBarText}**（守穩則中線籌碼未潰散，跌破須嚴防波段停損賣壓）。
 
-### 4. 籌碼、融資維持率與匯率風向
-- 一行看懂三大法人合計（${inst.totalNetTwdBillion >= 0 ? '+' : ''}${inst.totalNetTwdBillion} 億；外資 vs 投信對作或同步）。
-- 明確列出大盤融資餘額、單日消長與 **上市大盤融資維持率（${marginData.marginMaintenanceRatio !== null ? marginData.marginMaintenanceRatio + '%' : '聯網補查最新%'}）**，判讀與 166% 警戒線／135%~140% 斷頭線距離。
-- 台幣匯率（**${twdFxPromptText}**）對外資提款／回補的實戰解讀。
+### 4. 籌碼、外資期貨淨空單、VIX 風險與匯率風向
+- 一行看懂三大法人現貨合計（${inst.totalNetTwdBillion >= 0 ? '+' : ''}${inst.totalNetTwdBillion} 億；外資 vs 投信對作或同步）並對照 **外資台指期未平倉淨口數（${foreignFuturesOIText}）**，明確點出外資是否「現貨買超但期貨滿手空單避險」。
+- 明確解讀 **VIX 恐慌指數（${vixPromptText}）**、**美國 10 年債殖利率（${tnxPromptText}）**${isBtcExtreme ? ` 與 **${btcAlertLine}**` : ''} 對台股開盤風險胃納的影響。
+- 明確列出大盤融資餘額、單日消長與 **上市大盤融資維持率（${marginData.marginMaintenanceRatio !== null ? marginData.marginMaintenanceRatio + '%' : '聯網補查最新%'}）**，判讀與 166% 警戒線／135%~140% 斷頭線距離，並解讀台幣匯率（**${twdFxPromptText}**）對外資動向的影響。
 - 點名投信買超前 3 檔焦點股（${topPicks.topTrustBuys.slice(0, 3).map(s => `${s.name}(${s.code})`).join('、') || '官方籌碼明細暫未取得，請勿編造'}）${isNotStabilized ? '——務必加註「大盤未止跌，僅列觀察清單、嚴禁追價」' : '，點出內資鎖碼保護傘'}。
 
 ### 5. 今日產業與重點個股重大新聞（3～5 條深度重點）
@@ -582,21 +619,25 @@ ${industryNewsStr}
 
 ### 1. 今日盤勢一句話定調與漲跌原因
 - **今日定調**：${headlineTone}
-- **美股與期貨傳導**：昨夜費半 ${((market.usIndices.sox?.changePercent ?? 0) >= 0 ? '+' : '') + (market.usIndices.sox?.changePercent ?? 0)}%、台積電 ADR ${((market.usIndices.tsm?.changePercent ?? 0) >= 0 ? '+' : '') + (market.usIndices.tsm?.changePercent ?? 0)}%；08:45 台指期報 ${wtxPrice} 點，與現貨呈【${basisText}】，定調早盤前 15 分鐘多空強弱。
-- **籌碼驅動**：三大法人昨日合計 ${inst.totalNetTwdBillion >= 0 ? '+' : ''}${inst.totalNetTwdBillion} 億（外資 ${inst.foreignNetTwdBillion >= 0 ? '+' : ''}${inst.foreignNetTwdBillion} 億、投信 ${inst.trustNetTwdBillion >= 0 ? '+' : ''}${inst.trustNetTwdBillion} 億），配合融資浮額變化決定開盤承接力道。
+- **美股與跨市場風險傳導**：昨夜費半 ${((market.usIndices.sox?.changePercent ?? 0) >= 0 ? '+' : '') + (market.usIndices.sox?.changePercent ?? 0)}%、台積電 ADR ${((market.usIndices.tsm?.changePercent ?? 0) >= 0 ? '+' : '') + (market.usIndices.tsm?.changePercent ?? 0)}%；VIX 恐慌指數 **${vixPromptText}**、美國 10 年債殖利率 **${tnxPromptText}**；08:45 台指期報 ${wtxPrice} 點，與現貨呈【${basisText}】。${isBtcExtreme ? `\n- **加密貨幣警示**：${btcAlertLine}` : ''}
+- **籌碼驅動**：三大法人昨日現貨合計 ${inst.totalNetTwdBillion >= 0 ? '+' : ''}${inst.totalNetTwdBillion} 億（外資 ${inst.foreignNetTwdBillion >= 0 ? '+' : ''}${inst.foreignNetTwdBillion} 億、投信 ${inst.trustNetTwdBillion >= 0 ? '+' : ''}${inst.trustNetTwdBillion} 億），外資台指期未平倉 **${foreignFuturesOIText}**。
 
 ### 2. 量價結構與反彈性質判別
 - ${volumeVerdict}
+- **加權日 KD(9,3,3)**：${taiexKdText}。
 - **判別門檻**：多頭確認須見**帶量站穩 ${Math.max(pivotPoint, levels.ma5)} 點**；反之若開高走低跌破 **${pivotPoint} 點** 或量能不足，逢彈皆以減碼防守為優先。
 
-### 3. 今日大盤關鍵點位（含 Pivot / R1 / R2 / S1）
+### 3. 今日大盤關鍵點位（含 Pivot / R1 / R2 / S1 與中線結構防線）
 - **多空分水嶺 (Pivot)**：**${pivotPoint} 點**（站穩偏多操作，跌破立即轉防守）。
 - **上方第一壓力 (R1)**：**${resistance1} 點**（${isAboveMa5 ? '前高短線反壓，未放量前易遇解套賣壓' : '5MA 與前高反壓區，無量反彈至此宜減碼'}）。
 - **上方第二重壓 (R2 / 60MA)**：**${resistance2} 點**（季線 60MA ${levels.ma60} 與波段重壓，遇壓拉回慎防長上影線）。
 - **下檔防守支撐 (S1)**：**${support1} 點**（5MA ${levels.ma5} / 20MA ${levels.ma20} 防線，失守果斷降倉停損）。
+- **中線結構防線**：**年線 240MA ${levels.ma240} 點**；**近 20 日爆量換手 K 棒支撐區 ${maxVolBarText}**（中線多空防線，守穩則大資金換手有效）。
 
-### 4. 籌碼、融資維持率與匯率風向
-- **三大法人**：合計 ${inst.totalNetTwdBillion >= 0 ? '+' : ''}${inst.totalNetTwdBillion} 億（外資 ${inst.foreignNetTwdBillion >= 0 ? '+' : ''}${inst.foreignNetTwdBillion} 億 / 投信 ${inst.trustNetTwdBillion >= 0 ? '+' : ''}${inst.trustNetTwdBillion} 億 / 自營 ${inst.dealerNetTwdBillion >= 0 ? '+' : ''}${inst.dealerNetTwdBillion} 億）。
+### 4. 籌碼、外資期貨淨空單、VIX 風險與匯率風向
+- **三大法人現貨**：合計 ${inst.totalNetTwdBillion >= 0 ? '+' : ''}${inst.totalNetTwdBillion} 億（外資 ${inst.foreignNetTwdBillion >= 0 ? '+' : ''}${inst.foreignNetTwdBillion} 億 / 投信 ${inst.trustNetTwdBillion >= 0 ? '+' : ''}${inst.trustNetTwdBillion} 億 / 自營 ${inst.dealerNetTwdBillion >= 0 ? '+' : ''}${inst.dealerNetTwdBillion} 億）。
+- **外資台指期未平倉**：${foreignFuturesOIText}。
+- **跨市場風險**：VIX **${vixPromptText}**｜美國 10 年債殖利率 **${tnxPromptText}**｜${btcAlertLine}。
 - **融資與維持率**：全市場融資餘額 ${marginData.marginTotalBillion > 0 ? marginData.marginTotalBillion + ' 億' : marginData.marginTotalLots.toLocaleString() + ' 張'}（單日 ${marginData.marginChangeBillion >= 0 ? '+' : ''}${marginData.marginChangeBillion} 億）${marginData.marginMaintenanceRatio !== null ? `；上市維持率 **${marginData.marginMaintenanceRatio}%**（${marginData.marginMaintenanceRatio < 140 ? '逼近 135%~140% 斷頭高風險區' : marginData.marginMaintenanceRatio < 166 ? '低於 166% 警戒線，留意追繳賣壓' : '維持於 166% 安全線之上'}）` : '（持續追蹤 166% 警戒線與 135%~140% 斷頭區）'}。
 - **台幣匯率**：美元兌新台幣 **${twdFxPromptText}**，影響外資權值股提款節奏。
 - **投信鎖碼 Top 3**：${trustTop3Names}${isNotStabilized ? '（⚠️ 大盤尚未出量止跌，僅列觀察名單、嚴禁追價）' : '（內資保護傘焦點）'}。

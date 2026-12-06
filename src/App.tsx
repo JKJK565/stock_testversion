@@ -602,7 +602,7 @@ export default function App() {
   // 備份匯出 (JSON 下載)
   const handleExportBackup = useCallback(() => {
     const backupData = {
-      version: '4.2.0',
+      version: '4.3.0',
       exportedAt: new Date().toISOString(),
       initialCapital,
       portfolio,
@@ -1879,6 +1879,18 @@ export default function App() {
                   <span>
                     {stock.dayTradingWarning ||
                       `⚠️ 高當沖/隔日沖籌碼凌亂${stock.dayTradingRatio != null ? `（當沖率 ${stock.dayTradingRatio.toFixed(1)}%）` : ''}`}
+                  </span>
+                </span>
+              </div>
+            )}
+            {stock.isKdGoldenCrossLow && (
+              <div className="flex items-center gap-2">
+                <span className="px-2.5 py-1 rounded-xl bg-gradient-to-r from-emerald-500/20 to-cyan-500/20 border border-emerald-400/50 text-emerald-300 text-xs font-black flex items-center gap-1.5 shadow-sm">
+                  <span>
+                    📈 日KD低檔金叉
+                    {stock.kdK !== undefined && stock.kdD !== undefined
+                      ? ` (K ${stock.kdK} / D ${stock.kdD})`
+                      : ''}
                   </span>
                 </span>
               </div>
@@ -3322,6 +3334,18 @@ export default function App() {
                                     <span>
                                       {stock.dayTradingWarning ||
                                         `⚠️ 高當沖/隔日沖籌碼凌亂${stock.dayTradingRatio != null ? `（當沖率 ${stock.dayTradingRatio.toFixed(1)}%）` : ''}`}
+                                    </span>
+                                  </span>
+                                </div>
+                              )}
+                              {stock.isKdGoldenCrossLow && (
+                                <div className="flex items-center gap-2">
+                                  <span className="px-2.5 py-1 rounded-xl bg-gradient-to-r from-emerald-500/20 to-cyan-500/20 border border-emerald-400/50 text-emerald-300 text-xs font-black flex items-center gap-1.5 shadow-sm">
+                                    <span>
+                                      📈 日KD低檔金叉
+                                      {stock.kdK !== undefined && stock.kdD !== undefined
+                                        ? ` (K ${stock.kdK} / D ${stock.kdD})`
+                                        : ''}
                                     </span>
                                   </span>
                                 </div>

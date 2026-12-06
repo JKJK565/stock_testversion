@@ -131,6 +131,7 @@ registerMarketDataDeps({
   fetchWithTimeout,
   safeParseJsonResponse,
   fetchDayMargin,
+  calculateKD9,
 });
 registerScreenerDeps({
   getTaipeiMarketStatus,
@@ -143,6 +144,7 @@ registerScreenerDeps({
   calculateATR20Pct,
   calculateRSI14,
   calculateADX14,
+  calculateKD9,
   getTaiex1YHistoricalCloses,
   calculateBeta1Y,
   calculateMovingAverage,
@@ -969,6 +971,69 @@ function calculateADX14(
     adx14: adx,
     plusDI: finalPlusDI,
     minusDI: finalMinusDI,
+  };
+}
+
+/**
+ * v4.3.0 計算台股標準日 KD(9, 3, 3) 指標
+ * RSV = (Close - Low9) / (High9 - Low9) * 100
+ * K = (2/3) * prevK + (1/3) * RSV；D = (2/3) * prevD + (1/3) * K
+ * isKdGoldenCrossLow: K > D && prevK <= prevD && K < 50（低檔黃金交叉止跌確認）
+ */
+function calculateKD9(
+  histHighs: number[] | undefined,
+  histLows: number[] | undefined,
+  histCloses: number[],
+  curPrice?: number
+): { k: number; d: number; prevK: number; prevD: number; isKdGoldenCrossLow: boolean } {
+  const closes = [...(histCloses || [])];
+  const highs = histHighs && histHighs.length === closes.length ? [...histHighs] : [...closes];
+  const lows = histLows && histLows.length === closes.length ? [...histLows] : [...closes];
+
+  if (curPrice !== undefined && curPrice > 0) {
+    if (closes.length === 0 || Math.abs(closes[closes.length - 1] - curPrice) >= 0.001) {
+      closes.push(curPrice);
+      highs.push(Math.max(curPrice, highs[highs.length - 1] || curPrice));
+      lows.push(Math.min(curPrice, lows[lows.length - 1] || curPrice));
+    }
+  }
+
+  const n = closes.length;
+  if (n < 9) {
+    return { k: 50.0, d: 50.0, prevK: 50.0, prevD: 50.0, isKdGoldenCrossLow: false };
+  }
+
+  let k = 50.0;
+  let d = 50.0;
+  let prevK = 50.0;
+  let prevD = 50.0;
+
+  for (let i = 8; i < n; i++) {
+    let high9 = highs[i];
+    let low9 = lows[i];
+    for (let j = i - 8; j <= i; j++) {
+      if (highs[j] > high9) high9 = highs[j];
+      if (lows[j] < low9) low9 = lows[j];
+    }
+    const rsv = high9 > low9 ? ((closes[i] - low9) / (high9 - low9)) * 100 : 50.0;
+    prevK = k;
+    prevD = d;
+    k = (2 / 3) * prevK + (1 / 3) * rsv;
+    d = (2 / 3) * prevD + (1 / 3) * k;
+  }
+
+  const finalK = Number(k.toFixed(1));
+  const finalD = Number(d.toFixed(1));
+  const finalPrevK = Number(prevK.toFixed(1));
+  const finalPrevD = Number(prevD.toFixed(1));
+  const isKdGoldenCrossLow = finalK > finalD && finalPrevK <= finalPrevD && finalK < 50;
+
+  return {
+    k: finalK,
+    d: finalD,
+    prevK: finalPrevK,
+    prevD: finalPrevD,
+    isKdGoldenCrossLow,
   };
 }
 

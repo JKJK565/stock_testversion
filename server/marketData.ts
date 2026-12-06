@@ -28,6 +28,12 @@ export interface MarketDataDeps {
   fetchDayMargin: (
     dateStr: string
   ) => Promise<Map<string, { todayBalance: number; changeLots: number; [key: string]: any }>>;
+  calculateKD9: (
+    histHighs: number[] | undefined,
+    histLows: number[] | undefined,
+    histCloses: number[],
+    curPrice?: number
+  ) => { k: number; d: number; prevK: number; prevD: number; isKdGoldenCrossLow: boolean };
 }
 
 let marketDeps: MarketDataDeps | null = null;
@@ -67,6 +73,24 @@ export interface USMarketItem {
   change: number;
   changePercent: number;
   prevClose: number;
+  isHighRisk?: boolean;
+  isExtremeMove?: boolean;
+}
+
+export interface TaifexForeignNetOI {
+  date: string;
+  netOI: number;
+  dailyChange: number;
+  longOI?: number;
+  shortOI?: number;
+}
+
+export interface TaiexMaxVolBar20d {
+  date: string;
+  close: number;
+  low: number;
+  high: number;
+  volume: number;
 }
 
 export interface MorningReport {
@@ -111,6 +135,9 @@ export interface MarketOverviewResponse {
     nasdaq: USMarketItem | null;
     sox: USMarketItem | null;
     tsm: USMarketItem | null;
+    vix?: USMarketItem | null;
+    tnx?: USMarketItem | null;
+    btc?: USMarketItem | null;
   };
   morningReport: MorningReport | null;
   marketRegime?: MarketRegime;
@@ -784,12 +811,15 @@ export async function fetchYahooTaiwanIndexFutures(): Promise<MarketIndexItem | 
   };
 }
 
-// 3. Fetch US Major Indices from Yahoo Finance (100% Real, accurate yesterday-to-today comparison)
+// 3. Fetch US Major Indices + Cross-Market Risk Indicators (VIX / US10Y / BTC-USD) from Yahoo Finance
 export async function fetchUSMarketData(): Promise<{
   dow: USMarketItem | null;
   nasdaq: USMarketItem | null;
   sox: USMarketItem | null;
   tsm: USMarketItem | null;
+  vix: USMarketItem | null;
+  tnx: USMarketItem | null;
+  btc: USMarketItem | null;
 }> {
   const { fetchWithTimeout, safeParseJsonResponse } = getDeps();
   const symbolMap: Record<string, { symbol: string; name: string }> = {
@@ -797,6 +827,9 @@ export async function fetchUSMarketData(): Promise<{
     '^IXIC': { symbol: '^IXIC', name: '那斯達克' },
     '^SOX': { symbol: '^SOX', name: '費城半導體' },
     TSM: { symbol: 'TSM', name: '台積電 ADR' },
+    '^VIX': { symbol: '^VIX', name: 'VIX 恐慌指數' },
+    '^TNX': { symbol: '^TNX', name: '美國10年債殖利率' },
+    'BTC-USD': { symbol: 'BTC-USD', name: '比特幣 (BTC)' },
   };
 
   const results: Record<string, USMarketItem | null> = {
@@ -804,6 +837,9 @@ export async function fetchUSMarketData(): Promise<{
     nasdaq: null,
     sox: null,
     tsm: null,
+    vix: null,
+    tnx: null,
+    btc: null,
   };
 
   await Promise.all(
@@ -838,7 +874,12 @@ export async function fetchUSMarketData(): Promise<{
 
         // 最新收盤價與前一交易日收盤價
         const latestPrice = meta.regularMarketPrice ?? closes[closes.length - 1];
-        const prevClose = closes.length >= 2 ? closes[closes.length - 2] : closes[0];
+        const prevClose =
+          closes.length >= 2
+            ? closes[closes.length - 2]
+            : typeof meta.chartPreviousClose === 'number' && meta.chartPreviousClose > 0
+            ? meta.chartPreviousClose
+            : closes[0];
 
         if (isNaN(latestPrice) || isNaN(prevClose) || prevClose <= 0) return;
 
@@ -854,7 +895,15 @@ export async function fetchUSMarketData(): Promise<{
           prevClose: Number(prevClose.toFixed(2)),
         };
 
-        if (key === '^DJI') results.dow = item;
+        if (key === '^VIX') {
+          item.isHighRisk = item.price >= 25 || item.changePercent >= 15;
+          results.vix = item;
+        } else if (key === '^TNX') {
+          results.tnx = item;
+        } else if (key === 'BTC-USD') {
+          item.isExtremeMove = Math.abs(item.changePercent) >= 5;
+          results.btc = item;
+        } else if (key === '^DJI') results.dow = item;
         else if (key === '^IXIC') results.nasdaq = item;
         else if (key === '^SOX') results.sox = item;
         else if (key === 'TSM') results.tsm = item;
@@ -869,7 +918,89 @@ export async function fetchUSMarketData(): Promise<{
     nasdaq: USMarketItem | null;
     sox: USMarketItem | null;
     tsm: USMarketItem | null;
+    vix: USMarketItem | null;
+    tnx: USMarketItem | null;
+    btc: USMarketItem | null;
   };
+}
+
+// 3.5 Fetch Foreign Investors TX Futures Net Open Interest from FinMind (TaiwanFuturesInstitutionalInvestors)
+let taifexForeignOICache: { fetchedAt: number; data: TaifexForeignNetOI | null } | null = null;
+const TAIFEX_OI_CACHE_TTL_MS = 15 * 60 * 1000;
+
+export async function fetchTaifexForeignNetOI(force = false): Promise<TaifexForeignNetOI | null> {
+  const now = Date.now();
+  if (!force && taifexForeignOICache && now - taifexForeignOICache.fetchedAt < TAIFEX_OI_CACHE_TTL_MS) {
+    return taifexForeignOICache.data;
+  }
+
+  const { fetchWithTimeout, safeParseJsonResponse } = getDeps();
+  try {
+    const d14 = new Date();
+    d14.setDate(d14.getDate() - 14);
+    const startDate = d14.toISOString().split('T')[0];
+    const url = `https://api.finmindtrade.com/api/v4/data?dataset=TaiwanFuturesInstitutionalInvestors&data_id=TX&start_date=${startDate}&token=${FINMIND_TOKEN}`;
+    const res = await fetchWithTimeout(url, {}, 6000);
+    if (res.ok) {
+      const json = await safeParseJsonResponse(res, 'FinMind-TX-ForeignOI');
+      const rows = Array.isArray(json?.data) ? json.data : [];
+      const foreignRows = rows
+        .filter((r: any) => {
+          const name = String(r?.institutional_investors || '').trim();
+          return (
+            name === 'Foreign_Investors' ||
+            name.toLowerCase().includes('foreign') ||
+            name.includes('外資')
+          );
+        })
+        .sort((a: any, b: any) => String(a?.date || '').localeCompare(String(b?.date || '')));
+
+      const parsedRows: Array<{ date: string; netOI: number; longOI?: number; shortOI?: number }> = [];
+      for (const r of foreignRows) {
+        const date = String(r?.date || '').trim();
+        if (!date) continue;
+        const explicitNet =
+          r?.open_interest_net !== undefined && r?.open_interest_net !== null
+            ? Number(r.open_interest_net)
+            : NaN;
+        const longOI = Number(r?.long_open_interest_balance_volume);
+        const shortOI = Number(r?.short_open_interest_balance_volume);
+        let netOI: number | null = null;
+        if (!isNaN(explicitNet)) {
+          netOI = Math.round(explicitNet);
+        } else if (!isNaN(longOI) && !isNaN(shortOI)) {
+          netOI = Math.round(longOI - shortOI);
+        }
+        if (netOI !== null) {
+          parsedRows.push({
+            date,
+            netOI,
+            longOI: !isNaN(longOI) ? Math.round(longOI) : undefined,
+            shortOI: !isNaN(shortOI) ? Math.round(shortOI) : undefined,
+          });
+        }
+      }
+
+      if (parsedRows.length > 0) {
+        const latest = parsedRows[parsedRows.length - 1];
+        const prev = parsedRows.length >= 2 ? parsedRows[parsedRows.length - 2] : null;
+        const dailyChange = prev ? latest.netOI - prev.netOI : 0;
+        const result: TaifexForeignNetOI = {
+          date: latest.date,
+          netOI: latest.netOI,
+          dailyChange,
+          longOI: latest.longOI,
+          shortOI: latest.shortOI,
+        };
+        taifexForeignOICache = { fetchedAt: now, data: result };
+        return result;
+      }
+    }
+  } catch (err: any) {
+    console.warn('[TaifexForeignOI] Failed to fetch FinMind TX open interest:', err?.message || err);
+  }
+
+  return taifexForeignOICache ? taifexForeignOICache.data : null;
 }
 
 // 4. Fetch TWSE Official Daily Institutional Fund Summary (BFI82U)
@@ -1039,6 +1170,9 @@ export async function getMarketOverview(force = false): Promise<MarketOverviewRe
       nasdaq: null,
       sox: null,
       tsm: null,
+      vix: null,
+      tnx: null,
+      btc: null,
     })),
   ]);
 
@@ -1090,6 +1224,9 @@ export async function fetchTaiexKeyLevels(
   ma20: number;
   prevMa20: number;
   ma60: number;
+  ma240: number;
+  maxVolBar20d: TaiexMaxVolBar20d | null;
+  kd9: { k: number; d: number; prevK: number; prevD: number; isKdGoldenCrossLow: boolean };
   prevHigh: number;
   prevLow: number;
   prevClose: number;
@@ -1103,7 +1240,7 @@ export async function fetchTaiexKeyLevels(
   resistance2: number;
   support1: number;
 }> {
-  const { getTaipeiDateString, getTaipeiMarketStatus, fetchWithTimeout, safeParseJsonResponse } = getDeps();
+  const { getTaipeiDateString, getTaipeiMarketStatus, fetchWithTimeout, safeParseJsonResponse, calculateKD9 } = getDeps();
   const todayTaipeiDate = getTaipeiDateString();
   const computeLevelsFromBars = (
     bars: { close: number; high: number; low: number; volume?: number; dateStr: string }[],
@@ -1119,12 +1256,26 @@ export async function fetchTaiexKeyLevels(
 
     const lastBar = bars[bars.length - 1];
     const isTodayCandlePresent = Boolean(lastBar.dateStr && lastBar.dateStr === todayTaipeiDate);
+    const marketStatus = getTaipeiMarketStatus();
 
     const baseCloses = bars.map((b) => b.close);
+    const baseHighs = bars.map((b) => b.high);
+    const baseLows = bars.map((b) => b.low);
+
+    // 防止非盤中（週末/假日）將最新已結算收盤價重複疊加兩次
+    const isSameAsLastClose =
+      liveTodayPrice !== undefined && Math.abs(lastBar.close - liveTodayPrice) < 0.05;
+    const shouldAppendLiveBar =
+      liveTodayPrice !== undefined &&
+      !isTodayCandlePresent &&
+      (marketStatus.isIntradayTrading || !isSameAsLastClose);
+
     const maCloses = liveTodayPrice
       ? isTodayCandlePresent
         ? [...baseCloses.slice(0, -1), liveTodayPrice]
-        : [...baseCloses, liveTodayPrice]
+        : shouldAppendLiveBar
+        ? [...baseCloses, liveTodayPrice]
+        : baseCloses
       : baseCloses;
 
     const ma5 = Number((maCloses.slice(-5).reduce((a, b) => a + b, 0) / Math.min(5, maCloses.length)).toFixed(1));
@@ -1142,6 +1293,16 @@ export async function fetchTaiexKeyLevels(
         : ma20;
     const ma60Slice = maCloses.slice(-60);
     const ma60 = Number((ma60Slice.reduce((a, b) => a + b, 0) / Math.max(1, ma60Slice.length)).toFixed(1));
+    const ma240Slice = maCloses.slice(-240);
+    const ma240 = Number((ma240Slice.reduce((a, b) => a + b, 0) / Math.max(1, ma240Slice.length)).toFixed(1));
+
+    // v4.3.0 計算加權指數日 KD(9,3,3)
+    const kd9 = calculateKD9(
+      baseHighs,
+      baseLows,
+      baseCloses,
+      shouldAppendLiveBar ? liveTodayPrice : undefined
+    );
 
     // 前一正式結算交易日 (dateStr < todayTaipeiDate)
     let prevBar = isTodayCandlePresent ? bars[Math.max(0, bars.length - 2)] : lastBar;
@@ -1180,8 +1341,23 @@ export async function fetchTaiexKeyLevels(
         ? vol5Slice.reduce((sum, b) => sum + (b.volume || 0), 0) / vol5Slice.length
         : 0;
 
+    // v4.3.0 近 20 個交易日最大量/最大成交額關鍵 K 棒（中線換手支撐區）
+    const recent20VolBars = (settledVolBars.length >= 5 ? settledVolBars : validVolBars).slice(-20);
+    let maxVolBar20d: TaiexMaxVolBar20d | null = null;
+    for (const b of recent20VolBars) {
+      const vol = b.volume || 0;
+      if (!maxVolBar20d || vol > maxVolBar20d.volume) {
+        maxVolBar20d = {
+          date: b.dateStr || '',
+          close: Number(b.close.toFixed(1)),
+          low: Number(b.low.toFixed(1)),
+          high: Number(b.high.toFixed(1)),
+          volume: vol,
+        };
+      }
+    }
+
     // v3.7.1 修正：盤中交易時段嚴禁拿昨日收盤量冒充今日成交量計算 volumeRatio5d
-    const marketStatus = getTaipeiMarketStatus();
     let latestVolume = 0;
     let volumeRatio5d: number | null = null;
 
@@ -1234,6 +1410,9 @@ export async function fetchTaiexKeyLevels(
       ma20,
       prevMa20,
       ma60,
+      ma240,
+      maxVolBar20d,
+      kd9,
       prevHigh,
       prevLow,
       prevClose,
@@ -1249,13 +1428,13 @@ export async function fetchTaiexKeyLevels(
     };
   };
 
-  // 1. 優先使用 FinMind TaiwanStockPrice (data_id=TAIEX) 官方日 K（取近 115 日以涵蓋完整 60MA 季線）
+  // 1. 優先使用 FinMind TaiwanStockPrice (data_id=TAIEX) 官方日 K（取近 385 天以涵蓋完整 240MA 年線）
   try {
-    const d115 = new Date();
-    d115.setDate(d115.getDate() - 115);
-    const startDate = d115.toISOString().split('T')[0];
+    const d385 = new Date();
+    d385.setDate(d385.getDate() - 385);
+    const startDate = d385.toISOString().split('T')[0];
     const fmUrl = `https://api.finmindtrade.com/api/v4/data?dataset=TaiwanStockPrice&data_id=TAIEX&start_date=${startDate}&token=${FINMIND_TOKEN}`;
-    const fmRes = await fetchWithTimeout(fmUrl, {}, 6000);
+    const fmRes = await fetchWithTimeout(fmUrl, {}, 7000);
     if (fmRes.ok) {
       const fmJson = await safeParseJsonResponse(fmRes, 'FinMind-TAIEX-Klines');
       if (Array.isArray(fmJson?.data) && fmJson.data.length >= 20) {
@@ -1284,10 +1463,10 @@ export async function fetchTaiexKeyLevels(
     console.warn('[TaiexLevels] FinMind TAIEX fetch failed, falling back to Yahoo Finance:', e?.message || e);
   }
 
-  // 2. 備援使用 Yahoo Finance %5ETWII 日 K 線 (6mo 以計算 60MA)
+  // 2. 備援使用 Yahoo Finance %5ETWII 日 K 線 (range=2y 以計算完整 240MA 年線)
   try {
-    const url = 'https://query1.finance.yahoo.com/v8/finance/chart/%5ETWII?range=6mo&interval=1d';
-    const res = await fetchWithTimeout(url, { headers: { 'User-Agent': 'Mozilla/5.0' } }, 6000);
+    const url = 'https://query1.finance.yahoo.com/v8/finance/chart/%5ETWII?range=2y&interval=1d';
+    const res = await fetchWithTimeout(url, { headers: { 'User-Agent': 'Mozilla/5.0' } }, 7000);
     if (res.ok) {
       const data = await safeParseJsonResponse(res, 'TAIEX-Klines');
       const result = data?.chart?.result?.[0];
@@ -1328,6 +1507,9 @@ export async function fetchTaiexKeyLevels(
     ma20: basePrice,
     prevMa20: basePrice,
     ma60: basePrice,
+    ma240: basePrice,
+    maxVolBar20d: null,
+    kd9: { k: 50, d: 50, prevK: 50, prevD: 50, isKdGoldenCrossLow: false },
     prevHigh: basePrice,
     prevLow: basePrice,
     prevClose: basePrice,

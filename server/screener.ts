@@ -44,6 +44,12 @@ export interface ScreenerDeps {
     histCloses: number[],
     curPrice?: number
   ) => { adx14: number; plusDI: number; minusDI: number };
+  calculateKD9: (
+    histHighs: number[] | undefined,
+    histLows: number[] | undefined,
+    histCloses: number[],
+    curPrice?: number
+  ) => { k: number; d: number; prevK: number; prevD: number; isKdGoldenCrossLow: boolean };
   getTaiex1YHistoricalCloses: () => Promise<number[]>;
   calculateBeta1Y: (stockCloses: number[], taiexCloses: number[]) => number;
   calculateMovingAverage: (
@@ -223,6 +229,10 @@ export interface ScreenerStockItem {
   dayTradingRatio?: number | null;
   isHighDayTrading?: boolean;
   dayTradingWarning?: string;
+  // v4.3.0 日 KD(9,3,3) 指標
+  kdK?: number;
+  kdD?: number;
+  isKdGoldenCrossLow?: boolean;
 }
 
 export interface HotSectorItem {
@@ -344,6 +354,10 @@ export interface TurnaroundStockItem {
   dayTradingRatio?: number | null;
   isHighDayTrading?: boolean;
   dayTradingWarning?: string;
+  // v4.3.0 日 KD(9,3,3) 指標（LEFT_PROBE 低檔金叉確認）
+  kdK?: number;
+  kdD?: number;
+  isKdGoldenCrossLow?: boolean;
 }
 
 export interface TurnaroundScreenerResponse {
@@ -478,6 +492,7 @@ export function calculateBuyRatingScore(params: {
   isGoldenBreakout?: boolean;
   isEarlyRebound?: boolean;
   isHighDayTrading?: boolean;
+  isKdGoldenCrossLow?: boolean;
 }): BuyRatingResult {
   const isTurnaround = params.strategyType === 'turnaround';
   const isLeftProbe = params.turnaroundTier === 'LEFT_PROBE';
@@ -610,9 +625,9 @@ export function calculateBuyRatingScore(params: {
     techScore += 2;
   }
 
-  // 規則 A：若破線（curPrice < ma20），techScore 強制壓在 5 分以下（但早期反彈或左側試單給予實質築底分）
+  // 規則 A：若破線（curPrice < ma20），techScore 強制壓在 5 分以下（但早期反彈或左側試單給予實質築底分；v4.3.0 若出現日 KD 低檔黃金交叉額外加 4 分）
   if (params.isEarlyRebound || isLeftProbe) {
-    techScore = 12;
+    techScore = isLeftProbe && params.isKdGoldenCrossLow ? 16 : 12;
   } else if (isBroken) {
     techScore = Math.min(5, techScore);
   } else {
@@ -978,6 +993,7 @@ export async function scanAllMarketTrustBuys(marketRegime?: MarketRegime): Promi
     estimateIntradayVolume,
     calculateRSI14,
     calculateADX14,
+    calculateKD9,
     calculateBeta1Y,
     fetchStockDayTradingRatio,
   } = getDeps();
@@ -1154,6 +1170,7 @@ export async function scanAllMarketTrustBuys(marketRegime?: MarketRegime): Promi
       // 新增量化指標：RSI(14)、ADX(14) (+DI / -DI)、1 年 Beta
       const rsi14 = calculateRSI14(histCloses, curClose);
       const { adx14, plusDI, minusDI } = calculateADX14(klines.highs, klines.lows, histCloses, curClose);
+      const kd9 = calculateKD9(klines.highs, klines.lows, histCloses, curClose);
       const beta1Y = calculateBeta1Y(histCloses, taiex1YCloses);
       if (beta1Y !== undefined && beta1Y < 0.5) continue;
       const volRatioVal = isIntraday ? estVolumeRatio : Number((curVolumeLots / volumeAvg5d).toFixed(2));
@@ -1215,6 +1232,7 @@ export async function scanAllMarketTrustBuys(marketRegime?: MarketRegime): Promi
         isGoldenBreakout,
         isEarlyRebound: entryInfo.entryTactic === 'EARLY_REBOUND',
         isHighDayTrading,
+        isKdGoldenCrossLow: kd9.isKdGoldenCrossLow,
       });
 
       const riskRewardRatio = 2.0;
@@ -1289,6 +1307,9 @@ export async function scanAllMarketTrustBuys(marketRegime?: MarketRegime): Promi
         dayTradingRatio,
         isHighDayTrading,
         dayTradingWarning,
+        kdK: kd9.k,
+        kdD: kd9.d,
+        isKdGoldenCrossLow: kd9.isKdGoldenCrossLow,
       };
 
       results.push(item);
@@ -1947,6 +1968,7 @@ export async function scanTurnaroundFallback(todayTaipeiDate: string, isIntraday
     isBlacklistedStock,
     calculateRSI14,
     calculateADX14,
+    calculateKD9,
     calculateBeta1Y,
     getStockIndustryTheme,
     fetchStockDayTradingRatio,
@@ -2181,6 +2203,7 @@ export async function scanTurnaroundFallback(todayTaipeiDate: string, isIntraday
 
       const rsi14 = calculateRSI14(kCloses, item.curPrice);
       const { adx14, plusDI, minusDI } = calculateADX14(item.klines.highs, item.klines.lows, kCloses, item.curPrice);
+      const kd9 = calculateKD9(item.klines.highs, item.klines.lows, kCloses, item.curPrice);
       const beta1Y = calculateBeta1Y(kCloses, taiex1YCloses);
       if (beta1Y !== undefined && beta1Y < 0.5) return null;
       const isGoldenBreakout =
@@ -2242,6 +2265,7 @@ export async function scanTurnaroundFallback(todayTaipeiDate: string, isIntraday
         isGoldenBreakout,
         isEarlyRebound: tierInfo.turnaroundTier !== 'WATCH_POOL' && tactic.entryTactic === 'EARLY_REBOUND',
         isHighDayTrading,
+        isKdGoldenCrossLow: kd9.isKdGoldenCrossLow,
       });
 
       const stopLossPrice = tactic.stopLossPrice;
@@ -2342,6 +2366,9 @@ export async function scanTurnaroundFallback(todayTaipeiDate: string, isIntraday
         dayTradingRatio,
         isHighDayTrading,
         dayTradingWarning,
+        kdK: kd9.k,
+        kdD: kd9.d,
+        isKdGoldenCrossLow: kd9.isKdGoldenCrossLow,
       };
     })
   );
@@ -2391,6 +2418,7 @@ export async function scanTurnaroundStocks(): Promise<TurnaroundStockItem[]> {
     estimateIntradayVolume,
     calculateRSI14,
     calculateADX14,
+    calculateKD9,
     calculateBeta1Y,
     getStockIndustryTheme,
     fetchStockDayTradingRatio,
@@ -2599,6 +2627,7 @@ export async function scanTurnaroundStocks(): Promise<TurnaroundStockItem[]> {
 
       const rsi14 = calculateRSI14(cached.closes, curPrice);
       const { adx14, plusDI, minusDI } = calculateADX14(cached.highs, cached.lows, cached.closes, curPrice);
+      const kd9 = calculateKD9(cached.highs, cached.lows, cached.closes, curPrice);
       const beta1Y = calculateBeta1Y(cached.closes, taiex1YCloses);
       if (beta1Y !== undefined && beta1Y < 0.5) continue;
       const isGoldenBreakout =
@@ -2659,6 +2688,7 @@ export async function scanTurnaroundStocks(): Promise<TurnaroundStockItem[]> {
         isGoldenBreakout,
         isEarlyRebound: tierInfo.turnaroundTier !== 'WATCH_POOL' && tactic.entryTactic === 'EARLY_REBOUND',
         isHighDayTrading,
+        isKdGoldenCrossLow: kd9.isKdGoldenCrossLow,
       });
 
       const { industryTheme, isPriorityWhiteList } = getStockIndustryTheme(item.code, item.name);
@@ -2769,6 +2799,9 @@ export async function scanTurnaroundStocks(): Promise<TurnaroundStockItem[]> {
         dayTradingRatio,
         isHighDayTrading,
         dayTradingWarning,
+        kdK: kd9.k,
+        kdD: kd9.d,
+        isKdGoldenCrossLow: kd9.isKdGoldenCrossLow,
       };
 
       results.push(turnaroundItem);

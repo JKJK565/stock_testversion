@@ -18,6 +18,8 @@ export interface USMarketItem {
   change: number;
   changePercent: number;
   prevClose: number;
+  isHighRisk?: boolean;
+  isExtremeMove?: boolean;
 }
 
 export interface MorningReport {
@@ -62,6 +64,9 @@ export interface MarketOverviewResponse {
     nasdaq: USMarketItem | null;
     sox: USMarketItem | null;
     tsm: USMarketItem | null;
+    vix?: USMarketItem | null;
+    tnx?: USMarketItem | null;
+    btc?: USMarketItem | null;
   };
   morningReport: MorningReport | null;
   marketRegime?: MarketRegime;
@@ -145,6 +150,10 @@ export interface ScreenerStockItem {
   dayTradingRatio?: number | null;
   isHighDayTrading?: boolean;
   dayTradingWarning?: string;
+  // v4.3.0 日 KD(9,3,3) 指標
+  kdK?: number;
+  kdD?: number;
+  isKdGoldenCrossLow?: boolean;
 }
 
 export interface HotSectorItem {
@@ -261,6 +270,10 @@ export interface TurnaroundStockItem {
   dayTradingRatio?: number | null;
   isHighDayTrading?: boolean;
   dayTradingWarning?: string;
+  // v4.3.0 日 KD(9,3,3) 指標
+  kdK?: number;
+  kdD?: number;
+  isKdGoldenCrossLow?: boolean;
 }
 
 export interface TurnaroundScreenerResponse {
