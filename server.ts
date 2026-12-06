@@ -152,6 +152,7 @@ registerScreenerDeps({
   getCachedOrFreshTrustBuys,
   fetchBatchTWSEMisQuotes,
   getStockHistoricalKlines,
+  fetchStockDayTradingRatio,
 });
 registerBriefingDeps({
   getTaipeiDateString,
@@ -1048,9 +1049,11 @@ function calculateBeta1Y(stockCloses: number[], taiexCloses: number[]): number {
 }
 
 /**
- * 精確均線計算（正確區分盤中即時現價納入 vs 盤後官方收盤結算）：
+ * 精確均線計算（正確區分盤中即時現價納入 vs 盤後／週末官方收盤結算）：
  * - 盤中時（09:00~13:30）：歷史日K基準為昨日，MA = (昨日以前 period-1 日收盤 + 當前即時現價) / period
- * - 盤後時（15:30 後）：若 FinMind 已入庫當日收盤價，直接取最新 period 日收盤價平均，嚴禁重複加算現價！
+ * - 非盤中時（盤後、週末或假日）：以 getLatestSettledTradingDate() 比對 lastDataDate，
+ *   若 lastDataDate >= 最新已結算交易日 或 歷史最後一筆收盤已等於 curPrice，直接取 history.slice(-period) 平均，
+ *   絕不重複疊加最後一日收盤價！
  */
 function calculateMovingAverage(
   history: number[],
@@ -1062,7 +1065,6 @@ function calculateMovingAverage(
 ): number {
   if (!history || history.length === 0) return curPrice;
 
-  // 檢查歷史資料末尾是否已經是今日 (todayDate) 的官方收盤價
   const hasTodayInHistory = Boolean(lastDataDate && todayDate && lastDataDate === todayDate);
 
   if (isIntraday) {
@@ -1074,9 +1076,16 @@ function calculateMovingAverage(
     const count = slice.length + 1;
     return Number((sum / count).toFixed(2));
   } else {
-    // 🔵 盤後結算模式（15:30 後）：
-    if (hasTodayInHistory) {
-      // 官方收盤已入庫：直接取最新 period 日收盤價平均，絕不重複疊加現價
+    // 🔵 非盤中模式（盤後、週末、國定假日）：
+    const latestSettledDate = getLatestSettledTradingDate();
+    const lastClose = history[history.length - 1];
+    const isAlreadySettled =
+      Boolean(lastDataDate && lastDataDate >= latestSettledDate) ||
+      hasTodayInHistory ||
+      (typeof lastClose === 'number' && Math.abs(lastClose - curPrice) < 0.001);
+
+    if (isAlreadySettled) {
+      // 官方最新結算收盤已入庫：直接取最新 period 日收盤價平均，絕不重複疊加 curPrice
       const slice = history.slice(-period);
       const sum = slice.reduce((a, b) => a + b, 0);
       return Number((sum / slice.length).toFixed(2));
@@ -1088,6 +1097,69 @@ function calculateMovingAverage(
       return Number((sum / count).toFixed(2));
     }
   }
+}
+
+// -------------------------------------------------------------------------
+// v4.2.0 個股現股當沖率查詢（FinMind TaiwanStockDayTrading，依結算交易日 6 小時快取）
+// -------------------------------------------------------------------------
+const dayTradingRatioCache = new Map<
+  string,
+  { settledDate: string; fetchedAt: number; dayTradingLots: number; date: string }
+>();
+const DAY_TRADING_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
+
+async function fetchStockDayTradingRatio(
+  symbol: string,
+  settledVolumeLots: number,
+  volumeByDate?: Map<string, number>
+): Promise<{ dayTradingRatio: number | null; dayTradingLots: number; date: string }> {
+  const cleanSymbol = String(symbol || '').trim();
+  if (!/^[1-9][0-9]{3}$/.test(cleanSymbol)) {
+    return { dayTradingRatio: null, dayTradingLots: 0, date: '' };
+  }
+
+  const settledDate = getLatestSettledTradingDate();
+  const cached = dayTradingRatioCache.get(cleanSymbol);
+  let dayTradingLots = 0;
+  let dataDate = '';
+
+  if (cached && cached.settledDate === settledDate && Date.now() - cached.fetchedAt < DAY_TRADING_CACHE_TTL_MS) {
+    dayTradingLots = cached.dayTradingLots;
+    dataDate = cached.date;
+  } else {
+    try {
+      const d10 = new Date();
+      d10.setDate(d10.getDate() - 10);
+      const startDate = d10.toISOString().split('T')[0];
+      const url = `https://api.finmindtrade.com/api/v4/data?dataset=TaiwanStockDayTrading&data_id=${cleanSymbol}&start_date=${startDate}&token=${FINMIND_TOKEN}`;
+      const res = await fetchWithTimeout(url, {}, 3500);
+      if (res.ok) {
+        const json = await safeParseJsonResponse(res, `FinMind-DayTrading-${cleanSymbol}`);
+        const rows = Array.isArray(json?.data) ? json.data : [];
+        if (rows.length > 0) {
+          const latest = rows[rows.length - 1];
+          dayTradingLots = Math.round(Number(latest?.Volume || 0) / 1000);
+          dataDate = String(latest?.date || '');
+          dayTradingRatioCache.set(cleanSymbol, {
+            settledDate,
+            fetchedAt: Date.now(),
+            dayTradingLots,
+            date: dataDate,
+          });
+        }
+      }
+    } catch {
+      // 忽略單次查詢逾時，避免拖慢選股流程
+    }
+  }
+
+  const matchedDayVolLots = (dataDate && volumeByDate?.get(dataDate)) || settledVolumeLots;
+  if (dayTradingLots <= 0 || !matchedDayVolLots || matchedDayVolLots <= 0) {
+    return { dayTradingRatio: null, dayTradingLots, date: dataDate };
+  }
+
+  const ratio = Number(Math.min(100, Math.max(0, (dayTradingLots / matchedDayVolLots) * 100)).toFixed(1));
+  return { dayTradingRatio: ratio, dayTradingLots, date: dataDate };
 }
 
 // 大盤與國際市場行情抓取與 getMarketOverview 已拆出至 server/marketData.ts
@@ -2451,8 +2523,15 @@ async function fetchBrokerTrading(symbol: string, currentPrice: number) {
           .sort((a, b) => a.netLots - b.netLots)
           .slice(0, 5);
 
-        // Sentiment & Analysis
+        // Sentiment & Analysis（v4.2.0 修正前 5 大成交分點合計淨賣超與主力買超矛盾 + 偵測隔日沖分點淨賣超）
         const netTop5Amount = topBrokersByVolume.reduce((acc, b) => acc + b.netAmount, 0);
+        const netTop5Lots = topBrokersByVolume.reduce((acc, b) => acc + b.netLots, 0);
+        const SHORT_TERM_BROKER_REGEX = /凱基[-－]?台北|美林|摩根大通|富邦[-－]?建國|元大[-－]?土城永寧/i;
+        const shortTermBrokersSelling = topBrokersByVolume
+          .slice(0, 3)
+          .filter((b) => SHORT_TERM_BROKER_REGEX.test(b.name) && b.netLots < 0)
+          .map((b) => b.name);
+
         let sentiment: 'BULLISH' | 'BEARISH' | 'NEUTRAL' = 'NEUTRAL';
         let sentimentLabel = '多空分歧・換手整理';
         let analysis = '前5大成交主力券商多空買賣互見，買賣超張數均勻分布，籌碼處於換手整理階段。';
@@ -2464,6 +2543,14 @@ async function fetchBrokerTrading(symbol: string, currentPrice: number) {
           analysis = `主力分點呈現淨賣超 ${Math.abs(majorNetLots).toLocaleString()} 張，前5大成交分點合計淨賣超 ${formatMoney(
             Math.abs(netTop5Amount)
           )}，以「${topSeller}」為首之主力出現逢高調節賣壓，主力買賣超佔比達 ${volumeRate}%，需嚴密關注 20MA 防守點位支撐力道。`;
+        } else if (majorNetLots > 0 && netTop5Amount < 0) {
+          // 嚴禁在前 5 大成交分點合計為淨賣超時，矛盾顯示「🎯 主力大戶積極佈局買超」
+          sentiment = 'NEUTRAL';
+          const topSeller = topSellBrokers[0]?.name || '短線主力';
+          sentimentLabel = '⚠️ 籌碼分歧（短線大戶／外資調節）';
+          analysis = `整體主力分點雖小幅淨買超 ${majorNetLots.toLocaleString()} 張，但成交量前 5 大核心分點合計呈現淨賣超 ${formatMoney(
+            Math.abs(netTop5Amount)
+          )}（以「${topSeller}」等短線大戶／外資逢高調節為主），籌碼出現分歧，切勿盲目追價。`;
         } else if (majorNetLots > 0) {
           sentiment = 'BULLISH';
           const topBuyer = topBuyBrokers[0]?.name || '主力大戶';
@@ -2474,7 +2561,7 @@ async function fetchBrokerTrading(symbol: string, currentPrice: number) {
         } else if (netTop5Amount < 0) {
           sentiment = 'BEARISH';
           const topSeller = topSellBrokers[0]?.name || '主力券商';
-          sentimentLabel = '⚠️ 前5大分點調節出脫（空方警示）';
+          sentimentLabel = '⚠️ 籌碼分歧（短線大戶／外資調節）';
           analysis = `前5大成交分點合計淨賣超 ${formatMoney(
             Math.abs(netTop5Amount)
           )}，以「${topSeller}」為首之主力呈現逢高調節出脫，需留意 20MA 支撐。`;
@@ -2494,6 +2581,9 @@ async function fetchBrokerTrading(symbol: string, currentPrice: number) {
           majorNetLots,
           majorNetAmount: Math.round(majorNetLots * 1000 * currentPrice),
           majorNetAmountFormatted: formatMoney(majorNetLots * 1000 * currentPrice),
+          netTop5Lots,
+          netTop5Amount,
+          shortTermBrokersSelling,
           volumeRate,
           topBrokersByVolume,
           topBuyBrokers,
@@ -2981,8 +3071,32 @@ app.get('/api/stocks/:symbol', async (req: Request, res: Response) => {
     const bias20ma = ma20 > 0 ? Number((((curPrice - ma20) / ma20) * 100).toFixed(2)) : 0;
     const { industryTheme, isPriorityWhiteList } = getStockIndustryTheme(symbol, name);
 
-    // 抓取主力分點籌碼統計
-    const brokerTrading = await fetchBrokerTrading(symbol, curPrice);
+    // 抓取主力分點籌碼統計與最新現股當沖率（並行）
+    const volumeByDate = new Map<string, number>();
+    for (const p of prices) {
+      if (p?.date && p?.Trading_Volume) {
+        volumeByDate.set(String(p.date), Math.round(Number(p.Trading_Volume) / 1000));
+      }
+    }
+    const settledVolLots =
+      prices.length > 0 ? Math.round(Number(prices[prices.length - 1].Trading_Volume || 0) / 1000) : misQuote?.volumeLots || 0;
+
+    const [brokerTrading, dayTradingInfo] = await Promise.all([
+      fetchBrokerTrading(symbol, curPrice),
+      fetchStockDayTradingRatio(symbol, settledVolLots, volumeByDate),
+    ]);
+
+    const shortTermBrokersSelling = Array.isArray((brokerTrading as any)?.shortTermBrokersSelling)
+      ? ((brokerTrading as any).shortTermBrokersSelling as string[])
+      : [];
+    const dayTradingRatio = dayTradingInfo.dayTradingRatio;
+    const isHighDayTrading =
+      (dayTradingRatio !== null && dayTradingRatio >= 55) || shortTermBrokersSelling.length > 0;
+    const dayTradingWarning = isHighDayTrading
+      ? dayTradingRatio !== null && dayTradingRatio >= 55
+        ? `⚠️ 高當沖/隔日沖籌碼凌亂（當沖率 ${dayTradingRatio.toFixed(1)}%）`
+        : `⚠️ 高當沖/隔日沖籌碼凌亂（${shortTermBrokersSelling.join('、')}淨賣超${dayTradingRatio !== null ? `・當沖率 ${dayTradingRatio.toFixed(1)}%` : ''}）`
+      : undefined;
 
     return res.json({
       symbol,
@@ -3003,6 +3117,9 @@ app.get('/api/stocks/:symbol', async (req: Request, res: Response) => {
       stopLossPrice: ma20,
       atr20,
       atrPct,
+      dayTradingRatio,
+      isHighDayTrading,
+      dayTradingWarning,
       prices,
       chips,
       brokerTrading,
@@ -3493,6 +3610,55 @@ const handleNotifyTest = async (_req: Request, res: Response) => {
 app.get('/api/line/test', handleNotifyTest);
 app.get('/api/notify/test', handleNotifyTest);
 
+// v4.2.0：手動測試 21:30 持股健診三色燈號推播端點（直接讀取目前 user_portfolio 並實際發送至 Telegram/LINE）
+app.get('/api/notify/test-watchlist', async (_req: Request, res: Response) => {
+  const channel = getActiveNotificationChannel();
+  let symbolCount = 0;
+  try {
+    const userData = await getUserData();
+    const rawSymbols = Array.isArray(userData.portfolio) ? userData.portfolio.map((p) => p.symbol) : [];
+    const symbols = Array.from(new Set(rawSymbols))
+      .map((s) => String(s || '').trim())
+      .filter((s) => /^[1-9][0-9]{3}$/.test(s));
+    symbolCount = symbols.length;
+
+    if (symbols.length === 0) {
+      return res.json({
+        ok: true,
+        channel,
+        symbolCount: 0,
+        pushed: false,
+        preview: '',
+        error: 'NO_PORTFOLIO_STOCKS',
+      });
+    }
+
+    const todayTaipeiDate = getTaipeiDateString();
+    const diagnostics = await getWatchlistStockDiagnostics(symbols, userData.portfolio);
+    const digest = formatWatchlistBriefingForLine(todayTaipeiDate, symbols, diagnostics);
+    const pushed = await sendLinePushMessage(digest);
+
+    return res.json({
+      ok: pushed,
+      channel,
+      symbolCount,
+      pushed,
+      preview: digest,
+      error: pushed ? null : 'PUSH_FAILED_CHECK_SERVER_LOGS',
+    });
+  } catch (err: any) {
+    console.error('[Notify Test Watchlist] Error:', err?.message || err);
+    return res.status(500).json({
+      ok: false,
+      channel,
+      symbolCount,
+      pushed: false,
+      preview: '',
+      error: err?.message || String(err),
+    });
+  }
+});
+
 // 手動觸發一次持股停損 / 停利 / 移動保本巡檢與推播測試端點 (註冊於 startServer() app.get('*') 之前)
 app.get('/api/line/test-alerts', async (_req: Request, res: Response) => {
   try {
@@ -3670,23 +3836,40 @@ function setupQuantCronSchedulers() {
           return;
         }
 
-        // 有持股時：抓取當日三大法人與融資消長，呼叫 generateWatchlistBriefing 進行深度體檢並推播 LINE 精華
-        console.log(`[Cron Scheduler 21:30] 📊 正在為 ${symbols.length} 檔自選持股抓取結算籌碼並呼叫 Gemini 推理...`);
+        // 有持股時：先抓取當日三大法人與融資消長，即使 Gemini AI 逾時或失敗，仍必須確保推播三色燈號健診！
+        console.log(`[Cron Scheduler 21:30] 📊 正在為 ${symbols.length} 檔自選持股抓取結算籌碼並產出健診...`);
         const diagnostics = await getWatchlistStockDiagnostics(symbols, userData.portfolio);
-        const gen = await generateWatchlistBriefing(symbols, diagnostics, true);
-        await saveWatchlistBriefingToSupabaseAndCache({
-          date: gen.date,
-          markdown: gen.markdown,
-          model: gen.model,
-          diagnostics,
-          status: 'COMPLETED',
-        });
-        console.log(`[Cron Scheduler 21:30] ✅ 自選持股健診戰報已定稿並鎖定：${gen.date} (${symbols.length} 檔)`);
+        let briefingDate = todayTaipeiDate;
 
-        const lineDigest = formatWatchlistBriefingForLine(gen.date || todayTaipeiDate, symbols, diagnostics);
-        const pushed = await sendLinePushMessage(lineDigest);
-        if (pushed) {
-          console.log(`[Cron Scheduler 21:30] 📲 已推播持股診斷三色燈號精華至 LINE (${gen.date})`);
+        try {
+          const gen = await generateWatchlistBriefing(symbols, diagnostics, true);
+          briefingDate = gen.date || todayTaipeiDate;
+          await saveWatchlistBriefingToSupabaseAndCache({
+            date: briefingDate,
+            markdown: gen.markdown,
+            model: gen.model,
+            diagnostics,
+            status: 'COMPLETED',
+          });
+          console.log(`[Cron Scheduler 21:30] ✅ 自選持股健診戰報已定稿並鎖定：${briefingDate} (${symbols.length} 檔)`);
+        } catch (aiErr: any) {
+          console.error(
+            `[Cron Scheduler 21:30] ⚠️ Gemini 深度健診生成失敗（仍繼續推播三色燈號數據）:`,
+            aiErr?.message || aiErr
+          );
+        }
+
+        if (diagnostics && Object.keys(diagnostics).length > 0) {
+          const lineDigest = formatWatchlistBriefingForLine(briefingDate, symbols, diagnostics);
+          const pushed = await sendLinePushMessage(lineDigest);
+          const ch = getActiveNotificationChannel().toUpperCase();
+          if (pushed) {
+            console.log(`[Cron Scheduler 21:30] 📲 已推播持股診斷三色燈號精華至 ${ch} (${briefingDate})`);
+          } else {
+            console.error(`[Cron Scheduler 21:30] ❌ 持股診斷三色燈號推播至 ${ch} 失敗 (${briefingDate})`);
+          }
+        } else {
+          console.warn('[Cron Scheduler 21:30] ⚠️ diagnostics 為空，略過三色燈號推播。');
         }
       } catch (err: any) {
         console.error('[Cron Scheduler 21:30] ❌ 產出自選持股健診戰報失敗:', err?.message || err);

@@ -103,6 +103,11 @@ export interface ScreenerDeps {
     volumes: number[];
     lastDataDate?: string;
   } | null>;
+  fetchStockDayTradingRatio: (
+    symbol: string,
+    settledVolumeLots: number,
+    volumeByDate?: Map<string, number>
+  ) => Promise<{ dayTradingRatio: number | null; dayTradingLots: number; date: string }>;
 }
 
 let screenerDeps: ScreenerDeps | null = null;
@@ -214,6 +219,10 @@ export interface ScreenerStockItem {
   isForeignLocked?: boolean;
   chipSourceTag?: 'JOINT_LOCKED' | 'TRUST_ADOPTED' | 'FOREIGN_LOCKED';
   isHotSector?: boolean;
+  // v4.2.0 高當沖/隔日沖籌碼防雷標記
+  dayTradingRatio?: number | null;
+  isHighDayTrading?: boolean;
+  dayTradingWarning?: string;
 }
 
 export interface HotSectorItem {
@@ -331,6 +340,10 @@ export interface TurnaroundStockItem {
   foreignNet5d?: number;
   instNet5d?: number;
   trustNet10d?: number;
+  // v4.2.0 高當沖/隔日沖籌碼防雷標記
+  dayTradingRatio?: number | null;
+  isHighDayTrading?: boolean;
+  dayTradingWarning?: string;
 }
 
 export interface TurnaroundScreenerResponse {
@@ -464,6 +477,7 @@ export function calculateBuyRatingScore(params: {
   volumeRatio?: number;
   isGoldenBreakout?: boolean;
   isEarlyRebound?: boolean;
+  isHighDayTrading?: boolean;
 }): BuyRatingResult {
   const isTurnaround = params.strategyType === 'turnaround';
   const isLeftProbe = params.turnaroundTier === 'LEFT_PROBE';
@@ -650,6 +664,11 @@ export function calculateBuyRatingScore(params: {
     } else {
       safetyScore = 0;
     }
+  }
+
+  // v4.2.0 高當沖/隔日沖籌碼凌亂懲罰：安全分直接扣 8 分（下限 0 分）
+  if (params.isHighDayTrading) {
+    safetyScore = Math.max(0, safetyScore - 8);
   }
 
   // -------------------------------------------------------------
@@ -960,6 +979,7 @@ export async function scanAllMarketTrustBuys(marketRegime?: MarketRegime): Promi
     calculateRSI14,
     calculateADX14,
     calculateBeta1Y,
+    fetchStockDayTradingRatio,
   } = getDeps();
 
   const marketStatus = getTaipeiMarketStatus();
@@ -1159,6 +1179,17 @@ export async function scanAllMarketTrustBuys(marketRegime?: MarketRegime): Promi
         trustNetLots: c.day2TrustLots,
       });
 
+      const settledVolLots =
+        hasToday && isIntraday && histVolumes.length >= 2
+          ? histVolumes[histVolumes.length - 2]
+          : histVolumes[histVolumes.length - 1] || curVolumeLots;
+      const dtInfo = await fetchStockDayTradingRatio(c.code, settledVolLots);
+      const dayTradingRatio = dtInfo.dayTradingRatio;
+      const isHighDayTrading = dayTradingRatio !== null && dayTradingRatio >= 55;
+      const dayTradingWarning = isHighDayTrading
+        ? `⚠️ 高當沖/隔日沖籌碼凌亂（當沖率 ${dayTradingRatio!.toFixed(1)}%）`
+        : undefined;
+
       const buyRating = calculateBuyRatingScore({
         strategyType: 'momentum',
         curPrice: curClose,
@@ -1183,6 +1214,7 @@ export async function scanAllMarketTrustBuys(marketRegime?: MarketRegime): Promi
         volumeRatio: volRatioVal,
         isGoldenBreakout,
         isEarlyRebound: entryInfo.entryTactic === 'EARLY_REBOUND',
+        isHighDayTrading,
       });
 
       const riskRewardRatio = 2.0;
@@ -1254,6 +1286,9 @@ export async function scanAllMarketTrustBuys(marketRegime?: MarketRegime): Promi
         minusDI,
         beta1Y,
         isGoldenBreakout,
+        dayTradingRatio,
+        isHighDayTrading,
+        dayTradingWarning,
       };
 
       results.push(item);
@@ -1748,8 +1783,25 @@ export function classifyTurnaroundTier(params: {
 
   const hasInstSupport = foreignNet5d > 0 || trustNet5d > 0;
   const coreFundamentalsPass = isLowBase && isProfitable && isRevGrowing && isLiquidityPass && isAtrPass;
+  const bias20ma = ma20 > 0 ? Number((((curPrice - ma20) / ma20) * 100).toFixed(2)) : 0;
 
   if (coreFundamentalsPass && curPrice >= ma20 && isMa20FlatOrRising5d) {
+    // v4.2.0 乖離過熱防呆鐵律：凡 20MA 正乖離 > 10.0%，嚴禁標示為 RIGHT_BUY，強制降級為 WATCH_POOL
+    if (bias20ma > 10.0) {
+      const cands = [ma20 * 0.97, curPrice * 0.92].filter((v) => v > 0 && v < curPrice);
+      const hardStop = cands.length > 0 ? Number(Math.max(...cands).toFixed(1)) : Number((curPrice * 0.92).toFixed(1));
+      return {
+        turnaroundTier: 'WATCH_POOL',
+        turnaroundTierLabel: '⚠️ 正乖離過大・嚴禁追高 (觀察池)',
+        holdingPeriodLabel: '⏳ 正乖離過大・待回測 5MA/10MA',
+        trailingStopLabel: '正乖離過大，嚴禁追高，待回測 5MA/10MA',
+        trailingStopPrice: hardStop,
+        positionSizingHint: '嚴禁追高，待拉回',
+        isTurnaroundMatched: false,
+        isSafeBottom: true,
+      };
+    }
+
     // 第一級：🟢 右側正式買點
     const cands = [ma20 * 0.97, curPrice * 0.92].filter((v) => v > 0 && v < curPrice);
     const hardStop = cands.length > 0 ? Number(Math.max(...cands).toFixed(1)) : Number((curPrice * 0.92).toFixed(1));
@@ -1862,6 +1914,18 @@ export function calculateTurnaroundEntryTactic(params: {
     };
   }
 
+  // v4.2.0 WATCH_POOL 若是因為 20MA 正乖離過熱 (>10%) 遭強制降級，顯示拉回守候戰術而非破線接刀
+  if (params.turnaroundTier === 'WATCH_POOL' && params.bias20ma > 10.0) {
+    return {
+      entryTactic: 'WAIT_PULLBACK',
+      entryTacticLabel: '⚠️ 正乖離過大・嚴禁追高',
+      suggestedEntryPrice: Number(params.ma5.toFixed(1)),
+      entryActionNote: `⚠️ 目前 20MA 正乖離達 +${params.bias20ma.toFixed(1)}%（>10%），正乖離過大，嚴禁追高，待回測 5MA ($${params.ma5.toFixed(1)}) / 10MA ($${params.ma10.toFixed(1)}) 再評估分批進場。`,
+      stopLossPrice: params.trailingStopPrice,
+      targetPrice: baseTactic.targetPrice,
+    };
+  }
+
   // WATCH_POOL：破線未止跌，統一顯示觀望嚴禁接刀
   return {
     entryTactic: 'BEARISH_BROKEN',
@@ -1885,6 +1949,7 @@ export async function scanTurnaroundFallback(todayTaipeiDate: string, isIntraday
     calculateADX14,
     calculateBeta1Y,
     getStockIndustryTheme,
+    fetchStockDayTradingRatio,
   } = getDeps();
 
   console.log('[Turnaround Scanner] 啟動海外機房備援快篩 (Yahoo 1Y K線並行過濾 + FinMind 個股真實營收/財報)...');
@@ -2142,6 +2207,18 @@ export async function scanTurnaroundFallback(todayTaipeiDate: string, isIntraday
         revenueYoY,
       });
 
+      const latestVol = item.klines.volumes[item.klines.volumes.length - 1] || item.volumeAvg5d;
+      const settledVolLots =
+        isIntraday && item.klines.volumes.length >= 2
+          ? item.klines.volumes[item.klines.volumes.length - 2]
+          : latestVol;
+      const dtInfo = await fetchStockDayTradingRatio(item.code, settledVolLots);
+      const dayTradingRatio = dtInfo.dayTradingRatio;
+      const isHighDayTrading = dayTradingRatio !== null && dayTradingRatio >= 55;
+      const dayTradingWarning = isHighDayTrading
+        ? `⚠️ 高當沖/隔日沖籌碼凌亂（當沖率 ${dayTradingRatio!.toFixed(1)}%）`
+        : undefined;
+
       const buyRating = calculateBuyRatingScore({
         strategyType: 'turnaround',
         turnaroundTier: tierInfo.turnaroundTier,
@@ -2164,6 +2241,7 @@ export async function scanTurnaroundFallback(todayTaipeiDate: string, isIntraday
         volumeRatio: 1.0,
         isGoldenBreakout,
         isEarlyRebound: tierInfo.turnaroundTier !== 'WATCH_POOL' && tactic.entryTactic === 'EARLY_REBOUND',
+        isHighDayTrading,
       });
 
       const stopLossPrice = tactic.stopLossPrice;
@@ -2188,9 +2266,10 @@ export async function scanTurnaroundFallback(todayTaipeiDate: string, isIntraday
           ? `🟢 右側正式買點 [${tierInfo.holdingPeriodLabel}]：位階 ${item.positionPct}%、單月營收 +${revenueYoY}%${cumStr}、站穩 20MA 翻揚，嚴守 ${tierInfo.trailingStopLabel}`
           : tierInfo.turnaroundTier === 'LEFT_PROBE'
           ? `🟡 左側試單點 [${tierInfo.positionSizingHint} / ${tierInfo.holdingPeriodLabel}]：雖處 20MA 下方，但今日已止跌且法人近5日逆勢承接 (外資 ${inst5d.foreignNet5d >= 0 ? '+' : ''}${inst5d.foreignNet5d} / 投信 ${inst5d.trustNet5d >= 0 ? '+' : ''}${inst5d.trustNet5d}張)，嚴守 ${tierInfo.trailingStopLabel}`
+          : bias20ma > 10.0
+          ? `⚠️ 基本面觀察池（正乖離 +${bias20ma.toFixed(1)}%）：正乖離過大，嚴禁追高，待回測 5MA ($${ma5.toFixed(1)}) / 10MA ($${ma10.toFixed(1)}) 再評估`
           : `⏳ 基本面觀察池：位階 ${item.positionPct}%、單月營收 +${revenueYoY}%${cumStr}，尚未止跌，嚴禁接刀，等待止跌或站上 20MA 再進場`;
 
-      const latestVol = item.klines.volumes[item.klines.volumes.length - 1] || item.volumeAvg5d;
       const fallbackVolRatio = item.volumeAvg5d > 0 ? Number((latestVol / item.volumeAvg5d).toFixed(2)) : 1.0;
 
       return {
@@ -2260,6 +2339,9 @@ export async function scanTurnaroundFallback(todayTaipeiDate: string, isIntraday
         minusDI,
         beta1Y,
         isGoldenBreakout,
+        dayTradingRatio,
+        isHighDayTrading,
+        dayTradingWarning,
       };
     })
   );
@@ -2311,6 +2393,7 @@ export async function scanTurnaroundStocks(): Promise<TurnaroundStockItem[]> {
     calculateADX14,
     calculateBeta1Y,
     getStockIndustryTheme,
+    fetchStockDayTradingRatio,
   } = getDeps();
 
   const marketStatus = getTaipeiMarketStatus();
@@ -2542,6 +2625,17 @@ export async function scanTurnaroundStocks(): Promise<TurnaroundStockItem[]> {
         revenueYoY: cached.revenueYoY,
       });
 
+      const settledVolLots =
+        hasToday && isIntraday && histVolumes.length >= 2
+          ? histVolumes[histVolumes.length - 2]
+          : histVolumes[histVolumes.length - 1] || curVolumeLots;
+      const dtInfo = await fetchStockDayTradingRatio(item.code, settledVolLots);
+      const dayTradingRatio = dtInfo.dayTradingRatio;
+      const isHighDayTrading = dayTradingRatio !== null && dayTradingRatio >= 55;
+      const dayTradingWarning = isHighDayTrading
+        ? `⚠️ 高當沖/隔日沖籌碼凌亂（當沖率 ${dayTradingRatio!.toFixed(1)}%）`
+        : undefined;
+
       const buyRating = calculateBuyRatingScore({
         strategyType: 'turnaround',
         turnaroundTier: tierInfo.turnaroundTier,
@@ -2564,6 +2658,7 @@ export async function scanTurnaroundStocks(): Promise<TurnaroundStockItem[]> {
         volumeRatio,
         isGoldenBreakout,
         isEarlyRebound: tierInfo.turnaroundTier !== 'WATCH_POOL' && tactic.entryTactic === 'EARLY_REBOUND',
+        isHighDayTrading,
       });
 
       const { industryTheme, isPriorityWhiteList } = getStockIndustryTheme(item.code, item.name);
@@ -2589,6 +2684,8 @@ export async function scanTurnaroundStocks(): Promise<TurnaroundStockItem[]> {
         actionNote = `🟢 右側正式買點 [${tierInfo.holdingPeriodLabel}]：位階 ${positionPct}%、單月營收 +${cached.revenueYoY}%${cumStr}、站穩 20MA(${ma20}元) 翻揚，嚴守 ${tierInfo.trailingStopLabel} [ATR% ${atrPct}%]`;
       } else if (tierInfo.turnaroundTier === 'LEFT_PROBE') {
         actionNote = `🟡 左側試單點 [${tierInfo.positionSizingHint} / ${tierInfo.holdingPeriodLabel}]：雖處 20MA 下方，但今日已止跌且法人近5日逆勢承接 (外資 ${inst5d.foreignNet5d >= 0 ? '+' : ''}${inst5d.foreignNet5d} / 投信 ${inst5d.trustNet5d >= 0 ? '+' : ''}${inst5d.trustNet5d}張)，嚴守 ${tierInfo.trailingStopLabel} [ATR% ${atrPct}%]`;
+      } else if (bias20ma > 10.0) {
+        actionNote = `⚠️ 基本面觀察池（20MA 正乖離 +${bias20ma.toFixed(1)}%）：正乖離過大，嚴禁追高，待回測 5MA ($${ma5.toFixed(1)}) / 10MA ($${ma10.toFixed(1)}) 再評估 [ATR% ${atrPct}%]`;
       } else {
         actionNote = `⏳ 基本面觀察池：位階 ${positionPct}%、單月營收 +${cached.revenueYoY}%${cumStr}，尚未止跌，嚴禁接刀，等待止跌或站上 20MA 再進場 [ATR% ${atrPct}%]`;
       }
@@ -2669,6 +2766,9 @@ export async function scanTurnaroundStocks(): Promise<TurnaroundStockItem[]> {
         minusDI,
         beta1Y,
         isGoldenBreakout,
+        dayTradingRatio,
+        isHighDayTrading,
+        dayTradingWarning,
       };
 
       results.push(turnaroundItem);

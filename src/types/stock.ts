@@ -141,6 +141,10 @@ export interface ScreenerStockItem {
   isForeignLocked?: boolean;
   chipSourceTag?: 'JOINT_LOCKED' | 'TRUST_ADOPTED' | 'FOREIGN_LOCKED';
   isHotSector?: boolean;
+  // v4.2.0 高當沖/隔日沖籌碼防雷標記
+  dayTradingRatio?: number | null;
+  isHighDayTrading?: boolean;
+  dayTradingWarning?: string;
 }
 
 export interface HotSectorItem {
@@ -253,6 +257,10 @@ export interface TurnaroundStockItem {
   cumulativeRevenueYoY?: number | null;
   trustNet5d?: number;
   foreignNet5d?: number;
+  // v4.2.0 高當沖/隔日沖籌碼防雷標記
+  dayTradingRatio?: number | null;
+  isHighDayTrading?: boolean;
+  dayTradingWarning?: string;
 }
 
 export interface TurnaroundScreenerResponse {
@@ -431,6 +439,9 @@ export interface BrokerTradingSummary {
   sentimentLabel: string;
   analysis: string;
   updatedAt: string;
+  netTop5Lots?: number;
+  netTop5Amount?: number;
+  shortTermBrokersSelling?: string[];
 }
 
 export interface StockDetailResponse {
@@ -455,6 +466,9 @@ export interface StockDetailResponse {
   prices?: any[];
   chips?: any[];
   brokerTrading?: BrokerTradingSummary | null;
+  dayTradingRatio?: number | null;
+  isHighDayTrading?: boolean;
+  dayTradingWarning?: string;
 }
 
 export interface NotificationItem {

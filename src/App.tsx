@@ -602,7 +602,7 @@ export default function App() {
   // 備份匯出 (JSON 下載)
   const handleExportBackup = useCallback(() => {
     const backupData = {
-      version: '4.1.0',
+      version: '4.2.0',
       exportedAt: new Date().toISOString(),
       initialCapital,
       portfolio,
@@ -1873,6 +1873,16 @@ export default function App() {
           {/* Block 2: Buy Rating Badge Full Row */}
           <div className="mt-3 w-full space-y-1.5">
             {renderBuyRatingBadge(stock.buyRatingScore, stock.buyRatingStars, stock.buyRatingBreakdown)}
+            {stock.isHighDayTrading && (
+              <div className="flex items-center gap-2">
+                <span className="px-2.5 py-1 rounded-xl bg-gradient-to-r from-orange-500/25 to-rose-500/20 border border-orange-500/60 text-orange-300 text-xs font-black flex items-center gap-1.5 shadow-sm">
+                  <span>
+                    {stock.dayTradingWarning ||
+                      `⚠️ 高當沖/隔日沖籌碼凌亂${stock.dayTradingRatio != null ? `（當沖率 ${stock.dayTradingRatio.toFixed(1)}%）` : ''}`}
+                  </span>
+                </span>
+              </div>
+            )}
             {stock.isGoldenBreakout && (
               <div className="flex items-center gap-2">
                 <span className="px-2.5 py-1 rounded-xl bg-gradient-to-r from-amber-500/20 to-rose-500/20 border border-amber-500/40 text-amber-300 text-xs font-black flex items-center gap-1.5 shadow-sm">
@@ -3306,6 +3316,16 @@ export default function App() {
                             {/* Block 2: Buy Rating Badge Full Row */}
                             <div className="mt-3 w-full space-y-1.5">
                               {renderBuyRatingBadge(stock.buyRatingScore, stock.buyRatingStars, stock.buyRatingBreakdown)}
+                              {stock.isHighDayTrading && (
+                                <div className="flex items-center gap-2">
+                                  <span className="px-2.5 py-1 rounded-xl bg-gradient-to-r from-orange-500/25 to-rose-500/20 border border-orange-500/60 text-orange-300 text-xs font-black flex items-center gap-1.5 shadow-sm">
+                                    <span>
+                                      {stock.dayTradingWarning ||
+                                        `⚠️ 高當沖/隔日沖籌碼凌亂${stock.dayTradingRatio != null ? `（當沖率 ${stock.dayTradingRatio.toFixed(1)}%）` : ''}`}
+                                    </span>
+                                  </span>
+                                </div>
+                              )}
                               {stock.isGoldenBreakout && (
                                 <div className="flex items-center gap-2">
                                   <span className="px-2.5 py-1 rounded-xl bg-gradient-to-r from-amber-500/20 to-rose-500/20 border border-amber-500/40 text-amber-300 text-xs font-black flex items-center gap-1.5 shadow-sm">

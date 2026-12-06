@@ -104,26 +104,34 @@ export function getActiveNotificationChannel(): NotificationChannel {
 }
 
 function splitTelegramChunks(text: string, maxChunkLen = 3900): string[] {
-  if (text.length <= maxChunkLen) {
-    return [text];
+  const chunks: string[] = [];
+  let remaining = text.trim();
+  const maxChunks = 6;
+
+  while (remaining.length > maxChunkLen && chunks.length < maxChunks - 1) {
+    // 優先在 3,900 字以內的最後一個換行符號切分，避免截斷句子或單行數據
+    let splitIdx = remaining.lastIndexOf('\n', maxChunkLen);
+    if (splitIdx < Math.floor(maxChunkLen * 0.4)) {
+      splitIdx = maxChunkLen;
+    }
+    const piece = remaining.slice(0, splitIdx).trim();
+    if (piece) chunks.push(piece);
+    remaining = remaining.slice(splitIdx).trim();
   }
-  // 超過 3,900 字自動依換行切為兩段（符合 Telegram 單則 4,096 字上限）
-  let splitIdx = text.lastIndexOf('\n', maxChunkLen);
-  if (splitIdx < Math.floor(maxChunkLen * 0.5)) {
-    splitIdx = maxChunkLen;
-  }
-  const part1 = text.slice(0, splitIdx).trim();
-  let part2 = text.slice(splitIdx).trim();
-  if (part2.length > maxChunkLen) {
+
+  if (remaining.length > maxChunkLen) {
     const suffix = `\n\n...(內容過長已截斷，完整戰報請至網頁查看：${SITE_PUBLIC_URL})`;
-    part2 = part2.slice(0, maxChunkLen - suffix.length) + suffix;
+    remaining = remaining.slice(0, maxChunkLen - suffix.length) + suffix;
   }
-  return part2 ? [part1, part2] : [part1];
+  if (remaining) {
+    chunks.push(remaining);
+  }
+  return chunks;
 }
 
 /**
  * 共用主動推播函式（保留 sendLinePushMessage 名稱相容既有呼叫端，另匯出 sendNotificationMessage 別名）
- * 1) 優先使用 Telegram Bot API（完全免費無則數上限；設定 TELEGRAM_BOT_TOKEN & TELEGRAM_CHAT_ID 時即啟用，不消耗 LINE 額度）
+ * 1) 優先使用 Telegram Bot API（完全免費無則數上限；嚴禁帶 parse_mode 避免特殊符號導致 400 can't parse entities 靜默丟包）
  * 2) 若未設定 Telegram 變數，自動退回 LINE Messaging API
  * 3) 若兩者皆未設定，靜默回傳 false 不報錯
  */
@@ -133,13 +141,14 @@ export async function sendLinePushMessage(text: string): Promise<boolean> {
     return false;
   }
 
-  // 1. 優先使用 Telegram Bot API
+  // 1. 優先使用 Telegram Bot API（純文字發送，嚴禁傳遞 parse_mode）
   const tgToken = (process.env.TELEGRAM_BOT_TOKEN || '').trim();
   const tgChatId = (process.env.TELEGRAM_CHAT_ID || '').trim();
   if (tgToken && tgChatId) {
     const chunks = splitTelegramChunks(rawText, 3900);
     try {
-      for (const chunk of chunks) {
+      for (let i = 0; i < chunks.length; i++) {
+        const chunk = chunks[i];
         const res = await fetch(`https://api.telegram.org/bot${tgToken}/sendMessage`, {
           method: 'POST',
           headers: {
@@ -154,13 +163,15 @@ export async function sendLinePushMessage(text: string): Promise<boolean> {
 
         if (!res.ok) {
           const errBody = await res.text().catch(() => '');
-          console.warn(`[Telegram Push] API returned ${res.status}: ${errBody.slice(0, 200)}`);
+          console.error(
+            `[Telegram Push Error] HTTP ${res.status} (chunk ${i + 1}/${chunks.length}, len=${chunk.length}): ${errBody}`
+          );
           return false;
         }
       }
       return true;
     } catch (err: any) {
-      console.warn('[Telegram Push] Failed to send message:', err?.message || err);
+      console.error('[Telegram Push Error] Network/Request exception:', err?.message || err);
       return false;
     }
   }

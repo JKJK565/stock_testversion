@@ -180,6 +180,29 @@ export function StockDetailModal({
   const brokerSummary = data?.brokerTrading;
   const isUp = (data?.change ?? 0) >= 0;
 
+  // v4.2.0 前 5 大成交量券商合計淨賣超防呆：嚴禁顯示「主力大戶積極佈局買超」
+  const top5NetAmount =
+    brokerSummary?.netTop5Amount !== undefined
+      ? brokerSummary.netTop5Amount
+      : brokerSummary?.topBrokersByVolume?.reduce((sum, b) => sum + (b.netAmount || 0), 0) ?? 0;
+  const isTop5NetSellConflict =
+    top5NetAmount < 0 && Boolean(brokerSummary?.sentimentLabel?.includes('積極佈局買超'));
+  const effectiveSentimentLabel = isTop5NetSellConflict
+    ? '⚠️ 籌碼分歧（短線大戶／外資調節）'
+    : brokerSummary?.sentimentLabel;
+  const effectiveSentiment = isTop5NetSellConflict ? 'NEUTRAL' : brokerSummary?.sentiment;
+
+  const isHighDayTrading = Boolean(
+    data?.isHighDayTrading ||
+      (data?.dayTradingRatio !== null && data?.dayTradingRatio !== undefined && data.dayTradingRatio >= 55) ||
+      (brokerSummary?.shortTermBrokersSelling && brokerSummary.shortTermBrokersSelling.length > 0)
+  );
+  const highDayTradingText =
+    data?.dayTradingWarning ||
+    (data?.dayTradingRatio !== null && data?.dayTradingRatio !== undefined
+      ? `⚠️ 高當沖/隔日沖籌碼凌亂（當沖率 ${data.dayTradingRatio.toFixed(1)}%）`
+      : '⚠️ 高當沖/隔日沖籌碼凌亂（短線券商大賣調節）');
+
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-5 bg-black/80 backdrop-blur-md overflow-y-auto animate-fadeIn">
       <div
@@ -213,6 +236,12 @@ export function StockDetailModal({
                   >
                     <Sparkles className="w-3 h-3 text-amber-400" />
                     <span>{data.industryTheme}</span>
+                  </span>
+                )}
+
+                {isHighDayTrading && (
+                  <span className="text-xs px-2.5 py-0.5 rounded-full font-bold bg-orange-500/20 border border-orange-500/50 text-orange-300 shadow-sm">
+                    {highDayTradingText}
                   </span>
                 )}
               </div>
@@ -422,20 +451,34 @@ export function StockDetailModal({
                     </div>
                   </div>
 
-                  {brokerSummary?.sentimentLabel && (
+                  {effectiveSentimentLabel && (
                     <div
                       className={`px-3 py-1.5 rounded-xl border text-xs font-bold self-start sm:self-auto flex items-center gap-1.5 shadow-sm ${
-                        brokerSummary.sentiment === 'BULLISH'
+                        effectiveSentiment === 'BULLISH'
                           ? 'bg-rose-500/20 border-rose-500/50 text-rose-300'
-                          : brokerSummary.sentiment === 'BEARISH'
+                          : effectiveSentiment === 'BEARISH'
                           ? 'bg-emerald-500/20 border-emerald-500/50 text-emerald-300'
+                          : effectiveSentimentLabel.includes('籌碼分歧')
+                          ? 'bg-amber-500/20 border-amber-500/50 text-amber-300'
                           : 'bg-slate-800 border-slate-700 text-slate-300'
                       }`}
                     >
-                      <span>{brokerSummary.sentimentLabel}</span>
+                      <span>{effectiveSentimentLabel}</span>
                     </div>
                   )}
                 </div>
+
+                {isHighDayTrading && (
+                  <div className="mt-4 p-3.5 rounded-2xl bg-gradient-to-r from-orange-950/60 to-rose-950/50 border border-orange-500/50 text-xs text-orange-200 flex items-start gap-2.5 shadow-sm">
+                    <AlertTriangle className="w-4 h-4 text-orange-400 flex-shrink-0 mt-0.5" />
+                    <div className="space-y-0.5">
+                      <span className="font-black text-orange-300">{highDayTradingText}</span>
+                      <p className="text-[11px] text-orange-200/90 leading-relaxed">
+                        短線當沖／隔日沖資金占比偏高，盤中震盪洗盤與尾盤倒貨風險顯著上升，切勿盤中追價，建議嚴控倉位並以收盤站穩關鍵支撐再行評估。
+                      </p>
+                    </div>
+                  </div>
+                )}
 
                 {brokerSummary ? (
                   <div className="mt-4 space-y-4">
