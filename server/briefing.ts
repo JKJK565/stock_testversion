@@ -673,15 +673,15 @@ ${industryNewsStr}
     `  * 📅【美國總經與利率焦點】關注本週即將公布之美國通膨與就業數據（美東盤前／台灣時間晚間公布），牽動美元與費半走勢。\n` +
     `  * 📅【權值與產業法說】追蹤 AI 伺服器、先進封裝與記憶體族群最新營收與法說展望。`;
 
-  // Candidate models: Stable production Gemini models in priority order (v4.5.0)
+  // Candidate models: Active Gemini models in priority order
   const candidateModels = [
-    'gemini-2.5-flash',
-    'gemini-2.5-pro',
-    'gemini-2.0-flash',
+    'gemini-3.8-flash',
+    'gemini-3.5-flash-lite',
+    'gemini-flash-latest',
   ];
 
   let generatedMarkdown = '';
-  let usedModel = 'gemini-2.5-flash';
+  let usedModel = 'gemini-3.8-flash';
   const geminiErrors: string[] = [];
 
   let ai: any = null;
@@ -1437,13 +1437,12 @@ ${stockLines}
 - 針對 🔴 建議出場 標的給出開盤執行紀律；針對 🟡 減碼觀察 標的給出減碼或反彈調節價位；針對 🟢 續抱發酵 標的給出移動停利上移守則。`;
 
   const candidateModels = [
-    'gemini-2.5-pro',
-    'gemini-2.5-flash',
+    'gemini-3.8-flash',
+    'gemini-3.5-flash-lite',
     'gemini-flash-latest',
-    'gemini-3.1-flash-lite',
   ];
   let generatedMarkdown = '';
-  let usedModel = 'gemini-2.5-pro';
+  let usedModel = 'gemini-3.8-flash';
 
   const ai = await getAiClient();
 
