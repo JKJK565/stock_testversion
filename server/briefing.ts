@@ -7,6 +7,7 @@ import {
   watchlistBriefingDiskCache,
   saveWatchlistBriefingDiskCache,
   type WatchlistStockDiagnostic,
+  type WatchRadarItem,
 } from './storage';
 import {
   getMarketOverview,
@@ -128,6 +129,46 @@ export interface WatchlistBriefingResponse {
   isPast2130?: boolean;
   message?: string;
   source?: string;
+}
+
+export interface EveningMarketChipsSummary {
+  taiexPrice: number;
+  taiexChange: number;
+  taiexChangePercent: number;
+  volumeRatio5d: number | null;
+  totalNetTwdBillion: number;
+  foreignNetTwdBillion: number;
+  trustNetTwdBillion: number;
+  dealerNetTwdBillion: number;
+  foreignFuturesNetOI: number | null;
+  foreignFuturesDailyChange: number | null;
+  foreignFuturesDate?: string;
+  marginTotalBillion: number;
+  marginTotalLots: number;
+  marginChangeBillion: number;
+  marginMaintenanceRatio: number | null;
+  isMarketNotStabilized: boolean;
+  isBearMarketBrake: boolean;
+}
+
+export interface EveningTomorrowWatchItem {
+  symbol: string;
+  name: string;
+  source: 'WATCH_RADAR' | 'MOMENTUM' | 'TURNAROUND';
+  tag: string;
+  price?: number;
+  targetEntryPrice?: number;
+  stopLossPrice?: number;
+  score?: number;
+  note?: string;
+}
+
+export interface EveningBriefingContext {
+  dateStr: string;
+  marketSummary: EveningMarketChipsSummary;
+  tomorrowWatchTop3: EveningTomorrowWatchItem[];
+  portfolioSymbols: string[];
+  diagnostics: Record<string, WatchlistStockDiagnostic>;
 }
 
 // Daily Persistent Morning Briefing Cache
@@ -1365,7 +1406,7 @@ export async function getWatchlistStockDiagnostics(
 }
 
 /**
- * 升級三：自選持股每日 21:30 量化健檢戰報 (Gemini 2.5 Pro 旗艦推理 + 三色續抱燈號)
+ * 升級三：自選持股每日 20:30 量化健檢戰報 (三色續抱燈號)
  */
 export async function generateWatchlistBriefing(
   symbols: string[],
@@ -1411,14 +1452,14 @@ export async function generateWatchlistBriefing(
     })
     .join('\n\n');
 
-  const prompt = `你是一位頂尖的資深台股量化操盤手與風險控制官。請針對使用者目前持有的【${symbols.length} 檔自選持股】，結合今日最新收盤價、持有交易天數、未實現損益%、5MA/10MA/20MA 狀態、近 5 日外資與投信累計買賣超、融資消長、最新營收 YoY% 與近 7 日財經新聞負面關鍵字掃描結果，撰寫今日 21:30 結算之【每日持股續抱診斷戰報】。嚴禁憑空捏造任何數據或篡改既定處置燈號！
+  const prompt = `你是一位頂尖的資深台股量化操盤手與風險控制官。請針對使用者目前持有的【${symbols.length} 檔自選持股】，結合今日最新收盤價、持有交易天數、未實現損益%、5MA/10MA/20MA 狀態、近 5 日外資與投信累計買賣超、融資消長、最新營收 YoY% 與近 7 日財經新聞負面關鍵字掃描結果，撰寫今日 20:30 結算之【每日持股續抱診斷戰報】。嚴禁憑空捏造任何數據或篡改既定處置燈號！
 
-【自選持股 21:30 全方位量化體檢數據】：
+【自選持股 20:30 全方位量化體檢數據】：
 ${stockLines}
 
 請嚴格依照以下 4 大板塊輸出繁體中文 Markdown 戰報，並在報告中清楚標註每檔股票的處置燈號（🟢 續抱發酵 / 🟡 減碼觀察 / 🔴 建議出場）：
 
-# 📊 自選持股每日 21:30 量化診斷戰報
+# 📊 自選持股每日 20:30 量化診斷戰報
 
 ---
 
@@ -1475,7 +1516,7 @@ ${stockLines}
       })
       .join('\n');
 
-    generatedMarkdown = `# 📊 自選持股每日 21:30 量化診斷戰報\n\n---\n\n### A. 持股續抱診斷總覽（三色燈號總結）\n目前追蹤共 **${symbols.length}** 檔持股：🟢 續抱發酵 **${greenCount}** 檔｜🟡 減碼觀察 **${yellowCount}** 檔｜🔴 建議出場 **${redCount}** 檔。\n\n### B. 個股處置燈號與持有週期評估\n${detailBullets}\n\n### C. 明日開盤執行紀律 SOP\n- 🔴 建議出場：開盤嚴守紀律停損或了結，嚴禁凹單。\n- 🟡 減碼觀察：反彈未站回關鍵均線前先行縮減部位或縮短持有週期。\n- 🟢 續抱發酵：依 5MA / 10MA / 20MA 移動防守線續抱讓獲利奔跑。`;
+    generatedMarkdown = `# 📊 自選持股每日 20:30 量化診斷戰報\n\n---\n\n### A. 持股續抱診斷總覽（三色燈號總結）\n目前追蹤共 **${symbols.length}** 檔持股：🟢 續抱發酵 **${greenCount}** 檔｜🟡 減碼觀察 **${yellowCount}** 檔｜🔴 建議出場 **${redCount}** 檔。\n\n### B. 個股處置燈號與持有週期評估\n${detailBullets}\n\n### C. 明日開盤執行紀律 SOP\n- 🔴 建議出場：開盤嚴守紀律停損或了結，嚴禁凹單。\n- 🟡 減碼觀察：反彈未站回關鍵均線前先行縮減部位或縮短持有週期。\n- 🟢 續抱發酵：依 5MA / 10MA / 20MA 移動防守線續抱讓獲利奔跑。`;
   }
 
   watchlistBriefingDiskCache[sortedKey] = {
@@ -1492,5 +1533,219 @@ ${stockLines}
     markdown: generatedMarkdown,
     model: usedModel,
     date: todayTaipeiDate,
+  };
+}
+
+/**
+ * v4.7.0：彙整「20:30 台股盤後覆盤與明日預備晚報」三大模組所需即時資料
+ * 1. 今日台股盤後籌碼總結（加權收盤/量能比、三大法人現貨、外資台指期未平倉、融資餘額與維持率）
+ * 2. 明日預備關注名單 Top 3（優先取使用者積極觀察清單，不足 3 檔時由今日高分強勢動能或低基期 RIGHT_BUY 補齊）
+ * 3. 庫存持股三色燈號診斷（支援空手 0 檔正常產出晚報，不中斷推播）
+ */
+export async function collectEveningReviewContext(params: {
+  portfolio: any[];
+  watchRadarList: WatchRadarItem[];
+  fetchMomentumStocks?: () => Promise<any[]>;
+  fetchTurnaroundStocks?: () => Promise<any[]>;
+}): Promise<EveningBriefingContext> {
+  const { getTaipeiDateString, getLatestSettledTradingDate, getStockName } = getDeps();
+  const todayTaipeiDate = getTaipeiDateString();
+  const settledDate = getLatestSettledTradingDate();
+
+  const rawSymbols = Array.isArray(params.portfolio) ? params.portfolio.map((p) => p?.symbol) : [];
+  const portfolioSymbols = Array.from(new Set(rawSymbols))
+    .map((s) => String(s || '').trim())
+    .filter((s) => /^[1-9][0-9]{3}$/.test(s));
+
+  const radarList = Array.isArray(params.watchRadarList) ? params.watchRadarList : [];
+  const needScreenerSupplement = radarList.length < 3;
+
+  const withSafeTimeout = <T>(p: Promise<T>, ms: number, fallback: T, label: string): Promise<T> =>
+    Promise.race([
+      p.catch((err: any) => {
+        console.warn(`[EveningReview] ${label} failed:`, err?.message || err);
+        return fallback;
+      }),
+      new Promise<T>((resolve) =>
+        setTimeout(() => {
+          console.warn(`[EveningReview] ${label} timed out after ${ms}ms`);
+          resolve(fallback);
+        }, ms)
+      ),
+    ]);
+
+  const [market, inst, marginData, foreignFuturesOI, levels, diagnostics, momentumList, turnaroundList] =
+    await Promise.all([
+      withSafeTimeout(
+        getMarketOverview(),
+        12000,
+        {
+          taiex: { price: 0, change: 0, changePercent: 0 },
+          marketRegime: undefined,
+        } as any,
+        'getMarketOverview'
+      ),
+      withSafeTimeout(
+        fetchTWSEInstitutionalSummary(),
+        10000,
+        {
+          date: todayTaipeiDate,
+          foreignNetTwdBillion: 0,
+          trustNetTwdBillion: 0,
+          dealerNetTwdBillion: 0,
+          totalNetTwdBillion: 0,
+        },
+        'fetchTWSEInstitutionalSummary'
+      ),
+      withSafeTimeout(
+        fetchMarketMarginOverview(settledDate),
+        10000,
+        {
+          marginTotalLots: 0,
+          marginChangeLots: 0,
+          marginTotalBillion: 0,
+          marginChangeBillion: 0,
+          marginMaintenanceRatio: null,
+        },
+        'fetchMarketMarginOverview'
+      ),
+      withSafeTimeout(fetchTaifexForeignNetOI(), 10000, null, 'fetchTaifexForeignNetOI'),
+      withSafeTimeout(fetchTaiexKeyLevels(), 14000, null as any, 'fetchTaiexKeyLevels'),
+      portfolioSymbols.length > 0
+        ? withSafeTimeout(
+            getWatchlistStockDiagnostics(portfolioSymbols, params.portfolio),
+            15000,
+            {} as Record<string, WatchlistStockDiagnostic>,
+            'getWatchlistStockDiagnostics'
+          )
+        : Promise.resolve({} as Record<string, WatchlistStockDiagnostic>),
+      needScreenerSupplement && params.fetchMomentumStocks
+        ? withSafeTimeout(params.fetchMomentumStocks(), 15000, [] as any[], 'fetchMomentumStocks')
+        : Promise.resolve([] as any[]),
+      needScreenerSupplement && params.fetchTurnaroundStocks
+        ? withSafeTimeout(params.fetchTurnaroundStocks(), 15000, [] as any[], 'fetchTurnaroundStocks')
+        : Promise.resolve([] as any[]),
+    ]);
+
+  const taiexPrice =
+    typeof market?.taiex?.price === 'number' && market.taiex.price > 0
+      ? Number(market.taiex.price.toFixed(1))
+      : levels?.latestClose || 0;
+  const taiexChange =
+    typeof market?.taiex?.change === 'number' ? Number(market.taiex.change.toFixed(1)) : 0;
+  const taiexChangePercent =
+    typeof market?.taiex?.changePercent === 'number'
+      ? Number(market.taiex.changePercent.toFixed(2))
+      : levels?.latestChangePct ?? 0;
+
+  const marketSummary: EveningMarketChipsSummary = {
+    taiexPrice,
+    taiexChange,
+    taiexChangePercent,
+    volumeRatio5d: levels?.volumeRatio5d ?? null,
+    totalNetTwdBillion: inst.totalNetTwdBillion ?? 0,
+    foreignNetTwdBillion: inst.foreignNetTwdBillion ?? 0,
+    trustNetTwdBillion: inst.trustNetTwdBillion ?? 0,
+    dealerNetTwdBillion: inst.dealerNetTwdBillion ?? 0,
+    foreignFuturesNetOI: foreignFuturesOI ? foreignFuturesOI.netOI : null,
+    foreignFuturesDailyChange: foreignFuturesOI ? foreignFuturesOI.dailyChange : null,
+    foreignFuturesDate: foreignFuturesOI?.date,
+    marginTotalBillion: marginData.marginTotalBillion ?? 0,
+    marginTotalLots: marginData.marginTotalLots ?? 0,
+    marginChangeBillion: marginData.marginChangeBillion ?? 0,
+    marginMaintenanceRatio: marginData.marginMaintenanceRatio ?? null,
+    isMarketNotStabilized: Boolean(market?.marketRegime?.isMarketNotStabilized),
+    isBearMarketBrake: Boolean(market?.marketRegime?.isBearMarketBrake),
+  };
+
+  // 2. 組裝明日預備關注名單 Top 3：優先使用「積極觀察清單」，不足 3 檔時由高分強勢動能或低基期 RIGHT_BUY 補齊
+  const tomorrowWatchTop3: EveningTomorrowWatchItem[] = [];
+  const seenSymbols = new Set<string>();
+
+  for (const item of radarList) {
+    if (tomorrowWatchTop3.length >= 3) break;
+    const sym = String(item?.symbol || '').trim();
+    if (!/^[1-9][0-9]{3}$/.test(sym) || seenSymbols.has(sym)) continue;
+    seenSymbols.add(sym);
+    tomorrowWatchTop3.push({
+      symbol: sym,
+      name: item.name || getStockName(sym, sym),
+      source: 'WATCH_RADAR',
+      tag: '👁️ 積極觀察',
+      targetEntryPrice: item.targetEntryPrice > 0 ? Number(item.targetEntryPrice.toFixed(1)) : undefined,
+      stopLossPrice: item.stopLossPrice > 0 ? Number(item.stopLossPrice.toFixed(1)) : undefined,
+      note: item.note,
+    });
+  }
+
+  if (tomorrowWatchTop3.length < 3) {
+    const supplementaryCandidates: EveningTomorrowWatchItem[] = [];
+
+    if (Array.isArray(momentumList)) {
+      for (const s of momentumList) {
+        const sym = String(s?.symbol || '').trim();
+        if (!/^[1-9][0-9]{3}$/.test(sym) || seenSymbols.has(sym)) continue;
+        if (!s?.isMatched) continue;
+        const score = typeof s?.buyRatingScore === 'number' ? s.buyRatingScore : 0;
+        supplementaryCandidates.push({
+          symbol: sym,
+          name: s.name || getStockName(sym, sym),
+          source: 'MOMENTUM',
+          tag: '🚀 強勢動能',
+          price: typeof s.price === 'number' ? Number(s.price.toFixed(1)) : undefined,
+          targetEntryPrice:
+            typeof s.suggestedEntryPrice === 'number' && s.suggestedEntryPrice > 0
+              ? Number(s.suggestedEntryPrice.toFixed(1))
+              : undefined,
+          stopLossPrice:
+            typeof s.stopLossPrice === 'number' && s.stopLossPrice > 0
+              ? Number(s.stopLossPrice.toFixed(1))
+              : undefined,
+          score,
+        });
+      }
+    }
+
+    if (Array.isArray(turnaroundList)) {
+      for (const s of turnaroundList) {
+        const sym = String(s?.symbol || '').trim();
+        if (!/^[1-9][0-9]{3}$/.test(sym) || seenSymbols.has(sym)) continue;
+        if (s?.turnaroundTier !== 'RIGHT_BUY') continue;
+        const score = typeof s?.buyRatingScore === 'number' ? s.buyRatingScore : 0;
+        supplementaryCandidates.push({
+          symbol: sym,
+          name: s.name || getStockName(sym, sym),
+          source: 'TURNAROUND',
+          tag: '💎 低基期右側',
+          price: typeof s.price === 'number' ? Number(s.price.toFixed(1)) : undefined,
+          targetEntryPrice:
+            typeof s.suggestedEntryPrice === 'number' && s.suggestedEntryPrice > 0
+              ? Number(s.suggestedEntryPrice.toFixed(1))
+              : undefined,
+          stopLossPrice:
+            typeof s.stopLossPrice === 'number' && s.stopLossPrice > 0
+              ? Number(s.stopLossPrice.toFixed(1))
+              : undefined,
+          score,
+        });
+      }
+    }
+
+    supplementaryCandidates.sort((a, b) => (b.score ?? 0) - (a.score ?? 0));
+
+    for (const cand of supplementaryCandidates) {
+      if (tomorrowWatchTop3.length >= 3) break;
+      if (seenSymbols.has(cand.symbol)) continue;
+      seenSymbols.add(cand.symbol);
+      tomorrowWatchTop3.push(cand);
+    }
+  }
+
+  return {
+    dateStr: todayTaipeiDate,
+    marketSummary,
+    tomorrowWatchTop3,
+    portfolioSymbols,
+    diagnostics,
   };
 }

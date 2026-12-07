@@ -1,5 +1,6 @@
 import 'dotenv/config';
 import { getUserData, type WatchlistStockDiagnostic } from './storage';
+import type { EveningBriefingContext } from './briefing';
 
 // -------------------------------------------------------------------------
 // 依賴注入介面 (避免與 server.ts 產生循環引用)
@@ -293,7 +294,118 @@ export function formatMorningBriefingForLine(dateStr: string, markdown: string):
 }
 
 /**
- * 將晚間 21:30 自選持股診斷濃縮為「名稱 + 損益% + 燈號結論 + 一句原因」LINE 精華推播
+ * v4.7.0：將晚間 20:30 台股盤後覆盤與明日預備晚報濃縮為 3 大模組純文字精華（<= 1,500 字，不帶 parse_mode）
+ * 1️⃣ 今日台股盤後籌碼總結
+ * 2️⃣ 明日預備關注名單（Top 3）
+ * 3️⃣ 庫存持股三色燈號診斷（支援空手 0 檔正常推播）
+ */
+export function formatEveningBriefingForLine(ctx: EveningBriefingContext): string {
+  const { dateStr, marketSummary: m, tomorrowWatchTop3, portfolioSymbols, diagnostics } = ctx;
+
+  const fmtSigned = (v: number, digits = 1): string => {
+    const fixed = Number(v.toFixed(digits));
+    return `${fixed > 0 ? '+' : ''}${fixed}`;
+  };
+
+  // 1️⃣ 今日台股盤後籌碼總結
+  const taiexLine =
+    m.taiexPrice > 0
+      ? `• 加權收盤：${m.taiexPrice.toLocaleString()} 點 (${fmtSigned(m.taiexChange, 1)} / ${fmtSigned(m.taiexChangePercent, 2)}%)｜量能比：${
+          m.volumeRatio5d !== null ? `${m.volumeRatio5d}x (對照5日均量)` : '待更新'
+        }`
+      : `• 加權收盤：暫未取得｜量能比：${m.volumeRatio5d !== null ? `${m.volumeRatio5d}x` : '待更新'}`;
+
+  const instLine = `• 三大法人現貨：合計 ${fmtSigned(m.totalNetTwdBillion, 1)} 億（外資 ${fmtSigned(
+    m.foreignNetTwdBillion,
+    1
+  )} / 投信 ${fmtSigned(m.trustNetTwdBillion, 1)} / 自營 ${fmtSigned(m.dealerNetTwdBillion, 1)}）`;
+
+  const futuresLine =
+    m.foreignFuturesNetOI !== null
+      ? `• 外資台指期未平倉：${m.foreignFuturesNetOI >= 0 ? '+' : ''}${m.foreignFuturesNetOI.toLocaleString()} 口（單日 ${
+          (m.foreignFuturesDailyChange ?? 0) >= 0 ? '+' : ''
+        }${(m.foreignFuturesDailyChange ?? 0).toLocaleString()} 口）`
+      : '• 外資台指期未平倉：暫未取得';
+
+  const marginBalStr =
+    m.marginTotalBillion > 0
+      ? `${m.marginTotalBillion.toLocaleString()} 億`
+      : m.marginTotalLots > 0
+      ? `${m.marginTotalLots.toLocaleString()} 張`
+      : '暫未取得';
+  const maintStr =
+    m.marginMaintenanceRatio !== null ? `｜維持率 ${m.marginMaintenanceRatio}%` : '';
+  const marginLine = `• 全市場融資：${marginBalStr}（單日 ${fmtSigned(m.marginChangeBillion, 2)} 億）${maintStr}`;
+
+  const section1 = `1️⃣【今日台股盤後籌碼總結】\n${taiexLine}\n${instLine}\n${futuresLine}\n${marginLine}`;
+
+  // 2️⃣ 明日預備關注名單（Top 3）
+  const watchHeaderNote = m.isMarketNotStabilized
+    ? '⚠️ 大盤未止跌，以下僅列觀察不追價\n'
+    : m.isBearMarketBrake
+    ? '⚠️ 大盤偏空防守，僅列觀察嚴控倉位\n'
+    : '';
+
+  const watchLines =
+    tomorrowWatchTop3.length > 0
+      ? tomorrowWatchTop3.slice(0, 3).map((item, idx) => {
+          const details: string[] = [];
+          if (item.price && item.price > 0) details.push(`現價 $${item.price}`);
+          if (item.targetEntryPrice && item.targetEntryPrice > 0) {
+            details.push(`買點參考 $${item.targetEntryPrice}`);
+          }
+          if (item.stopLossPrice && item.stopLossPrice > 0) {
+            details.push(`防守 $${item.stopLossPrice}`);
+          }
+          if (typeof item.score === 'number' && item.score > 0) {
+            details.push(`評分 ${item.score}`);
+          }
+          const detailStr = details.length > 0 ? `｜${details.join(' / ')}` : '';
+          return `${idx + 1}. ${item.name}(${item.symbol})｜${item.tag}${detailStr}`;
+        })
+      : ['• 暫無符合嚴選條件之觀察標的，持續保留現金觀望'];
+
+  const section2 = `2️⃣【明日預備關注名單（Top 3）】\n${watchHeaderNote}${watchLines.join('\n')}`;
+
+  // 3️⃣ 庫存持股三色燈號診斷
+  let section3 = '';
+  if (portfolioSymbols.length === 0) {
+    section3 = '3️⃣【庫存持股三色燈號診斷】\n• 目前空手（0 檔），保留現金等待止跌訊號';
+  } else {
+    const greenCount = portfolioSymbols.filter((s) => diagnostics[s]?.dispositionLight === 'GREEN_HOLD').length;
+    const yellowCount = portfolioSymbols.filter((s) => diagnostics[s]?.dispositionLight === 'YELLOW_TRIM').length;
+    const redCount = portfolioSymbols.filter((s) => diagnostics[s]?.dispositionLight === 'RED_EXIT').length;
+    const maxReasonLen = portfolioSymbols.length > 5 ? 42 : 68;
+    const stockLines = portfolioSymbols.map((sym) => {
+      const d = diagnostics[sym];
+      if (!d) return `• ${sym}｜查無診斷數據`;
+      const pnlNum = d.unrealizedPnlPct ?? 0;
+      const pnlStr = `${pnlNum >= 0 ? '+' : ''}${pnlNum}%`;
+      const light = d.dispositionLabel || '🟢 續抱發酵';
+      const reason = (d.dispositionReason || d.diagnosticNote || '').replace(/\s+/g, ' ').slice(0, maxReasonLen);
+      return `• ${d.name}(${sym})｜損益 ${pnlStr}｜${light}\n  原因：${reason}`;
+    });
+    section3 =
+      `3️⃣【庫存持股三色燈號診斷】(${portfolioSymbols.length}檔｜🟢${greenCount} / 🟡${yellowCount} / 🔴${redCount})\n` +
+      stockLines.join('\n');
+  }
+
+  const header = `🌙 ${dateStr} 20:30 台股盤後覆盤與明日預備晚報`;
+  const footer = `🔗 完整覆盤與選股雷達：\n${SITE_PUBLIC_URL}`;
+  const fullText = `${header}\n\n${section1}\n\n${section2}\n\n${section3}\n\n${footer}`;
+
+  if (fullText.length <= 1500) {
+    return fullText;
+  }
+
+  // 安全控制總字數於 1,500 字內（保留開頭、三大模組與結尾連結）
+  const budget = Math.max(200, 1480 - footer.length);
+  const body = `${header}\n\n${section1}\n\n${section2}\n\n${section3}`;
+  return `${body.slice(0, budget).trimEnd()}…\n\n${footer}`;
+}
+
+/**
+ * 將晚間自選持股診斷濃縮為「名稱 + 損益% + 燈號結論 + 一句原因」推播（保留相容）
  */
 export function formatWatchlistBriefingForLine(
   dateStr: string,
@@ -314,7 +426,7 @@ export function formatWatchlistBriefingForLine(
     return `• ${d.name}(${sym})｜損益 ${pnlStr}｜${light}\n  原因：${reason}`;
   });
 
-  const header = `🌙 ${dateStr} 21:30 持股續抱診斷 (${symbols.length}檔)\n統計：🟢${greenCount} 續抱 / 🟡${yellowCount} 觀察 / 🔴${redCount} 出場`;
+  const header = `🌙 ${dateStr} 20:30 持股續抱診斷 (${symbols.length}檔)\n統計：🟢${greenCount} 續抱 / 🟡${yellowCount} 觀察 / 🔴${redCount} 出場`;
   const footer = `🔗 完整籌碼診斷與操作明細：\n${SITE_PUBLIC_URL}`;
   return `${header}\n\n${lines.join('\n\n')}\n\n${footer}`;
 }

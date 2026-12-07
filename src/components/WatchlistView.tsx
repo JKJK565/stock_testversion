@@ -551,11 +551,11 @@ export function WatchlistView({
                     ) : watchlistBriefing?.isGenerated && watchlistBriefing.markdown ? (
                       <span className="text-[10px] px-2.5 py-0.5 rounded-full bg-emerald-500/15 border border-emerald-500/40 text-emerald-300 font-semibold flex items-center gap-1.5">
                         <span className="w-1.5 h-1.5 rounded-full bg-emerald-400"></span>
-                        🛡️ 21:30 籌碼結算定稿
+                        🛡️ 20:30 籌碼結算定稿
                       </span>
                     ) : !isPast2130Taipei ? (
                       <span className="text-[10px] px-2.5 py-0.5 rounded-full bg-amber-500/15 border border-amber-500/40 text-amber-300 font-semibold">
-                        ⏳ 21:30 融資券結算後定稿
+                        ⏳ 20:30 融資券結算後定稿
                       </span>
                     ) : (
                       <span className="text-[10px] px-2.5 py-0.5 rounded-full bg-indigo-500/15 border border-indigo-500/40 text-indigo-300 font-semibold">
@@ -597,25 +597,25 @@ export function WatchlistView({
             {isBriefingGenerating ? (
               <div className="mt-4 p-6 rounded-2xl bg-slate-950/90 border border-indigo-500/30 flex flex-col items-center justify-center text-center space-y-3">
                 <Sparkles className="w-8 h-8 text-amber-400 animate-spin" />
-                <p className="text-sm font-bold text-white">Gemini 2.5 Pro 正在為您的持股進行量化體檢...</p>
+                <p className="text-sm font-bold text-white">Gemini Ai 正在為您的持股進行量化體檢...</p>
               </div>
             ) : isNoStocks ? (
               <div className="mt-4 p-6 rounded-2xl bg-slate-950/60 border border-slate-800/80 text-center flex flex-col items-center justify-center space-y-2">
                 <span className="text-2xl">📋</span>
                 <h4 className="text-sm font-bold text-white">目前自選清單無標的，暫不生成戰報</h4>
                 <p className="text-xs text-slate-400 max-w-md">
-                  啟動無持股防浪費保護：請先加入追蹤股票，系統將於每日 21:30 融資券結算後自動進行深度籌碼健檢。
+                  啟動無持股防浪費保護：請先加入追蹤股票，系統將於每日 20:30 融資券結算後自動進行深度籌碼健檢。
                 </p>
               </div>
             ) : (!watchlistBriefing || !watchlistBriefing.isGenerated || !watchlistBriefing.markdown) ? (
               <div className="mt-4 p-5 rounded-2xl bg-slate-950/60 border border-slate-800/80 text-center flex flex-col items-center justify-center">
                 <h4 className="text-sm font-bold text-white">
                   {!isPast2130Taipei
-                    ? '⏳ 今日自選籌碼健檢將於 21:30 融資券結算後自動產出'
+                    ? '⏳ 今日自選籌碼健檢將於 20:30 融資券結算後自動產出'
                     : '今日自選持股戰報尚未鎖定'}
                 </h4>
                 <p className="text-xs text-slate-400 mt-1 mb-4 max-w-md">
-                  每逢交易日 21:30 全市場融資券正式出爐後，系統將自動針對您的 {portfolio.length} 檔持股執行深層籌碼與防洗盤驗證；您亦可提前手動產出。
+                  每逢交易日 20:30 全市場融資券正式出爐後，系統將自動針對您的 {portfolio.length} 檔持股執行深層籌碼與防洗盤驗證；您亦可提前手動產出。
                 </p>
                 <button
                   onClick={() => onGenerateBriefing?.(true)}
@@ -623,7 +623,7 @@ export function WatchlistView({
                   className="px-5 py-2.5 rounded-xl bg-gradient-to-r from-amber-500 via-rose-500 to-indigo-600 text-white font-bold text-xs flex items-center gap-2 shadow-lg cursor-pointer disabled:opacity-50 active:scale-95"
                 >
                   <Sparkles className="w-4 h-4 text-amber-200" />
-                  <span>⚡ 立即執行籌碼體檢 (Gemini 2.5 Pro)</span>
+                  <span>⚡ 立即執行籌碼體檢 (Gemini AI)</span>
                 </button>
               </div>
             ) : isBriefingExpanded ? (
@@ -632,13 +632,13 @@ export function WatchlistView({
                 <div className="mt-4 pt-3 border-t border-slate-800/80 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-2 text-[11px] text-slate-500">
                   <span className="flex items-center gap-1.5 text-emerald-400/90 font-medium">
                     <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
-                    🛡️ 21:30 全日籌碼結算定稿（已鎖定・Supabase 雲端持久化・0秒秒開）
+                    🛡️ 20:30 全日籌碼結算定稿（已鎖定・Supabase 雲端持久化・0秒秒開）
                   </span>
                   <button
                     onClick={() => onGenerateBriefing?.(true)}
                     disabled={isBriefingGenerating}
                     className="px-2.5 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 text-indigo-300 hover:text-white border border-indigo-500/30 text-[11px] font-medium flex items-center gap-1.5 transition disabled:opacity-50 cursor-pointer"
-                    title="強制重新呼叫 Gemini 2.5 Pro 重整並更新雲端定稿 (?force=true)"
+                    title="強制重新呼叫 Gemini AI 重整並更新雲端定稿 (?force=true)"
                   >
                     <RefreshCw className={`w-3 h-3 ${isBriefingGenerating ? 'animate-spin text-amber-400' : ''}`} />
                     <span>{isBriefingGenerating ? '體檢中...' : '🔄 手動刷新'}</span>

@@ -69,6 +69,7 @@ import {
   fetchStockNegativeNews7d,
   getWatchlistStockDiagnostics,
   generateWatchlistBriefing,
+  collectEveningReviewContext,
   type MorningBriefingResponse,
   type WatchlistBriefingResponse,
 } from './server/briefing';
@@ -118,6 +119,7 @@ import {
   sendNotificationMessage,
   formatMorningBriefingForLine,
   formatWatchlistBriefingForLine,
+  formatEveningBriefingForLine,
   checkPortfolioAlertsAndNotify,
   checkIntradayScreenerAndNotify,
   checkWatchRadarAlertsAndNotify,
@@ -3680,38 +3682,48 @@ const handleNotifyTest = async (_req: Request, res: Response) => {
 app.get('/api/line/test', handleNotifyTest);
 app.get('/api/notify/test', handleNotifyTest);
 
-// v4.2.0：手動測試 21:30 持股健診三色燈號推播端點（直接讀取目前 user_portfolio 並實際發送至 Telegram/LINE）
+// v4.7.0：共用 20:30 台股盤後覆盤與明日預備晚報資料收集＋推播文字組裝輔助
+async function buildEveningReviewBriefingData(userData: Awaited<ReturnType<typeof getUserData>>) {
+  const ctx = await collectEveningReviewContext({
+    portfolio: Array.isArray(userData.portfolio) ? userData.portfolio : [],
+    watchRadarList: Array.isArray(userData.watchRadarList) ? userData.watchRadarList : [],
+    fetchMomentumStocks: async () => {
+      const cachedList = screenerCache?.data?.screenerList || screenerCache?.data?.allStocks;
+      if (Array.isArray(cachedList) && cachedList.length > 0) {
+        return cachedList;
+      }
+      const res = await getScreenerData(false);
+      return Array.isArray(res?.screenerList) ? res.screenerList : Array.isArray(res?.allStocks) ? res.allStocks : [];
+    },
+    fetchTurnaroundStocks: async () => {
+      const cachedList = turnaroundCache?.data?.screenerList || turnaroundCache?.data?.allStocks;
+      if (Array.isArray(cachedList) && cachedList.length > 0) {
+        return cachedList;
+      }
+      const res = await getTurnaroundData(false);
+      return Array.isArray(res?.screenerList) ? res.screenerList : Array.isArray(res?.allStocks) ? res.allStocks : [];
+    },
+  });
+  const digest = formatEveningBriefingForLine(ctx);
+  return { ctx, digest };
+}
+
+// v4.7.0：手動測試 20:30 台股盤後覆盤與明日預備晚報（三模組：盤後籌碼 + 明日關注 Top 3 + 持股三色燈號，空手 0 檔亦正常推播）
 app.get('/api/notify/test-watchlist', async (_req: Request, res: Response) => {
   const channel = getActiveNotificationChannel();
   let symbolCount = 0;
   try {
     const userData = await getUserData();
-    const rawSymbols = Array.isArray(userData.portfolio) ? userData.portfolio.map((p) => p.symbol) : [];
-    const symbols = Array.from(new Set(rawSymbols))
-      .map((s) => String(s || '').trim())
-      .filter((s) => /^[1-9][0-9]{3}$/.test(s));
-    symbolCount = symbols.length;
+    const { ctx, digest } = await buildEveningReviewBriefingData(userData);
+    symbolCount = ctx.portfolioSymbols.length;
 
-    if (symbols.length === 0) {
-      return res.json({
-        ok: true,
-        channel,
-        symbolCount: 0,
-        pushed: false,
-        preview: '',
-        error: 'NO_PORTFOLIO_STOCKS',
-      });
-    }
-
-    const todayTaipeiDate = getTaipeiDateString();
-    const diagnostics = await getWatchlistStockDiagnostics(symbols, userData.portfolio);
-    const digest = formatWatchlistBriefingForLine(todayTaipeiDate, symbols, diagnostics);
     const pushed = await sendLinePushMessage(digest);
 
     return res.json({
       ok: pushed,
       channel,
       symbolCount,
+      tomorrowWatchCount: ctx.tomorrowWatchTop3.length,
       pushed,
       preview: digest,
       error: pushed ? null : 'PUSH_FAILED_CHECK_SERVER_LOGS',
@@ -3936,70 +3948,64 @@ function setupQuantCronSchedulers() {
     cron.schedule('30 12 * * 1-5', () => runScheduledIntradayScreener('12:30'), { timezone: 'Asia/Taipei' });
   }
 
-  // 3. 自選持股深層籌碼健診戰報：每個交易日（週一至週五）晚上 21:30 (30 21 * * 1-5)
+  // 3. v4.7.0 台股盤後覆盤與明日預備晚報：每個交易日（週一至週五）晚上 20:30 (30 20 * * 1-5)
   cron.schedule(
-    '30 21 * * 1-5',
+    '30 20 * * 1-5',
     async () => {
-      console.log('[Cron Scheduler 21:30] ⏰ 觸發全日籌碼結算自選持股健診戰報定稿...');
+      console.log('[Cron Scheduler 20:30] ⏰ 觸發台股盤後覆盤與明日預備晚報（三模組）...');
       try {
         const userData = await getUserData();
-        const rawSymbols = Array.isArray(userData.portfolio) ? userData.portfolio.map((p) => p.symbol) : [];
-        const symbols = Array.from(new Set(rawSymbols))
-          .map((s) => String(s || '').trim())
-          .filter((s) => /^[1-9][0-9]{3}$/.test(s));
-
         const todayTaipeiDate = getTaipeiDateString();
 
-        // 無持股防浪費保護：若當前自選清單為空（0 檔），不呼叫 Gemini，戰報狀態設定為 NO_STOCKS
+        // 並行取得今日盤後籌碼、明日預備觀察名單 Top 3 與庫存持股三色燈號診斷（即使 0 持股亦正常產出並推播！）
+        const { ctx, digest } = await buildEveningReviewBriefingData(userData);
+        const symbols = ctx.portfolioSymbols;
+        const diagnostics = ctx.diagnostics;
+        let briefingDate = ctx.dateStr || todayTaipeiDate;
+
         if (symbols.length === 0) {
-          console.log('[Cron Scheduler 21:30] 🛡️ 無持股防浪費保護啟動：當前自選清單為空 (0檔)，暫不呼叫 Gemini。');
+          console.log(
+            '[Cron Scheduler 20:30] 🛡️ 目前空手 (0檔)：跳過 Gemini 個股深度診斷，正常推播盤後籌碼與明日預備觀察晚報。'
+          );
           await saveWatchlistBriefingToSupabaseAndCache({
             date: todayTaipeiDate,
             markdown: '',
             model: 'NONE',
             diagnostics: {},
             status: 'NO_STOCKS',
-          });
-          return;
-        }
-
-        // 有持股時：先抓取當日三大法人與融資消長，即使 Gemini AI 逾時或失敗，仍必須確保推播三色燈號健診！
-        console.log(`[Cron Scheduler 21:30] 📊 正在為 ${symbols.length} 檔自選持股抓取結算籌碼並產出健診...`);
-        const diagnostics = await getWatchlistStockDiagnostics(symbols, userData.portfolio);
-        let briefingDate = todayTaipeiDate;
-
-        try {
-          const gen = await generateWatchlistBriefing(symbols, diagnostics, true);
-          briefingDate = gen.date || todayTaipeiDate;
-          await saveWatchlistBriefingToSupabaseAndCache({
-            date: briefingDate,
-            markdown: gen.markdown,
-            model: gen.model,
-            diagnostics,
-            status: 'COMPLETED',
-          });
-          console.log(`[Cron Scheduler 21:30] ✅ 自選持股健診戰報已定稿並鎖定：${briefingDate} (${symbols.length} 檔)`);
-        } catch (aiErr: any) {
-          console.error(
-            `[Cron Scheduler 21:30] ⚠️ Gemini 深度健診生成失敗（仍繼續推播三色燈號數據）:`,
-            aiErr?.message || aiErr
-          );
-        }
-
-        if (diagnostics && Object.keys(diagnostics).length > 0) {
-          const lineDigest = formatWatchlistBriefingForLine(briefingDate, symbols, diagnostics);
-          const pushed = await sendLinePushMessage(lineDigest);
-          const ch = getActiveNotificationChannel().toUpperCase();
-          if (pushed) {
-            console.log(`[Cron Scheduler 21:30] 📲 已推播持股診斷三色燈號精華至 ${ch} (${briefingDate})`);
-          } else {
-            console.error(`[Cron Scheduler 21:30] ❌ 持股診斷三色燈號推播至 ${ch} 失敗 (${briefingDate})`);
-          }
+          }).catch((e: any) => console.warn('[Cron Scheduler 20:30] Save NO_STOCKS status failed:', e?.message || e));
         } else {
-          console.warn('[Cron Scheduler 21:30] ⚠️ diagnostics 為空，略過三色燈號推播。');
+          console.log(`[Cron Scheduler 20:30] 📊 正在為 ${symbols.length} 檔庫存持股定稿深度戰報...`);
+          try {
+            const gen = await generateWatchlistBriefing(symbols, diagnostics, true);
+            briefingDate = gen.date || todayTaipeiDate;
+            await saveWatchlistBriefingToSupabaseAndCache({
+              date: briefingDate,
+              markdown: gen.markdown,
+              model: gen.model,
+              diagnostics,
+              status: 'COMPLETED',
+            });
+            console.log(`[Cron Scheduler 20:30] ✅ 持股健診戰報已定稿並鎖定：${briefingDate} (${symbols.length} 檔)`);
+          } catch (aiErr: any) {
+            console.error(
+              `[Cron Scheduler 20:30] ⚠️ Gemini 持股深度健診生成失敗（仍繼續推播三模組晚報）:`,
+              aiErr?.message || aiErr
+            );
+          }
+        }
+
+        const pushed = await sendLinePushMessage(digest);
+        const ch = getActiveNotificationChannel().toUpperCase();
+        if (pushed) {
+          console.log(
+            `[Cron Scheduler 20:30] 📲 已推播 20:30 台股盤後覆盤與明日預備晚報至 ${ch} (${briefingDate}｜持股 ${symbols.length} 檔｜觀察 ${ctx.tomorrowWatchTop3.length} 檔)`
+          );
+        } else {
+          console.error(`[Cron Scheduler 20:30] ❌ 20:30 晚報推播至 ${ch} 失敗 (${briefingDate})`);
         }
       } catch (err: any) {
-        console.error('[Cron Scheduler 21:30] ❌ 產出自選持股健診戰報失敗:', err?.message || err);
+        console.error('[Cron Scheduler 20:30] ❌ 產出 20:30 盤後覆盤晚報失敗:', err?.message || err);
       }
     },
     {
@@ -4007,7 +4013,7 @@ function setupQuantCronSchedulers() {
     }
   );
 
-  console.log('[Cron] ✅ Quant scheduled jobs registered for 08:55 (Market 6-Module + Telegram/LINE, with 08:56-09:25 auto-retry max 2/day), */5 08:00-13:55 (08:56-09:25 Briefing Catch-up + 09:00-13:35 Portfolio/WatchRadar/TAIEX Levels), Intraday Screener, and 21:30 (Watchlist) Asia/Taipei.');
+  console.log('[Cron] ✅ Quant scheduled jobs registered for 08:55 (Market 6-Module + Telegram/LINE, with 08:56-09:25 auto-retry max 2/day), */5 08:00-13:55 (08:56-09:25 Briefing Catch-up + 09:00-13:35 Portfolio/WatchRadar/TAIEX Levels), Intraday Screener, and 20:30 (Evening Review & Watchlist) Asia/Taipei.');
 }
 
 // Start Server and Mount Vite
