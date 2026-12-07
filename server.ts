@@ -2341,12 +2341,13 @@ const handleMarketOverview = async (req: Request, res: Response) => {
 app.get('/api/market', handleMarketOverview);
 app.get('/api/market/overview', handleMarketOverview);
 
-// 2. 旗艦版每日深度操盤早報 (09:00 自動排程定稿 + Supabase 雲端持久化 + 0秒秒開)
+// 2. 旗艦版每日深度操盤早報 (08:55 自動排程定稿 + Supabase 雲端持久化 + 0秒秒開)
 app.get('/api/market/morning-briefing', async (req: Request, res: Response) => {
   try {
     const todayTaipeiDate = getTaipeiDateString();
     const marketStatus = getTaipeiMarketStatus();
-    const isPast900 = marketStatus.timeInMinutes >= 540; // 09:00 in Taipei (8:45 台指期已開盤)
+    const isPast855 = marketStatus.timeInMinutes >= 535; // 08:55 in Taipei (8:45 台指期已開盤)
+    const isPast900 = isPast855; // 相容既有欄位
     const force = req.query.force === 'true';
     const shouldGenerate = req.query.generate === 'true' || force;
 
@@ -2357,9 +2358,10 @@ app.get('/api/market/morning-briefing', async (req: Request, res: Response) => {
       if (cached && cached.markdown) {
         return res.json({
           ...cached,
+          isPast855,
           isPast900,
           status: 'COMPLETED',
-          statusMessage: isPast900 ? '✅ 09:00 今日開盤定稿（已鎖定）' : '⏳ 今日早報預計於 09:00 自動產出定稿',
+          statusMessage: isPast855 ? '✅ 08:55 今日開盤定稿（已鎖定）' : '⏳ 今日早報預計於 08:55 自動產出定稿',
         });
       }
 
@@ -2377,7 +2379,8 @@ app.get('/api/market/morning-briefing', async (req: Request, res: Response) => {
           dailyDate: sbBriefing.date,
           expiresInSeconds: getSecondsUntilMidnightTaipei(),
           status: 'COMPLETED',
-          statusMessage: isPast900 ? '✅ 09:00 今日開盤定稿（已鎖定）' : '⏳ 今日早報預計於 09:00 自動產出定稿',
+          statusMessage: isPast855 ? '✅ 08:55 今日開盤定稿（已鎖定）' : '⏳ 今日早報預計於 08:55 自動產出定稿',
+          isPast855,
           isPast900,
           source: 'supabase',
         };
@@ -2393,9 +2396,10 @@ app.get('/api/market/morning-briefing', async (req: Request, res: Response) => {
         return res.json({
           isGenerated: false,
           date: todayTaipeiDate,
+          isPast855,
           isPast900,
           status: 'PENDING',
-          statusMessage: isPast900 ? '⏳ 09:00 早報準備中或可點擊手動產出' : '⏳ 今日早報預計於 09:00 自動產出定稿',
+          statusMessage: isPast855 ? '⏳ 08:55 早報準備中或可點擊手動產出' : '⏳ 今日早報預計於 08:55 自動產出定稿',
         });
       }
     }
@@ -2404,9 +2408,10 @@ app.get('/api/market/morning-briefing', async (req: Request, res: Response) => {
     const briefing = await generateGeminiDeepMorningBriefing(true);
     return res.json({
       ...briefing,
+      isPast855,
       isPast900,
       status: 'COMPLETED',
-      statusMessage: '✅ 09:00 今日開盤定稿（已鎖定）',
+      statusMessage: '✅ 08:55 今日開盤定稿（已鎖定）',
     });
   } catch (e: any) {
     console.error('Morning briefing error:', e);
@@ -3781,43 +3786,100 @@ app.get('/api/health', (_req: Request, res: Response) => {
 });
 
 // 定時自動排程管理 (Asia/Taipei 台北時區)
+let isMorningBriefingGenerating = false;
+let morningBriefingRetryDate = '';
+let morningBriefingRetryCount = 0;
+const MAX_MORNING_BRIEFING_DAILY_RETRIES = 2;
+
 function setupQuantCronSchedulers() {
   console.log('[Cron] Initializing Taiwan Quant Scheduled Jobs (Asia/Taipei)...');
 
-  // 1. 大盤深度早報：每個交易日（週一至週五）早上 09:00 (0 9 * * 1-5)，納入 08:45 台指期開盤行情並推播 LINE 精華
-  cron.schedule(
-    '0 9 * * 1-5',
-    async () => {
-      console.log('[Cron Scheduler 09:00] ⏰ 觸發交易日大盤深度操盤早報自動產出與鎖定 (納入 08:45 台指期開盤行情)...');
-      try {
-        const result = await generateGeminiDeepMorningBriefing(true);
-        console.log(`[Cron Scheduler 09:00] ✅ 大盤深度早報已產出定稿並鎖定：${result.date} (${result.model})`);
-        if (result.markdown) {
-          const lineDigest = formatMorningBriefingForLine(result.date || getTaipeiDateString(), result.markdown);
-          const pushed = await sendLinePushMessage(lineDigest);
-          if (pushed) {
-            console.log(`[Cron Scheduler 09:00] 📲 已推播早盤 6 大實戰精華至 LINE (${result.date})`);
-          }
+  const runMorningBriefingWithLockAndPush = async (triggerLabel: string) => {
+    if (isMorningBriefingGenerating) {
+      console.log(`[Cron Scheduler ${triggerLabel}] ⏳ 每日操盤早報正在產出中，略過重複觸發。`);
+      return;
+    }
+    isMorningBriefingGenerating = true;
+    const ch = getActiveNotificationChannel().toUpperCase();
+    console.log(`[Cron Scheduler ${triggerLabel}] ⏰ 觸發交易日大盤深度操盤早報自動產出與鎖定 (納入 08:45 台指期開盤行情)...`);
+    try {
+      const result = await generateGeminiDeepMorningBriefing(true);
+      console.log(`[Cron Scheduler ${triggerLabel}] ✅ 大盤深度早報已產出定稿並鎖定：${result.date} (${result.model})`);
+      if (result.markdown) {
+        const digest = formatMorningBriefingForLine(result.date || getTaipeiDateString(), result.markdown);
+        const pushed = await sendLinePushMessage(digest);
+        if (pushed) {
+          console.log(`[Cron Scheduler ${triggerLabel}] 📲 已推播早盤 6 大實戰精華至 ${ch} (${result.date})`);
+        } else {
+          console.error(`[Cron Scheduler ${triggerLabel}] ❌ 早盤精華推播至 ${ch} 失敗 (${result.date})`);
         }
-      } catch (err: any) {
-        console.error('[Cron Scheduler 09:00] ❌ 產出大盤深度早報失敗:', err?.message || err);
       }
+    } catch (err: any) {
+      console.error(`[Cron Scheduler ${triggerLabel}] ❌ 產出大盤深度早報失敗:`, err?.message || err);
+    } finally {
+      isMorningBriefingGenerating = false;
+    }
+  };
+
+  // 1. 大盤深度早報：每個交易日（週一至週五）早上 08:55 (55 8 * * 1-5)，納入 08:45 台指期開盤行情並推播精華至 Telegram/LINE
+  cron.schedule(
+    '55 8 * * 1-5',
+    async () => {
+      await runMorningBriefingWithLockAndPush('08:55');
     },
     {
       timezone: 'Asia/Taipei',
     }
   );
 
-  // 2. 盤中每 5 分鐘多維風控與進場訊號巡檢 (交易日 09:00 ~ 13:35)：
+  // 2. 盤中每 5 分鐘巡檢與早報補跑檢查 (交易日 08:00 ~ 13:55)：
+  //    - 08:56 ~ 09:25：早報防漏自動補跑檢查（快取與 Supabase 皆無且未產出中時補跑，每日最多重試 2 次）
   //    - 09:00 ~ 13:35：持股停損 / 停利 / 移動停利保本巡檢
   //    - 09:05 ~ 13:25：積極觀察清單進場訊號巡檢
   //    - 09:15 ~ 13:25：大盤關鍵點位 (突破壓力 / 測壓失敗 / 破撐) 巡檢
   cron.schedule(
-    '*/5 9-13 * * 1-5',
+    '*/5 8-13 * * 1-5',
     async () => {
       try {
         const marketStatus = getTaipeiMarketStatus();
         const totalMins = marketStatus.hour * 60 + marketStatus.minute;
+        const todayDate = marketStatus.dateString;
+
+        // 08:56 ~ 09:25 (536 ~ 565 分鐘)：早報自動補跑保護機制
+        if (totalMins >= 8 * 60 + 56 && totalMins <= 9 * 60 + 25) {
+          if (morningBriefingRetryDate !== todayDate) {
+            morningBriefingRetryDate = todayDate;
+            morningBriefingRetryCount = 0;
+          }
+          if (!isMorningBriefingGenerating && morningBriefingRetryCount < MAX_MORNING_BRIEFING_DAILY_RETRIES) {
+            const cached = getCachedMorningBriefing(todayDate);
+            if (!(cached && cached.markdown)) {
+              const sbBriefing = await getMarketBriefingFromSupabase(todayDate).catch(() => null);
+              if (sbBriefing && sbBriefing.markdown) {
+                setDailyMorningBriefingCache(todayDate, {
+                  isGenerated: true,
+                  date: sbBriefing.date,
+                  markdown: sbBriefing.markdown,
+                  model: sbBriefing.model,
+                  generatedAt: sbBriefing.created_at || new Date().toISOString(),
+                  cachedAt: new Date().toISOString(),
+                  isDailyCached: true,
+                  dailyDate: sbBriefing.date,
+                  expiresInSeconds: getSecondsUntilMidnightTaipei(),
+                  status: 'COMPLETED',
+                  source: 'supabase',
+                });
+              } else {
+                morningBriefingRetryCount += 1;
+                console.warn(
+                  `[Cron Scheduler 08:56~09:25 補跑] ⚠️ 偵測到今日 (${todayDate}) 早報尚未產出，啟動第 ${morningBriefingRetryCount}/${MAX_MORNING_BRIEFING_DAILY_RETRIES} 次自動補跑與推播...`
+                );
+                await runMorningBriefingWithLockAndPush(`早報自動補跑#${morningBriefingRetryCount}`);
+              }
+            }
+          }
+        }
+
         if (totalMins >= 9 * 60 && totalMins <= 13 * 60 + 35) {
           await checkPortfolioAlertsAndNotify();
         }
@@ -3945,7 +4007,7 @@ function setupQuantCronSchedulers() {
     }
   );
 
-  console.log('[Cron] ✅ Quant scheduled jobs registered for 09:00 (Market 6-Module + LINE), 09:20/10:00/11:00/12:30 (Screener Breakout + LINE, max 4/day), */5 09:00-13:35 (Portfolio + WatchRadar + TAIEX Levels), and 21:30 (Watchlist + LINE) Asia/Taipei.');
+  console.log('[Cron] ✅ Quant scheduled jobs registered for 08:55 (Market 6-Module + Telegram/LINE, with 08:56-09:25 auto-retry max 2/day), */5 08:00-13:55 (08:56-09:25 Briefing Catch-up + 09:00-13:35 Portfolio/WatchRadar/TAIEX Levels), Intraday Screener, and 21:30 (Watchlist) Asia/Taipei.');
 }
 
 // Start Server and Mount Vite

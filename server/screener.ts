@@ -1858,6 +1858,21 @@ export function classifyTurnaroundTier(params: {
   }
 
   // 第三級：⏳ 基本面觀察池
+  if (ma20 > 0 && curPrice >= ma20) {
+    const cands = [ma20 * 0.97, curPrice * 0.92].filter((v) => v > 0 && v < curPrice);
+    const hardStop = cands.length > 0 ? Number(Math.max(...cands).toFixed(1)) : Number((curPrice * 0.92).toFixed(1));
+    return {
+      turnaroundTier: 'WATCH_POOL',
+      turnaroundTierLabel: '⏳ 短線回檔測試中 (觀察池)',
+      holdingPeriodLabel: '⏳ 短線回檔測試中',
+      trailingStopLabel: `短線回檔測試 20MA ($${ma20.toFixed(1)}) 支撐，待止穩再評估`,
+      trailingStopPrice: hardStop,
+      positionSizingHint: '觀察月線支撐，待止穩',
+      isTurnaroundMatched: false,
+      isSafeBottom: isMa20FlatOrRising5d,
+    };
+  }
+
   return {
     turnaroundTier: 'WATCH_POOL',
     turnaroundTierLabel: '⏳ 基本面觀察池',
@@ -1866,7 +1881,7 @@ export function classifyTurnaroundTier(params: {
     trailingStopPrice: Number((curPrice * 0.93).toFixed(1)),
     positionSizingHint: '暫不建倉',
     isTurnaroundMatched: false,
-    isSafeBottom: curPrice >= ma20 && isMa20FlatOrRising5d,
+    isSafeBottom: false,
   };
 }
 
@@ -1944,6 +1959,18 @@ export function calculateTurnaroundEntryTactic(params: {
       entryActionNote: `⚠️ 目前 20MA 正乖離達 +${params.bias20ma.toFixed(1)}%（>10%），正乖離過大，嚴禁追高，待回測 5MA ($${params.ma5.toFixed(1)}) / 10MA ($${params.ma10.toFixed(1)}) 再評估分批進場。`,
       stopLossPrice: params.trailingStopPrice,
       targetPrice: baseTactic.targetPrice,
+    };
+  }
+
+  // v4.5.0 WATCH_POOL 但現價仍站在 20MA 之上（非破線）：顯示短線回檔測試中，嚴禁誤標破線走弱
+  if (params.turnaroundTier === 'WATCH_POOL' && params.ma20 > 0 && params.price >= params.ma20) {
+    return {
+      entryTactic: 'WAIT_PULLBACK',
+      entryTacticLabel: '⏳ 短線回檔測試中',
+      suggestedEntryPrice: Number(params.ma20.toFixed(1)),
+      entryActionNote: `⏳ 現價 ($${params.price.toFixed(1)}) 仍守在 20MA ($${params.ma20.toFixed(1)}) 之上，屬短線回檔測試中，觀察月線下檔支撐並待止穩再評估。`,
+      stopLossPrice: params.trailingStopPrice,
+      targetPrice: Number(params.ma20.toFixed(1)),
     };
   }
 
@@ -2292,6 +2319,8 @@ export async function scanTurnaroundFallback(todayTaipeiDate: string, isIntraday
           ? `🟡 左側試單點 [${tierInfo.positionSizingHint} / ${tierInfo.holdingPeriodLabel}]：雖處 20MA 下方，但今日已止跌且法人近5日逆勢承接 (外資 ${inst5d.foreignNet5d >= 0 ? '+' : ''}${inst5d.foreignNet5d} / 投信 ${inst5d.trustNet5d >= 0 ? '+' : ''}${inst5d.trustNet5d}張)，嚴守 ${tierInfo.trailingStopLabel}`
           : bias20ma > 10.0
           ? `⚠️ 基本面觀察池（正乖離 +${bias20ma.toFixed(1)}%）：正乖離過大，嚴禁追高，待回測 5MA ($${ma5.toFixed(1)}) / 10MA ($${ma10.toFixed(1)}) 再評估`
+          : item.isAboveMa20
+          ? `⏳ 基本面觀察池（短線回檔測試中）：位階 ${item.positionPct}%、單月營收 +${revenueYoY}%${cumStr}，現價仍守於 20MA (${item.ma20}元) 之上，觀察月線下檔支撐與止穩訊號`
           : `⏳ 基本面觀察池：位階 ${item.positionPct}%、單月營收 +${revenueYoY}%${cumStr}，尚未止跌，嚴禁接刀，等待止跌或站上 20MA 再進場`;
 
       const fallbackVolRatio = item.volumeAvg5d > 0 ? Number((latestVol / item.volumeAvg5d).toFixed(2)) : 1.0;
@@ -2716,6 +2745,8 @@ export async function scanTurnaroundStocks(): Promise<TurnaroundStockItem[]> {
         actionNote = `🟡 左側試單點 [${tierInfo.positionSizingHint} / ${tierInfo.holdingPeriodLabel}]：雖處 20MA 下方，但今日已止跌且法人近5日逆勢承接 (外資 ${inst5d.foreignNet5d >= 0 ? '+' : ''}${inst5d.foreignNet5d} / 投信 ${inst5d.trustNet5d >= 0 ? '+' : ''}${inst5d.trustNet5d}張)，嚴守 ${tierInfo.trailingStopLabel} [ATR% ${atrPct}%]`;
       } else if (bias20ma > 10.0) {
         actionNote = `⚠️ 基本面觀察池（20MA 正乖離 +${bias20ma.toFixed(1)}%）：正乖離過大，嚴禁追高，待回測 5MA ($${ma5.toFixed(1)}) / 10MA ($${ma10.toFixed(1)}) 再評估 [ATR% ${atrPct}%]`;
+      } else if (isAboveMa20) {
+        actionNote = `⏳ 基本面觀察池（短線回檔測試中）：位階 ${positionPct}%、單月營收 +${cached.revenueYoY}%${cumStr}，現價仍守於 20MA (${ma20}元) 之上，觀察月線下檔支撐與止穩訊號 [ATR% ${atrPct}%]`;
       } else {
         actionNote = `⏳ 基本面觀察池：位階 ${positionPct}%、單月營收 +${cached.revenueYoY}%${cumStr}，尚未止跌，嚴禁接刀，等待止跌或站上 20MA 再進場 [ATR% ${atrPct}%]`;
       }

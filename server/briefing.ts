@@ -110,6 +110,7 @@ export interface MorningBriefingResponse {
   status?: 'COMPLETED' | 'PENDING';
   statusMessage?: string;
   isPast830?: boolean;
+  isPast855?: boolean;
   isPast900?: boolean;
   source?: string;
 }
@@ -276,11 +277,14 @@ export async function fetchLatestIndustryNews(): Promise<string[]> {
                 .replace(/&#39;/g, "'")
                 .trim();
               title = title.replace(/\s+/g, ' ');
-              const cleaned = title.split(' - ')[0].trim();
+              const cleaned = title
+                .replace(/\s+[-–—|｜]\s*[^-–—|｜]{2,28}$/u, '')
+                .split(' - ')[0]
+                .trim();
               const key = cleaned.toLowerCase();
               if (cleaned.length >= 8 && !seenTitles.has(key)) {
                 seenTitles.add(key);
-                perUrlItems[idx].push(title);
+                perUrlItems[idx].push(cleaned);
               }
             }
           }
@@ -327,23 +331,106 @@ export async function generateGeminiDeepMorningBriefing(force: boolean = false):
     }
   }
 
-  // 1. 並行取得全市場深度量化數據、外資台指期未平倉與過去 24 小時重大新聞
+  // 1. 並行取得全市場深度量化數據、外資台指期未平倉與過去 24 小時重大新聞（單一 API 逾時或失敗自動降級，絕不拖垮整份 08:55 早報）
   const [market, inst, twdFx, marginData, topPicks, industryNews, foreignFuturesOI] = await Promise.all([
-    getMarketOverview(force),
-    fetchTWSEInstitutionalSummary(),
-    fetchTwdExchangeRate(),
-    fetchMarketMarginOverview(settledDate),
-    fetchTopInstitutionalPicks(settledDate),
-    fetchLatestIndustryNews(),
-    fetchTaifexForeignNetOI(force),
+    getMarketOverview(force).catch((err: any) => {
+      console.warn('[MorningBriefing] getMarketOverview failed, using safe fallback:', err?.message || err);
+      return {
+        taiex: null,
+        tpex: null,
+        wtx: null,
+        usIndices: { dow: null, nasdaq: null, sox: null, tsm: null, vix: null, tnx: null, btc: null },
+        morningReport: null,
+        marketRegime: undefined,
+        timestamp: new Date().toISOString(),
+      };
+    }),
+    fetchTWSEInstitutionalSummary().catch((err: any) => {
+      console.warn('[MorningBriefing] fetchTWSEInstitutionalSummary failed, using safe fallback:', err?.message || err);
+      return {
+        trustNetTwdBillion: 0,
+        foreignNetTwdBillion: 0,
+        dealerNetTwdBillion: 0,
+        totalNetTwdBillion: 0,
+        date: settledDate,
+      };
+    }),
+    fetchTwdExchangeRate().catch((err: any) => {
+      console.warn('[MorningBriefing] fetchTwdExchangeRate failed, using safe fallback:', err?.message || err);
+      return { rate: 0, prevClose: 0, change: 0, changePct: 0, status: '持平' as const };
+    }),
+    fetchMarketMarginOverview(settledDate).catch((err: any) => {
+      console.warn('[MorningBriefing] fetchMarketMarginOverview failed, using safe fallback:', err?.message || err);
+      return {
+        marginChangeBillion: 0,
+        marginTotalBillion: 0,
+        marginChangeLots: 0,
+        marginTotalLots: 0,
+        marginMaintenanceRatio: null,
+        marginMaintenanceDate: undefined,
+      };
+    }),
+    fetchTopInstitutionalPicks(settledDate).catch((err: any) => {
+      console.warn('[MorningBriefing] fetchTopInstitutionalPicks failed, using safe fallback:', err?.message || err);
+      return { topTrustBuys: [], topForeignBuys: [], focusThemes: [] };
+    }),
+    fetchLatestIndustryNews().catch((err: any) => {
+      console.warn('[MorningBriefing] fetchLatestIndustryNews failed, using safe fallback:', err?.message || err);
+      return [] as string[];
+    }),
+    fetchTaifexForeignNetOI(force).catch((err: any) => {
+      console.warn('[MorningBriefing] fetchTaifexForeignNetOI failed, using safe fallback:', err?.message || err);
+      return null;
+    }),
   ]);
-  const levels = await fetchTaiexKeyLevels(market.taiex?.price, market.taiex?.tradeValue);
+
+  const fallbackBasePrice = market.taiex?.price && market.taiex.price > 0 ? Number(market.taiex.price.toFixed(1)) : 0;
+  const levels = await fetchTaiexKeyLevels(market.taiex?.price, market.taiex?.tradeValue).catch((err: any) => {
+    console.warn('[MorningBriefing] fetchTaiexKeyLevels failed, using safe fallback:', err?.message || err);
+    return {
+      ma5: fallbackBasePrice,
+      prevMa5: fallbackBasePrice,
+      ma10: fallbackBasePrice,
+      ma20: fallbackBasePrice,
+      prevMa20: fallbackBasePrice,
+      ma60: fallbackBasePrice,
+      ma240: fallbackBasePrice,
+      maxVolBar20d: null,
+      kd9: { k: 50, d: 50, prevK: 50, prevD: 50, isKdGoldenCrossLow: false },
+      prevHigh: fallbackBasePrice,
+      prevLow: fallbackBasePrice,
+      prevClose: fallbackBasePrice,
+      latestClose: fallbackBasePrice,
+      latestVolume: 0,
+      avg5dVolume: 0,
+      volumeRatio5d: null,
+      latestChangePct: 0,
+      pivotPoint: fallbackBasePrice,
+      resistance1: fallbackBasePrice,
+      resistance2: fallbackBasePrice,
+      support1: fallbackBasePrice,
+    };
+  });
 
   const taiexPrice = market.taiex?.price || levels.latestClose || 0;
   const taiexChangePct = market.taiex?.changePercent ?? levels.latestChangePct ?? 0;
-  const wtxPrice = market.wtx?.price || taiexPrice;
-  const basis = Number((wtxPrice - taiexPrice).toFixed(1));
-  const basisText = basis < 0 ? `逆價差 ${Math.abs(basis)} 點` : basis > 0 ? `正價差 ${basis} 點` : '平價差';
+  const hasValidWtx = typeof market.wtx?.price === 'number' && market.wtx.price > 0;
+  const wtxPrice = hasValidWtx ? market.wtx!.price : null;
+  const basis = hasValidWtx && taiexPrice > 0 ? Number((wtxPrice! - taiexPrice).toFixed(1)) : null;
+  const basisText =
+    basis === null
+      ? '台指期即時報價暫未取得'
+      : basis < 0
+      ? `逆價差 ${Math.abs(basis)} 點`
+      : basis > 0
+      ? `正價差 ${basis} 點`
+      : '平價差';
+  const wtxPromptLine = hasValidWtx
+    ? `${wtxPrice} 點 (${(market.wtx?.change ?? 0) > 0 ? '+' : ''}${market.wtx?.change ?? 0} 點, ${(market.wtx?.changePercent ?? 0) > 0 ? '+' : ''}${market.wtx?.changePercent ?? 0}%)，與現貨呈【${basisText}】`
+    : '台指期即時報價暫未取得';
+  const wtxFallbackClause = hasValidWtx
+    ? `08:45 台指期報 ${wtxPrice} 點，與現貨呈【${basisText}】`
+    : '08:45 台指期即時報價暫未取得';
   const regime = market.marketRegime;
   const isBearBrake = Boolean(regime?.isBearMarketBrake);
   const isNotStabilized = Boolean(regime?.isMarketNotStabilized);
@@ -425,7 +512,7 @@ ${marketGateSummary}
 1. 即時指數、08:45 台指期與跨市場風險風向球：
    - 臺灣加權指數 (TAIEX)：${taiexPrice} 點 (${(market.taiex?.change ?? 0) > 0 ? '+' : ''}${market.taiex?.change ?? 0} 點, ${taiexChangePct > 0 ? '+' : ''}${taiexChangePct}%)
    - 櫃買指數 (TPEx)：${market.tpex?.price ?? 0} 點 (${(market.tpex?.changePercent ?? 0) > 0 ? '+' : ''}${market.tpex?.changePercent ?? 0}%)
-   - 台指期 (WTX&，08:45開盤)：${wtxPrice} 點 (${(market.wtx?.change ?? 0) > 0 ? '+' : ''}${market.wtx?.change ?? 0} 點, ${(market.wtx?.changePercent ?? 0) > 0 ? '+' : ''}${market.wtx?.changePercent ?? 0}%)，與現貨呈【${basisText}】
+   - 台指期 (WTX&，08:45開盤)：${wtxPromptLine}
    - 昨夜費半 (^SOX)：${(market.usIndices.sox?.changePercent ?? 0) > 0 ? '+' : ''}${market.usIndices.sox?.changePercent ?? 0}%｜台積電 ADR (TSM)：${(market.usIndices.tsm?.changePercent ?? 0) > 0 ? '+' : ''}${market.usIndices.tsm?.changePercent ?? 0}%｜道瓊：${(market.usIndices.dow?.changePercent ?? 0) > 0 ? '+' : ''}${market.usIndices.dow?.changePercent ?? 0}%｜那指：${(market.usIndices.nasdaq?.changePercent ?? 0) > 0 ? '+' : ''}${market.usIndices.nasdaq?.changePercent ?? 0}%
    - 恐慌指數 (^VIX)：${vixPromptText}｜美國 10 年期公債殖利率 (^TNX)：${tnxPromptText}
    - 加密貨幣跨市場流動性風向：${btcAlertLine}
@@ -490,9 +577,10 @@ ${industryNewsStr}
 
 ### 5. 今日產業與重點個股重大新聞（3～5 條深度重點）
 - 嚴格依據上述近 24 小時 RSS 新聞與 Google Search 即時聯網查證結果，精選最影響今日盤面強弱的 **3～5 條深度重點新聞**（嚴禁憑空捏造假消息）：
-  * **必含 1～2 條國際科技／加密貨幣／資安／總經等重大宏觀脈動**（例如美股科技巨頭、量子電腦、比特幣/BTC、資安事件或聯準會動態）。
-  * **必含 2～3 條台股強勢輪動族群（如 PCB、低軌衛星、機器人、CPO、散熱、記憶體、AI）與外資評等／目標價變動**。
-- **嚴禁只寫空泛標題**：每條必須簡潔點出「事件核心 → 對今日台股盤面的實質傳導邏輯」，開頭明確標註 **\`【偏多催化】\`** 或 **\`【利空調節】\`** 並點出受影響族群與個股。
+  * **必含 1～2 條國際科技／加密貨幣／資安／量子電腦／AI 財報／總經等重大風險或催化脈動**。
+  * **必含 2～3 條台股強勢輪動族群（如 PCB、低軌衛星、機器人、CPO、散熱、記憶體、資安、AI）與外資評等／目標價變動**。
+- **強制精簡格式（嚴禁保留媒體名稱如 \`- Yahoo股市\`、\`- 三立新聞\` 與官腔廢話）**：每條嚴格遵循下列單行格式，開頭只能用 **\`【利多】\`** 或 **\`【利空】\`**：
+  \`- 【利多/利空】事件一句話核心 → 影響族群：XXX｜代表龍頭：名稱(代號)、名稱(代號)\`
 
 ### 6. 今日盤中作戰 SOP & 未來一週關鍵事件
 - **建議總倉位**：明確寫出單一明確區間（${isNotStabilized ? '大盤未出量止跌，請建議 0% 空手觀望或 <=10% 極輕倉防守' : '例如 40%~55%'}）。
@@ -500,15 +588,69 @@ ${industryNewsStr}
 - **未來一週關鍵事件（必列 2~3 個未來真實日期事件）**：格式 📅【MM/DD (週X)】事件：一句影響。必含台指期結算（${txSettlement.label}）與近期真實重要總經／重量級法說財報，嚴禁編造過去日期或臆測已過時資訊。
 `;
 
+  // v4.5.0 靜態備援新聞清洗與族群／龍頭對照輔助（移除媒體來源與冗詞，改為【利多/利空】格式）
+  const stripNewsMediaSource = (raw: string): string =>
+    raw
+      .replace(/\s+[-–—|｜]\s*[^-–—|｜]{2,28}$/u, '')
+      .replace(/\s+[-–—]\s*(Yahoo|奇摩|三立|中時|聯合|經濟日報|工商時報|鉅亨網|財訊|今周刊|ETtoday|TVBS|自由時報|中央社|鏡週刊|商周).*$/i, '')
+      .trim();
+
+  const inferNewsSectorAndLeaders = (headline: string): { sector: string; leaders: string } => {
+    if (/資安|軟體|駭客|雲端防護|資訊服務/i.test(headline)) {
+      return { sector: '資訊服務／資安軟體', leaders: '安碁資訊(6690)、零壹(3029)' };
+    }
+    if (/量子|加密|比特幣|BTC|虛擬幣/i.test(headline)) {
+      return { sector: '資安與高速運算概念', leaders: '台積電(2330)、創意(3443)' };
+    }
+    if (/低軌衛星|衛星|SpaceX|太空/i.test(headline)) {
+      return { sector: '低軌衛星／網通', leaders: '華通(2313)、昇達科(3491)' };
+    }
+    if (/PCB|銅箔|載板|ABF|玻纖/i.test(headline)) {
+      return { sector: 'PCB／載板零組件', leaders: '金像電(2368)、欣興(3037)' };
+    }
+    if (/CPO|矽光子|光通訊|光收發/i.test(headline)) {
+      return { sector: 'CPO／矽光子網通', leaders: '聯鈞(3450)、波若威(3163)' };
+    }
+    if (/機器人|自動化|工具機|人形/i.test(headline)) {
+      return { sector: '機器人／自動化設備', leaders: '上銀(2049)、所羅門(2359)' };
+    }
+    if (/散熱|液冷|水冷|GB200|GB300/i.test(headline)) {
+      return { sector: 'AI 伺服器散熱', leaders: '奇鋐(3017)、雙鴻(3324)' };
+    }
+    if (/記憶體|DRAM|HBM|NAND|南亞科|華邦電|群聯/i.test(headline)) {
+      return { sector: '記憶體／HBM', leaders: '南亞科(2408)、群聯(8299)' };
+    }
+    if (/CoWoS|先進封裝|封測|設備|晶圓|台積電|半導體|晶片|輝達|NVIDIA|AMD/i.test(headline)) {
+      return { sector: '半導體／先進封裝', leaders: '台積電(2330)、日月光投控(3711)' };
+    }
+    if (/AI伺服器|伺服器|鴻海|廣達|緯創|緯穎/i.test(headline)) {
+      return { sector: 'AI 伺服器代工', leaders: '鴻海(2317)、廣達(2382)' };
+    }
+    if (/航運|貨櫃|運價|長榮|陽明|萬海/i.test(headline)) {
+      return { sector: '航運貨櫃', leaders: '長榮(2603)、陽明(2609)' };
+    }
+    if (/重電|電網|綠能|儲能|華城|中興電/i.test(headline)) {
+      return { sector: '重電／電力設備', leaders: '華城(1519)、中興電(1513)' };
+    }
+    if (/聯準會|Fed|FOMC|通膨|CPI|降息|升息|美債|殖利率|關稅|匯率/i.test(headline)) {
+      return { sector: '大盤權值與金融壽險', leaders: '台積電(2330)、富邦金(2881)' };
+    }
+    return { sector: '台股主流電子與權值', leaders: '台積電(2330)、聯發科(2454)' };
+  };
+
   // 預先組裝真實數據第 5、6 節備援（確保即使模型偶發截斷也 100% 鎖定完整 6 大模組）
   const fallbackIndustryTop =
     industryNews.length > 0
       ? industryNews
           .slice(0, 5)
           .map((n) => {
-            const isNeg = /下修|調降|衰退|利空|砍單|跌破|重挫|虧損|警示/.test(n);
-            const tag = isNeg ? '【利空調節】' : '【偏多催化】';
-            return `- **${tag}** ${n}（觀察早盤資金流向與對應族群連動）。`;
+            const cleanHeadline = stripNewsMediaSource(n);
+            const isNeg = /下修|調降|衰退|利空|砍單|跌破|重挫|虧損|警示|延遲|延後|示警|冷凍|跌停|不如預期|調查|聽證|破底/.test(
+              cleanHeadline
+            );
+            const tag = isNeg ? '【利空】' : '【利多】';
+            const { sector, leaders } = inferNewsSectorAndLeaders(cleanHeadline);
+            return `- ${tag}${cleanHeadline} → 影響族群：${sector}｜代表龍頭：${leaders}`;
           })
           .join('\n')
       : '- （過去 24 小時重大產業與重點個股新聞暫未取得，開盤以權值與法人籌碼流向為準）。';
@@ -531,54 +673,63 @@ ${industryNewsStr}
     `  * 📅【美國總經與利率焦點】關注本週即將公布之美國通膨與就業數據（美東盤前／台灣時間晚間公布），牽動美元與費半走勢。\n` +
     `  * 📅【權值與產業法說】追蹤 AI 伺服器、先進封裝與記憶體族群最新營收與法說展望。`;
 
-  // Candidate models: Stable production Gemini models in priority order
+  // Candidate models: Stable production Gemini models in priority order (v4.5.0)
   const candidateModels = [
     'gemini-2.5-flash',
     'gemini-2.5-pro',
-    'gemini-flash-latest',
+    'gemini-2.0-flash',
   ];
 
   let generatedMarkdown = '';
   let usedModel = 'gemini-2.5-flash';
-  const modelErrors: string[] = [];
+  const geminiErrors: string[] = [];
 
-  const ai = await getAiClient();
+  let ai: any = null;
+  try {
+    ai = await getAiClient();
+  } catch (clientErr: any) {
+    const msg = clientErr?.message || String(clientErr);
+    console.error('[MorningBriefing] Gemini client 初始化失敗:', msg);
+    geminiErrors.push(`clientInit: ${msg}`);
+  }
 
-  for (const modelName of candidateModels) {
-    // 優先嘗試啟用 Google Search 聯網工具
-    try {
-      const response = await ai.models.generateContent({
-        model: modelName,
-        contents: prompt,
-        config: {
-          tools: [{ googleSearch: {} }],
-        },
-      });
-      if (response && response.text) {
-        generatedMarkdown = response.text;
-        usedModel = modelName;
-        break;
-      }
-      modelErrors.push(`${modelName}(search): empty response`);
-    } catch (searchErr: any) {
-      const searchMsg = searchErr?.message || String(searchErr);
-      console.warn(`Model ${modelName} with Google Search failed, falling back to standard prompt:`, searchMsg);
-      // 若帶 tools 失敗，自動降級為不帶 tools 呼叫，確保 100% 成功
+  if (ai) {
+    for (const modelName of candidateModels) {
+      // 優先嘗試啟用 Google Search 聯網工具
       try {
-        const fallbackRes = await ai.models.generateContent({
+        const response = await ai.models.generateContent({
           model: modelName,
           contents: prompt,
+          config: {
+            tools: [{ googleSearch: {} }],
+          },
         });
-        if (fallbackRes && fallbackRes.text) {
-          generatedMarkdown = fallbackRes.text;
+        if (response && response.text) {
+          generatedMarkdown = response.text;
           usedModel = modelName;
           break;
         }
-        modelErrors.push(`${modelName}(plain): empty response (search err: ${searchMsg})`);
-      } catch (err: any) {
-        const plainMsg = err?.message || String(err);
-        console.warn(`Model ${modelName} failed in morning briefing:`, plainMsg);
-        modelErrors.push(`${modelName}: search=[${searchMsg}] / plain=[${plainMsg}]`);
+        geminiErrors.push(`${modelName}(search): empty response`);
+      } catch (searchErr: any) {
+        const searchMsg = searchErr?.message || String(searchErr);
+        console.warn(`Model ${modelName} with Google Search failed, falling back to standard prompt:`, searchMsg);
+        // 若帶 tools 失敗，自動降級為不帶 tools 呼叫，確保 100% 成功
+        try {
+          const fallbackRes = await ai.models.generateContent({
+            model: modelName,
+            contents: prompt,
+          });
+          if (fallbackRes && fallbackRes.text) {
+            generatedMarkdown = fallbackRes.text;
+            usedModel = modelName;
+            break;
+          }
+          geminiErrors.push(`${modelName}(plain): empty response (search err: ${searchMsg})`);
+        } catch (err: any) {
+          const plainMsg = err?.message || String(err);
+          console.warn(`Model ${modelName} failed in morning briefing:`, plainMsg);
+          geminiErrors.push(`${modelName}: ${plainMsg}`);
+        }
       }
     }
   }
@@ -597,8 +748,9 @@ ${industryNewsStr}
 
   if (!generatedMarkdown) {
     usedModel = 'STATIC_FALLBACK';
+    const joinedErrors = geminiErrors.join(' ; ') || '未知錯誤（未回傳內容）';
     console.error(
-      `[MorningBriefing] 所有 Gemini 模型呼叫失敗，退回 STATIC_FALLBACK 備援模板。錯誤明細: ${modelErrors.join(' | ') || 'unknown error'}`
+      `[MorningBriefing] 所有 Gemini 模型呼叫失敗，退回 STATIC_FALLBACK 備援模板。錯誤明細: ${joinedErrors}`
     );
     // 實戰 6 大模組量化定稿備援
     const headlineTone = isNotStabilized
@@ -615,11 +767,13 @@ ${industryNewsStr}
       topPicks.topTrustBuys.slice(0, 3).map((s) => `${s.name}(${s.code}) +${s.lots.toLocaleString()}張`).join('、') ||
       '（官方籌碼明細暫未取得）';
 
-    generatedMarkdown = `# 🎯 今日操盤早報（6 大實戰精華）
+    generatedMarkdown = `⚠️【AI 生成失敗，目前為靜態備援｜原因：${joinedErrors}】
+
+# 🎯 今日操盤早報（6 大實戰精華）
 
 ### 1. 今日盤勢一句話定調與漲跌原因
 - **今日定調**：${headlineTone}
-- **美股與跨市場風險傳導**：昨夜費半 ${((market.usIndices.sox?.changePercent ?? 0) >= 0 ? '+' : '') + (market.usIndices.sox?.changePercent ?? 0)}%、台積電 ADR ${((market.usIndices.tsm?.changePercent ?? 0) >= 0 ? '+' : '') + (market.usIndices.tsm?.changePercent ?? 0)}%；VIX 恐慌指數 **${vixPromptText}**、美國 10 年債殖利率 **${tnxPromptText}**；08:45 台指期報 ${wtxPrice} 點，與現貨呈【${basisText}】。${isBtcExtreme ? `\n- **加密貨幣警示**：${btcAlertLine}` : ''}
+- **美股與跨市場風險傳導**：昨夜費半 ${((market.usIndices.sox?.changePercent ?? 0) >= 0 ? '+' : '') + (market.usIndices.sox?.changePercent ?? 0)}%、台積電 ADR ${((market.usIndices.tsm?.changePercent ?? 0) >= 0 ? '+' : '') + (market.usIndices.tsm?.changePercent ?? 0)}%；VIX 恐慌指數 **${vixPromptText}**、美國 10 年債殖利率 **${tnxPromptText}**；${wtxFallbackClause}。${isBtcExtreme ? `\n- **加密貨幣警示**：${btcAlertLine}` : ''}
 - **籌碼驅動**：三大法人昨日現貨合計 ${inst.totalNetTwdBillion >= 0 ? '+' : ''}${inst.totalNetTwdBillion} 億（外資 ${inst.foreignNetTwdBillion >= 0 ? '+' : ''}${inst.foreignNetTwdBillion} 億、投信 ${inst.trustNetTwdBillion >= 0 ? '+' : ''}${inst.trustNetTwdBillion} 億），外資台指期未平倉 **${foreignFuturesOIText}**。
 
 ### 2. 量價結構與反彈性質判別
@@ -661,11 +815,13 @@ ${fallbackSection6}`;
 
   setDailyMorningBriefingCache(todayTaipeiDate, result);
 
-  // 存入 Supabase 雲端資料庫 market_briefings 表
+  // 存入 Supabase 雲端資料庫 market_briefings 表（容錯處理，不阻斷早報回傳與推播）
   await saveMarketBriefingToSupabase({
     date: result.date || todayTaipeiDate,
     markdown: result.markdown || '',
     model: result.model || usedModel,
+  }).catch((err: any) => {
+    console.warn('[MorningBriefing] saveMarketBriefingToSupabase failed:', err?.message || err);
   });
 
   return result;

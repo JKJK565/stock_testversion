@@ -602,7 +602,7 @@ export default function App() {
   // 備份匯出 (JSON 下載)
   const handleExportBackup = useCallback(() => {
     const backupData = {
-      version: '4.3.0',
+      version: '4.5.0',
       exportedAt: new Date().toISOString(),
       initialCapital,
       portfolio,
@@ -2067,28 +2067,37 @@ export default function App() {
             </div>
           )}
 
-          {/* Anchors (動態戰術即時進場點：嚴格依 turnaroundTier 統一上下半部文案) */}
+          {/* Anchors (動態戰術即時進場點：嚴格依 turnaroundTier 與 20MA 位置統一上下半部文案) */}
           {(() => {
             const tier = stock.turnaroundTier;
             const isRightBuy = tier === 'RIGHT_BUY';
             const isLeftProbe = tier === 'LEFT_PROBE';
             const isWatchPool = tier === 'WATCH_POOL' || (!isRightBuy && !isLeftProbe && stock.entryTactic === 'BEARISH_BROKEN');
+            const isAboveMa20 = stock.ma20 !== undefined && stock.ma20 > 0 && stock.price >= stock.ma20;
+            const computedBias20ma = stock.ma20 && stock.ma20 > 0 ? ((stock.price - stock.ma20) / stock.ma20) * 100 : 0;
+            const isWatchOverheated = isWatchPool && computedBias20ma > 10.0;
+            const isWatchAboveMa20 = isWatchPool && !isWatchOverheated && isAboveMa20;
+            const isWatchBroken = isWatchPool && !isWatchOverheated && !isWatchAboveMa20;
 
-            const badgeClass = isWatchPool
+            const badgeClass = isWatchBroken
               ? 'bg-rose-500/20 border-rose-500/50 text-rose-300'
-              : isLeftProbe
+              : isWatchOverheated || isWatchAboveMa20 || isLeftProbe
               ? 'bg-amber-500/20 border-amber-500/50 text-amber-300'
               : 'bg-emerald-500/20 border-emerald-500/50 text-emerald-300';
 
-            const badgeLabel = isWatchPool
+            const badgeLabel = isWatchOverheated
+              ? '⚠️ 正乖離過大・嚴禁追高'
+              : isWatchAboveMa20
+              ? '⏳ 短線回檔測試中'
+              : isWatchBroken
               ? '🚫 破線走弱・觀望嚴禁接刀'
               : isLeftProbe
               ? '🟡 左側試單點（僅限 1/3 倉位）'
               : '🟢 右側正式買點';
 
-            const entryBoxClass = isWatchPool
+            const entryBoxClass = isWatchBroken
               ? 'bg-rose-950/40 border-rose-500/50 text-rose-200'
-              : isLeftProbe
+              : isWatchOverheated || isWatchAboveMa20 || isLeftProbe
               ? 'bg-amber-950/40 border-amber-500/50 text-amber-200'
               : stock.entryTactic === 'BREAKOUT_BUY'
               ? 'bg-rose-950/40 border-rose-500/50 text-rose-200'
@@ -2096,7 +2105,11 @@ export default function App() {
               ? 'bg-amber-950/40 border-amber-500/50 text-amber-200'
               : 'bg-emerald-950/40 border-emerald-500/50 text-emerald-200';
 
-            const entryTitle = isWatchPool
+            const entryTitle = isWatchOverheated
+              ? '⚠️ 正乖離過大 (等拉回)'
+              : isWatchAboveMa20
+              ? '⏳ 短線回檔測試中'
+              : isWatchBroken
               ? '🚫 無安全買點 (破線)'
               : isLeftProbe
               ? '🟡 現價附近 1/3 試單'
@@ -2108,13 +2121,15 @@ export default function App() {
 
             const defenseTitle = isLeftProbe
               ? '建議防守價 (近5日低/-7%)'
-              : isWatchPool
+              : isWatchBroken
               ? '建議防守價 (當周低)'
               : '建議防守價 (20MA-3%/-8%)';
 
             const targetTitle = isLeftProbe
               ? '第一目標反壓 (20MA)'
-              : isWatchPool
+              : isWatchOverheated || isWatchAboveMa20
+              ? '下檔支撐價 (20MA)'
+              : isWatchBroken
               ? '反彈壓力價 (20MA)'
               : '目標獲利價';
 
@@ -2139,10 +2154,20 @@ export default function App() {
                     <div className="text-[10px] font-medium text-slate-300">{entryTitle}</div>
                     <div
                       className={`font-extrabold mt-0.5 ${
-                        isWatchPool ? 'text-rose-400 text-xs sm:text-sm' : 'text-white text-base'
+                        isWatchBroken
+                          ? 'text-rose-400 text-xs sm:text-sm'
+                          : isWatchOverheated || isWatchAboveMa20
+                          ? 'text-amber-300 text-xs sm:text-sm'
+                          : 'text-white text-base'
                       }`}
                     >
-                      {isWatchPool ? '觀望無買點' : `$${(stock.suggestedEntryPrice ?? stock.price).toFixed(1)}`}
+                      {isWatchOverheated
+                        ? '暫不追高'
+                        : isWatchAboveMa20
+                        ? '待止穩評估'
+                        : isWatchBroken
+                        ? '觀望無買點'
+                        : `$${(stock.suggestedEntryPrice ?? stock.price).toFixed(1)}`}
                     </div>
                   </div>
 
@@ -2625,11 +2650,11 @@ export default function App() {
                       {morningBriefing?.isGenerated && morningBriefing.markdown ? (
                         <span className="text-[11px] px-2.5 py-0.5 rounded-full bg-emerald-500/15 border border-emerald-500/40 text-emerald-300 font-semibold flex items-center gap-1.5">
                           <span className="w-1.5 h-1.5 rounded-full bg-emerald-400"></span>
-                          ✅ 09:00 今日開盤定稿
+                          ✅ 08:55 今日開盤定稿
                         </span>
                       ) : (
                         <span className="text-[11px] px-2.5 py-0.5 rounded-full bg-amber-500/15 border border-amber-500/40 text-amber-300 font-semibold flex items-center gap-1.5">
-                          ⏳ 每日 09:00 開盤定稿
+                          ⏳ 每日 08:55 開盤定稿
                         </span>
                       )}
                       <span className="text-[11px] px-2.5 py-0.5 rounded-full bg-indigo-500/10 border border-indigo-500/30 text-indigo-300 font-mono flex items-center gap-1">
@@ -2713,10 +2738,10 @@ export default function App() {
                     ☕
                   </div>
                   <h4 className="text-lg sm:text-xl font-bold text-white tracking-wide">
-                    ⏳ 今日早報預計於 09:00 開盤定稿
+                    ⏳ 今日早報預計於 08:55 自動產出定稿
                   </h4>
                   <p className="text-xs sm:text-sm text-slate-400 mt-2 max-w-md leading-relaxed">
-                    每個交易日 09:00 依據國際盤勢與 08:45 台指期開盤自動定稿，亦可點擊下方按鈕手動生成。
+                    每個交易日 08:55 依據國際盤勢與 08:45 台指期開盤自動定稿，亦可點擊下方按鈕手動生成。
                   </p>
                   <button
                     onClick={() => loadBriefing(true, true)}
@@ -2733,7 +2758,7 @@ export default function App() {
                   <div className="mt-4 pt-3 border-t border-slate-800/80 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-2 text-[11px] text-slate-500">
                     <span className="flex items-center gap-1.5 text-emerald-400/90 font-medium">
                       <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
-                      ✅ 09:00 今日開盤定稿（已鎖定）
+                      ✅ 08:55 今日開盤定稿（已鎖定）
                     </span>
                     <button
                       onClick={() => loadBriefing(true, true)}
