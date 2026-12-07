@@ -1209,15 +1209,7 @@ export async function getMarketOverview(force = false): Promise<MarketOverviewRe
   return overview;
 }
 
-/**
- * 輔助 1：取得加權指數關鍵均線 (5MA / 10MA / 20MA) 及前一交易日高低收
- * 優先採用 FinMind TaiwanStockPrice (data_id=TAIEX) 官方結算日K線（解決 Yahoo 09:00 常滯後抓到 T-2 舊點位之問題），
- * 若失敗則降級使用 Yahoo Finance %5ETWII 日K線。
- */
-export async function fetchTaiexKeyLevels(
-  currentPrice?: number,
-  intradayTradeValueTwd?: number
-): Promise<{
+export interface TaiexKeyLevelsResult {
   ma5: number;
   prevMa5: number;
   ma10: number;
@@ -1239,8 +1231,31 @@ export async function fetchTaiexKeyLevels(
   resistance1: number;
   resistance2: number;
   support1: number;
-}> {
+}
+
+let taiexLevelsCache: { data: TaiexKeyLevelsResult; fetchedAt: number } | null = null;
+const TAIEX_LEVELS_CACHE_TTL_MS = 10 * 60 * 1000;
+
+/**
+ * 輔助 1：取得加權指數關鍵均線 (5MA / 10MA / 20MA / 60MA / 240MA)、Pivot/R1/R2/S1、爆量 K 與日 KD
+ * v4.6.0：海外機房優先採用 Yahoo Finance %5ETWII (range=2y, 12s timeout)，失敗才降級使用 FinMind (12s timeout)，
+ * 並以 10 分鐘記憶體快取（taiexLevelsCache）保護有效數據不被偶發逾時覆蓋為現價。
+ */
+export async function fetchTaiexKeyLevels(
+  currentPrice?: number,
+  intradayTradeValueTwd?: number
+): Promise<TaiexKeyLevelsResult> {
   const { getTaipeiDateString, getTaipeiMarketStatus, fetchWithTimeout, safeParseJsonResponse, calculateKD9 } = getDeps();
+
+  // v4.6.0 10 分鐘記憶體快取：只要已快取有效均線數據 (ma20 !== ma240) 即直接復用
+  if (
+    taiexLevelsCache &&
+    Date.now() - taiexLevelsCache.fetchedAt < TAIEX_LEVELS_CACHE_TTL_MS &&
+    taiexLevelsCache.data.ma20 !== taiexLevelsCache.data.ma240
+  ) {
+    return taiexLevelsCache.data;
+  }
+
   const todayTaipeiDate = getTaipeiDateString();
   const computeLevelsFromBars = (
     bars: { close: number; high: number; low: number; volume?: number; dateStr: string }[],
@@ -1428,13 +1443,64 @@ export async function fetchTaiexKeyLevels(
     };
   };
 
-  // 1. 優先使用 FinMind TaiwanStockPrice (data_id=TAIEX) 官方日 K（取近 385 天以涵蓋完整 240MA 年線）
+  const cacheAndReturn = (computed: TaiexKeyLevelsResult): TaiexKeyLevelsResult => {
+    if (computed.ma20 > 0 && computed.ma240 > 0 && computed.ma20 !== computed.ma240) {
+      taiexLevelsCache = {
+        data: computed,
+        fetchedAt: Date.now(),
+      };
+    }
+    return computed;
+  };
+
+  // 1. 優先使用 Yahoo Finance %5ETWII 日 K 線 (range=2y，美西機房連線快且涵蓋完整 240MA 年線，timeout 放寬至 12000ms)
+  try {
+    const url = 'https://query1.finance.yahoo.com/v8/finance/chart/%5ETWII?range=2y&interval=1d';
+    const res = await fetchWithTimeout(url, { headers: { 'User-Agent': 'Mozilla/5.0' } }, 12000);
+    if (res.ok) {
+      const data = await safeParseJsonResponse(res, 'TAIEX-Klines');
+      const result = data?.chart?.result?.[0];
+      const quote = result?.indicators?.quote?.[0];
+      const timestamps: number[] = Array.isArray(result?.timestamp) ? result.timestamp : [];
+      if (quote && Array.isArray(quote.close)) {
+        const bars: { close: number; high: number; low: number; volume?: number; dateStr: string }[] = [];
+        for (let i = 0; i < quote.close.length; i++) {
+          const c = quote.close[i];
+          // 嚴格過濾 close === null / 非法空資料列
+          if (c !== null && typeof c === 'number' && !isNaN(c) && c > 0) {
+            const rawH = quote.high?.[i];
+            const rawL = quote.low?.[i];
+            const rawV = quote.volume?.[i];
+            const h = rawH !== null && typeof rawH === 'number' && !isNaN(rawH) && rawH > 0 ? rawH : c;
+            const l = rawL !== null && typeof rawL === 'number' && !isNaN(rawL) && rawL > 0 ? rawL : c;
+            const v = rawV !== null && typeof rawV === 'number' && !isNaN(rawV) && rawV > 0 ? rawV : 0;
+            const ts = timestamps[i];
+            let dateStr = '';
+            if (ts && typeof ts === 'number') {
+              dateStr = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Taipei' }).format(new Date(ts * 1000));
+            }
+            bars.push({ close: c, high: h, low: l, volume: v, dateStr });
+          }
+        }
+        if (bars.length >= 20) {
+          const metaPrice = result?.meta?.regularMarketPrice;
+          const validMetaPrice =
+            typeof metaPrice === 'number' && !isNaN(metaPrice) && metaPrice > 0 ? metaPrice : undefined;
+          return cacheAndReturn(computeLevelsFromBars(bars, validMetaPrice, 'SHARES'));
+        }
+      }
+    }
+  } catch (e: any) {
+    console.warn('[TaiexLevels] Yahoo Finance TAIEX fetch failed, falling back to FinMind:', e?.message || e);
+  }
+
+  // 2. 備援使用 FinMind TaiwanStockPrice (data_id=TAIEX) 官方日 K（取近 385 天以涵蓋完整 240MA 年線，timeout 放寬至 12000ms）
   try {
     const d385 = new Date();
     d385.setDate(d385.getDate() - 385);
     const startDate = d385.toISOString().split('T')[0];
     const fmUrl = `https://api.finmindtrade.com/api/v4/data?dataset=TaiwanStockPrice&data_id=TAIEX&start_date=${startDate}&token=${FINMIND_TOKEN}`;
-    const fmRes = await fetchWithTimeout(fmUrl, {}, 7000);
+    const fmRes = await fetchWithTimeout(fmUrl, {}, 12000);
     if (fmRes.ok) {
       const fmJson = await safeParseJsonResponse(fmRes, 'FinMind-TAIEX-Klines');
       if (Array.isArray(fmJson?.data) && fmJson.data.length >= 20) {
@@ -1455,50 +1521,20 @@ export async function fetchTaiexKeyLevels(
           }
         }
         if (fmBars.length >= 20) {
-          return computeLevelsFromBars(fmBars, undefined, hasMoneyCount >= 10 ? 'TWD' : 'SHARES');
+          return cacheAndReturn(computeLevelsFromBars(fmBars, undefined, hasMoneyCount >= 10 ? 'TWD' : 'SHARES'));
         }
       }
     }
   } catch (e: any) {
-    console.warn('[TaiexLevels] FinMind TAIEX fetch failed, falling back to Yahoo Finance:', e?.message || e);
+    console.warn('[TaiexLevels] FinMind TAIEX fallback failed:', e?.message || e);
   }
 
-  // 2. 備援使用 Yahoo Finance %5ETWII 日 K 線 (range=2y 以計算完整 240MA 年線)
-  try {
-    const url = 'https://query1.finance.yahoo.com/v8/finance/chart/%5ETWII?range=2y&interval=1d';
-    const res = await fetchWithTimeout(url, { headers: { 'User-Agent': 'Mozilla/5.0' } }, 7000);
-    if (res.ok) {
-      const data = await safeParseJsonResponse(res, 'TAIEX-Klines');
-      const result = data?.chart?.result?.[0];
-      const quote = result?.indicators?.quote?.[0];
-      const timestamps: number[] = Array.isArray(result?.timestamp) ? result.timestamp : [];
-      if (quote && Array.isArray(quote.close)) {
-        const bars: { close: number; high: number; low: number; volume?: number; dateStr: string }[] = [];
-        for (let i = 0; i < quote.close.length; i++) {
-          const c = quote.close[i];
-          if (typeof c === 'number' && !isNaN(c) && c > 0) {
-            const h = typeof quote.high?.[i] === 'number' && !isNaN(quote.high[i]) ? quote.high[i] : c;
-            const l = typeof quote.low?.[i] === 'number' && !isNaN(quote.low[i]) ? quote.low[i] : c;
-            const v = typeof quote.volume?.[i] === 'number' && !isNaN(quote.volume[i]) ? quote.volume[i] : 0;
-            const ts = timestamps[i];
-            let dateStr = '';
-            if (ts && typeof ts === 'number') {
-              dateStr = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Taipei' }).format(new Date(ts * 1000));
-            }
-            bars.push({ close: c, high: h, low: l, volume: v, dateStr });
-          }
-        }
-        if (bars.length >= 20) {
-          const metaPrice = result?.meta?.regularMarketPrice;
-          const validMetaPrice =
-            typeof metaPrice === 'number' && !isNaN(metaPrice) && metaPrice > 0 ? metaPrice : undefined;
-          return computeLevelsFromBars(bars, validMetaPrice, 'SHARES');
-        }
-      }
-    }
-  } catch (e: any) {
-    console.warn('[TaiexLevels] Failed to fetch TAIEX klines:', e?.message || e);
+  // 若雙來源偶發失敗但記憶體已有前次有效均線快取，優先沿用快取，避免將所有點位覆蓋成現價
+  if (taiexLevelsCache && taiexLevelsCache.data.ma20 !== taiexLevelsCache.data.ma240) {
+    console.warn('[TaiexLevels] Both Yahoo & FinMind failed; serving last valid taiexLevelsCache.');
+    return taiexLevelsCache.data;
   }
+
   const basePrice = currentPrice && currentPrice > 0 ? Number(currentPrice.toFixed(1)) : 0;
   return {
     ma5: basePrice,
