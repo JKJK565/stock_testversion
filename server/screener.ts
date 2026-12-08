@@ -114,6 +114,7 @@ export interface ScreenerDeps {
     settledVolumeLots: number,
     volumeByDate?: Map<string, number>
   ) => Promise<{ dayTradingRatio: number | null; dayTradingLots: number; date: string }>;
+  fetchDispositionStockMap: () => Promise<Map<string, { symbol: string; period: string; reason: string }>>;
 }
 
 let screenerDeps: ScreenerDeps | null = null;
@@ -996,6 +997,7 @@ export async function scanAllMarketTrustBuys(marketRegime?: MarketRegime): Promi
     calculateKD9,
     calculateBeta1Y,
     fetchStockDayTradingRatio,
+    fetchDispositionStockMap,
   } = getDeps();
 
   const marketStatus = getTaipeiMarketStatus();
@@ -1003,12 +1005,16 @@ export async function scanAllMarketTrustBuys(marketRegime?: MarketRegime): Promi
   const todayTaipeiDate = marketStatus.dateString;
   const isBearBrake = Boolean(marketRegime?.isBearMarketBrake);
 
-  // 1. 籌碼基底：盤中直接讀取伺服器已快取之投信連續買超名單（嚴禁呼叫 FinMind）
-  const candidates = await getCachedOrFreshTrustBuys(!isIntraday);
+  // 1. 籌碼基底與官方處置股清單（並行讀取快取，處置股直接剔除不列入推薦與觀察池）
+  const [candidates, dispositionMap] = await Promise.all([
+    getCachedOrFreshTrustBuys(!isIntraday),
+    fetchDispositionStockMap().catch(() => new Map<string, { symbol: string; period: string; reason: string }>()),
+  ]);
 
-  // 【核心過濾 1】：嚴格剔除黑名單與金融保險個股，並排除假突破/法人倒貨股；v4.0.0 納入外資連續鎖碼候選池
+  // 【核心過濾 1】：嚴格剔除黑名單、官方處置股與金融保險個股，並排除假突破/法人倒貨股；v4.0.0 納入外資連續鎖碼候選池
   const validCandidates = candidates.filter((c) => {
     if (isBlacklistedStock(c.code, c.name) || isFinancialStock(c.code, c.name)) return false;
+    if (dispositionMap.has(c.code)) return false;
     const isForeignLocked = (c.consecutiveForeignDays ?? 0) >= 2 && (c.foreignNet5d ?? 0) >= 1500;
     // 嚴格確保符合「投信買超/10日>=300張」或「外資連買>=2日且5日>=1,500張」
     if (c.day2TrustLots <= 0 && c.trustNet10d < 300 && !isForeignLocked) return false;
@@ -1999,14 +2005,18 @@ export async function scanTurnaroundFallback(todayTaipeiDate: string, isIntraday
     calculateBeta1Y,
     getStockIndustryTheme,
     fetchStockDayTradingRatio,
+    fetchDispositionStockMap,
   } = getDeps();
 
   console.log('[Turnaround Scanner] 啟動海外機房備援快篩 (Yahoo 1Y K線並行過濾 + FinMind 個股真實營收/財報)...');
-  const taiexChangePercent = await getTaiexChangePercent();
-  const taiex1YCloses = await getTaiex1YHistoricalCloses();
+  const [taiexChangePercent, taiex1YCloses, dispositionMap] = await Promise.all([
+    getTaiexChangePercent(),
+    getTaiex1YHistoricalCloses(),
+    fetchDispositionStockMap().catch(() => new Map<string, { symbol: string; period: string; reason: string }>()),
+  ]);
 
   const parsedCandidates = await Promise.all(
-    TURNAROUND_FALLBACK_CANDIDATE_CODES.map(async (code) => {
+    TURNAROUND_FALLBACK_CANDIDATE_CODES.filter((code) => !dispositionMap.has(code)).map(async (code) => {
       const exts = ['.TW', '.TWO'];
       for (const ext of exts) {
         try {
@@ -2451,12 +2461,16 @@ export async function scanTurnaroundStocks(): Promise<TurnaroundStockItem[]> {
     calculateBeta1Y,
     getStockIndustryTheme,
     fetchStockDayTradingRatio,
+    fetchDispositionStockMap,
   } = getDeps();
 
   const marketStatus = getTaipeiMarketStatus();
   const todayTaipeiDate = marketStatus.dateString;
-  const taiexChangePercent = await getTaiexChangePercent();
-  const taiex1YCloses = await getTaiex1YHistoricalCloses();
+  const [taiexChangePercent, taiex1YCloses, dispositionMap] = await Promise.all([
+    getTaiexChangePercent(),
+    getTaiex1YHistoricalCloses(),
+    fetchDispositionStockMap().catch(() => new Map<string, { symbol: string; period: string; reason: string }>()),
+  ]);
   const d365 = new Date();
   d365.setDate(d365.getDate() - 365);
   const start365 = d365.toISOString().split('T')[0];
@@ -2470,13 +2484,14 @@ export async function scanTurnaroundStocks(): Promise<TurnaroundStockItem[]> {
     return await scanTurnaroundFallback(todayTaipeiDate, marketStatus.isIntradayTrading);
   }
 
-  // 第二階段：單月 YoY >= 8% 且 累計營收 YoY > 0%（避免單月暴衝曇花一現）
+  // 第二階段：單月 YoY >= 8% 且 累計營收 YoY > 0%（避免單月暴衝曇花一現），同時排除黑名單與官方處置股
   const filteredCandidates = allRevenues.filter((item) => {
     if (item.revenueYoY < 8.0) return false;
     if (item.cumulativeRevenueYoY !== null && item.cumulativeRevenueYoY !== undefined && item.cumulativeRevenueYoY <= 0) {
       return false;
     }
     if (isBlacklistedStock(item.code, item.name)) return false;
+    if (dispositionMap.has(item.code)) return false;
     return true;
   });
 

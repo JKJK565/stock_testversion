@@ -602,7 +602,7 @@ export default function App() {
   // 備份匯出 (JSON 下載)
   const handleExportBackup = useCallback(() => {
     const backupData = {
-      version: '4.7.0',
+      version: '4.8.0',
       exportedAt: new Date().toISOString(),
       initialCapital,
       portfolio,
@@ -968,16 +968,21 @@ export default function App() {
       if (exists) {
         next = prev.filter((w) => w.symbol !== stock.symbol);
       } else {
-        const stopLoss =
+        const rawTargetEntry = Number((stock.suggestedEntryPrice || stock.price).toFixed(2));
+        const rawStopLoss =
           stock.trailingStopPrice && stock.trailingStopPrice > 0
             ? stock.trailingStopPrice
             : stock.stopLossPrice;
+        const safeStopLoss =
+          rawStopLoss > 0 && rawStopLoss < rawTargetEntry
+            ? Number(rawStopLoss.toFixed(2))
+            : Number((Math.min(rawTargetEntry, stock.price) * 0.95).toFixed(1));
         const newItem: WatchRadarItem = {
           symbol: stock.symbol,
           name: stock.name,
           strategyType: 'momentum',
-          targetEntryPrice: Number((stock.suggestedEntryPrice || stock.price).toFixed(2)),
-          stopLossPrice: Number(stopLoss.toFixed(2)),
+          targetEntryPrice: rawTargetEntry,
+          stopLossPrice: safeStopLoss,
           targetPrice: Number(stock.targetPrice.toFixed(2)),
           volumeAvg5d: stock.volumeAvg5d,
           addedAt: new Date().toISOString(),
@@ -1007,16 +1012,21 @@ export default function App() {
           isLeftOrWatch && stock.ma20 !== undefined
             ? Number(stock.ma20.toFixed(1))
             : stock.targetPrice ?? Number((stock.price * 1.35).toFixed(1));
+        const rawTargetEntry = Number((stock.suggestedEntryPrice || stock.price).toFixed(2));
         const resolvedStop =
           stock.trailingStopPrice && stock.trailingStopPrice > 0
             ? stock.trailingStopPrice
             : stock.stopLossPrice;
+        const safeStopLoss =
+          resolvedStop > 0 && resolvedStop < rawTargetEntry
+            ? Number(resolvedStop.toFixed(2))
+            : Number((Math.min(rawTargetEntry, stock.price) * 0.95).toFixed(1));
         const newItem: WatchRadarItem = {
           symbol: stock.symbol,
           name: stock.name,
           strategyType: 'turnaround',
-          targetEntryPrice: Number((stock.suggestedEntryPrice || stock.price).toFixed(2)),
-          stopLossPrice: Number(resolvedStop.toFixed(2)),
+          targetEntryPrice: rawTargetEntry,
+          stopLossPrice: safeStopLoss,
           targetPrice: resolvedTarget,
           volumeAvg5d: stock.volumeAvg5d,
           addedAt: new Date().toISOString(),
@@ -1053,13 +1063,18 @@ export default function App() {
       fromMomentum?.price ||
       fromTurnaround?.price ||
       item.targetEntryPrice;
+    const entryAnchor = item.targetEntryPrice > 0 ? item.targetEntryPrice : livePrice;
+    const safeStopLoss =
+      item.stopLossPrice > 0 && item.stopLossPrice < entryAnchor
+        ? item.stopLossPrice
+        : Number((Math.min(entryAnchor, livePrice > 0 ? livePrice : entryAnchor) * 0.95).toFixed(1));
 
     openAddPortfolioDialog({
       symbol: item.symbol,
       name: item.name,
       currentPrice: livePrice,
-      suggestedEntryPrice: item.targetEntryPrice || livePrice,
-      stopLossPrice: item.stopLossPrice > 0 ? item.stopLossPrice : Number((livePrice * 0.93).toFixed(2)),
+      suggestedEntryPrice: entryAnchor,
+      stopLossPrice: safeStopLoss,
       targetPrice:
         item.targetPrice && item.targetPrice > 0
           ? item.targetPrice
@@ -1774,6 +1789,7 @@ export default function App() {
         holdingTradingDays: diag?.holdingTradingDays,
         revenueYoY: diag?.revenueYoY,
         negativeNewsHits: diag?.negativeNewsHits,
+        officialDisposition: liveQuote?.officialDisposition ?? null,
         healthAlerts,
       };
     });
@@ -3984,22 +4000,41 @@ export default function App() {
                         }
                       }
 
+                      const officialDisp = liveQuote?.officialDisposition ?? null;
                       const isPullbackReady =
-                        item.targetEntryPrice > 0 && Math.abs(distPct) <= 1.5 && changePct > -2.0;
+                        !officialDisp &&
+                        item.targetEntryPrice > 0 &&
+                        Math.abs(distPct) <= 1.5 &&
+                        changePct > -2.0;
                       const isOpenRed = liveQuote?.open ? livePrice >= liveQuote.open : changePct > 0;
                       const isVolumeLaunch =
+                        !officialDisp &&
                         changePct >= 1.5 &&
                         changePct <= 5.0 &&
                         isOpenRed &&
                         volRatio !== null &&
                         volRatio >= 1.2;
+                      const safeStopLoss =
+                        item.targetEntryPrice > 0 &&
+                        (item.stopLossPrice <= 0 || item.stopLossPrice >= item.targetEntryPrice)
+                          ? Number(
+                              (
+                                Math.min(
+                                  item.targetEntryPrice,
+                                  livePrice > 0 ? livePrice : item.targetEntryPrice
+                                ) * 0.95
+                              ).toFixed(1)
+                            )
+                          : item.stopLossPrice;
                       const inPortfolio = portfolio.some((p) => p.symbol === item.symbol);
 
                       return (
                         <div
                           key={item.symbol}
                           className={`p-5 rounded-3xl bg-slate-900 border transition-all shadow-lg space-y-3.5 ${
-                            isPullbackReady || isVolumeLaunch
+                            officialDisp
+                              ? 'border-rose-500/60 shadow-rose-950/30'
+                              : isPullbackReady || isVolumeLaunch
                               ? 'border-emerald-500/60 shadow-emerald-950/30'
                               : 'border-slate-800 hover:border-cyan-500/40'
                           }`}
@@ -4020,6 +4055,14 @@ export default function App() {
                                 >
                                   {item.strategyType === 'turnaround' ? '低基期轉型' : '強勢動能'}
                                 </span>
+                                {officialDisp && (
+                                  <span
+                                    className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-rose-600/25 border border-rose-500/60 text-rose-300"
+                                    title={officialDisp.reason || '官方處置期間（分盤交易、流動性受限，暫不觸發買進）'}
+                                  >
+                                    🚨 處置股警戒（{officialDisp.period}）
+                                  </span>
+                                )}
                                 {isPullbackReady && (
                                   <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-500/20 border border-emerald-500/50 text-emerald-300">
                                     🎯 回測低接訊號
@@ -4094,7 +4137,7 @@ export default function App() {
                             <div className="p-2.5 rounded-xl bg-amber-950/30 border border-amber-900/50">
                               <div className="text-[10px] text-amber-400 mb-0.5">建議防守停損</div>
                               <div className="text-amber-300 font-bold text-sm">
-                                ${item.stopLossPrice > 0 ? item.stopLossPrice.toFixed(1) : '—'}
+                                ${safeStopLoss > 0 ? safeStopLoss.toFixed(1) : '—'}
                               </div>
                               <div className="text-[10px] text-slate-500 mt-0.5">
                                 加入 {item.addedAt.slice(5, 10)}

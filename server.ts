@@ -157,6 +157,7 @@ registerScreenerDeps({
   fetchBatchTWSEMisQuotes,
   getStockHistoricalKlines,
   fetchStockDayTradingRatio,
+  fetchDispositionStockMap,
 });
 registerBriefingDeps({
   getTaipeiDateString,
@@ -177,6 +178,7 @@ registerBriefingDeps({
   calculateMovingAverage,
   estimateIntradayVolume,
   getTurnaroundCachedRevenueYoY: (symbol: string) => turnaroundHistCache.get(symbol)?.revenueYoY,
+  fetchDispositionStockMap,
 });
 registerLineNotifierDeps({
   getTaipeiDateString,
@@ -198,6 +200,7 @@ registerLineNotifierDeps({
   fetchWithTimeout,
   safeParseJsonResponse,
   estimateIntradayVolume,
+  fetchDispositionStockMap,
 });
 
 const app = express();
@@ -2496,6 +2499,182 @@ interface CachedBrokerTrading {
 const brokerTradingCache = new Map<string, CachedBrokerTrading>();
 const BROKER_CACHE_TTL = 5 * 60 * 1000; // 5 minutes cache
 
+// v4.8.0 官方處置股（關禁閉）快取與查詢（每 6 小時更新一次，抓失敗靜默回傳空 Map 不阻塞系統）
+export interface OfficialDispositionInfo {
+  symbol: string;
+  period: string;
+  reason: string;
+}
+
+const DISPOSITION_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
+let dispositionCache: { data: Map<string, OfficialDispositionInfo>; fetchedAt: number; dateStr: string } | null = null;
+
+function parseTaiwanDateTokenToIso(rawToken: string): string | null {
+  const s = rawToken.trim().replace(/\./g, '/').replace(/-/g, '/');
+  // 支援民國年 115/12/04 或 西元年 2026/12/04
+  const slashMatch = /^(\d{2,4})\/(\d{1,2})\/(\d{1,2})$/.exec(s);
+  if (slashMatch) {
+    let year = parseInt(slashMatch[1], 10);
+    const month = parseInt(slashMatch[2], 10);
+    const day = parseInt(slashMatch[3], 10);
+    if (year < 1000) year += 1911;
+    if (year >= 2000 && month >= 1 && month <= 12 && day >= 1 && day <= 31) {
+      return `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+    }
+    return null;
+  }
+  // 支援緊湊格式：1151204 (7碼民國) 或 20261204 (8碼西元)
+  const digits = s.replace(/\D/g, '');
+  if (digits.length === 7) {
+    const year = parseInt(digits.slice(0, 3), 10) + 1911;
+    const month = parseInt(digits.slice(3, 5), 10);
+    const day = parseInt(digits.slice(5, 7), 10);
+    if (month >= 1 && month <= 12 && day >= 1 && day <= 31) {
+      return `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+    }
+  } else if (digits.length === 8) {
+    const year = parseInt(digits.slice(0, 4), 10);
+    const month = parseInt(digits.slice(4, 6), 10);
+    const day = parseInt(digits.slice(6, 8), 10);
+    if (year >= 2000 && month >= 1 && month <= 12 && day >= 1 && day <= 31) {
+      return `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+    }
+  }
+  return null;
+}
+
+function parseDispositionPeriodRange(rawPeriod: string): { start: string; end: string; label: string } | null {
+  const cleaned = String(rawPeriod || '').trim();
+  if (!cleaned) return null;
+  // 常見格式："115/12/01～115/12/14"、"115/12/01~115/12/14"、"1151201~1151214"、"115/12/01 - 115/12/14"
+  const parts = cleaned.split(/[～~－—至]|(?:\s+-\s+)/).map((p) => p.trim()).filter(Boolean);
+  if (parts.length < 2) return null;
+  const start = parseTaiwanDateTokenToIso(parts[0]);
+  const end = parseTaiwanDateTokenToIso(parts[1]);
+  if (!start || !end) return null;
+  const label = `${start.slice(5).replace('-', '/')}~${end.slice(5).replace('-', '/')}`;
+  return { start, end, label };
+}
+
+export async function fetchDispositionStockMap(force = false): Promise<Map<string, OfficialDispositionInfo>> {
+  const todayTaipeiDate = getTaipeiDateString();
+  if (
+    !force &&
+    dispositionCache &&
+    dispositionCache.dateStr === todayTaipeiDate &&
+    Date.now() - dispositionCache.fetchedAt < DISPOSITION_CACHE_TTL_MS
+  ) {
+    return dispositionCache.data;
+  }
+
+  const result = new Map<string, OfficialDispositionInfo>();
+
+  const registerEntry = (rawCode: unknown, rawPeriod: unknown, rawReason: unknown) => {
+    const symbol = String(rawCode || '').trim();
+    if (!/^[1-9][0-9]{3}$/.test(symbol)) return;
+    const range = parseDispositionPeriodRange(String(rawPeriod || ''));
+    if (!range) return;
+    // 僅保留今日台北日期落在處置起迄區間內的標的
+    if (todayTaipeiDate >= range.start && todayTaipeiDate <= range.end) {
+      const reason = String(rawReason || '').replace(/\s+/g, ' ').trim() || '主管機關處置分盤交易';
+      result.set(symbol, {
+        symbol,
+        period: range.label,
+        reason,
+      });
+    }
+  };
+
+  const fetchTwse = async () => {
+    try {
+      // 優先使用 TWSE RWD JSON
+      const res = await fetchWithTimeout(
+        'https://www.twse.com.tw/rwd/zh/announcement/punish?response=json',
+        { headers: { 'User-Agent': 'Mozilla/5.0', Accept: 'application/json' } },
+        8000
+      );
+      if (res.ok) {
+        const json = await safeParseJsonResponse(res, 'TWSE-Punish-RWD');
+        if (Array.isArray(json?.data) && json.data.length > 0) {
+          const fields: string[] = Array.isArray(json.fields) ? json.fields : [];
+          const codeIdx = fields.findIndex((f) => /證券代號|代號/.test(f));
+          const periodIdx = fields.findIndex((f) => /處置起迄時間|起迄/.test(f));
+          const reasonIdx = fields.findIndex((f) => /處置條件|處置原因|處置措施/.test(f));
+          const cIdx = codeIdx >= 0 ? codeIdx : 2;
+          const pIdx = periodIdx >= 0 ? periodIdx : 6;
+          const rIdx = reasonIdx >= 0 ? reasonIdx : 5;
+          for (const row of json.data) {
+            if (!Array.isArray(row)) continue;
+            registerEntry(row[cIdx], row[pIdx], row[rIdx] || row[7]);
+          }
+          return;
+        }
+      }
+    } catch (e: any) {
+      console.warn('[Disposition] TWSE RWD punish fetch failed, trying OpenAPI:', e?.message || e);
+    }
+
+    try {
+      const res = await fetchWithTimeout(
+        'https://openapi.twse.com.tw/v1/announcement/punish',
+        { headers: { 'User-Agent': 'Mozilla/5.0', Accept: 'application/json' } },
+        8000
+      );
+      if (res.ok) {
+        const rows = await safeParseJsonResponse(res, 'TWSE-Punish-OpenAPI');
+        if (Array.isArray(rows)) {
+          for (const r of rows) {
+            registerEntry(
+              r?.Code || r?.證券代號,
+              r?.DispositionPeriod || r?.處置起迄時間,
+              r?.DispositionMeasures || r?.Punish || r?.處置條件 || r?.處置措施
+            );
+          }
+        }
+      }
+    } catch (e: any) {
+      console.warn('[Disposition] TWSE OpenAPI punish fetch failed:', e?.message || e);
+    }
+  };
+
+  const fetchTpex = async () => {
+    try {
+      const res = await fetchWithTimeout(
+        'https://www.tpex.org.tw/openapi/v1/tpex_disposal_information',
+        { headers: { 'User-Agent': 'Mozilla/5.0', Accept: 'application/json' } },
+        8000
+      );
+      if (res.ok) {
+        const rows = await safeParseJsonResponse(res, 'TPEx-Disposal-OpenAPI');
+        if (Array.isArray(rows)) {
+          for (const r of rows) {
+            registerEntry(
+              r?.SecuritiesCompanyCode || r?.Code || r?.證券代號,
+              r?.DispositionPeriod || r?.處置起迄時間,
+              r?.DisposalCondition || r?.Condition || r?.DispositionMeasures || r?.處置原因 || r?.處置措施
+            );
+          }
+        }
+      }
+    } catch (e: any) {
+      console.warn('[Disposition] TPEx disposal fetch failed:', e?.message || e);
+    }
+  };
+
+  try {
+    await Promise.all([fetchTwse(), fetchTpex()]);
+  } catch (e: any) {
+    console.warn('[Disposition] Unexpected error fetching disposition stocks:', e?.message || e);
+  }
+
+  dispositionCache = {
+    data: result,
+    fetchedAt: Date.now(),
+    dateStr: todayTaipeiDate,
+  };
+  return result;
+}
+
 function formatMoney(amount: number): string {
   const isNeg = amount < 0;
   const abs = Math.abs(amount);
@@ -2507,6 +2686,18 @@ function formatMoney(amount: number): string {
     return `${sign}${Math.round(abs / 10000).toLocaleString()} 萬元`;
   }
   return `${sign}${abs.toLocaleString()} 元`;
+}
+
+/**
+ * v4.8.0 統一主力淨買賣超金額文案正負號：
+ * amount >= 0 一律輸出「淨買超 +XXX 萬元」（杜絕淨賣超 +XXX）；amount < 0 一律輸出「淨賣超 -XXX 萬元」
+ */
+function formatSignedNetAmountPhrase(amount: number): string {
+  if (amount < 0) {
+    return `淨賣超 ${formatMoney(-Math.abs(amount))}`;
+  }
+  const formatted = amount > 0 ? formatMoney(amount) : '+0 萬元';
+  return `淨買超 ${formatted}`;
 }
 
 /**
@@ -2608,42 +2799,34 @@ async function fetchBrokerTrading(symbol: string, currentPrice: number) {
         let sentimentLabel = '多空分歧・換手整理';
         let analysis = '前5大成交主力券商多空買賣互見，買賣超張數均勻分布，籌碼處於換手整理階段。';
 
+        const top5NetPhrase = formatSignedNetAmountPhrase(netTop5Amount);
+
         if (majorNetLots < 0) {
           sentiment = 'BEARISH';
           const topSeller = topSellBrokers[0]?.name || '主力券商';
           sentimentLabel = '⚠️ 主力逢高減碼調節出脫（空方警示）';
-          analysis = `主力分點呈現淨賣超 ${Math.abs(majorNetLots).toLocaleString()} 張，前5大成交分點合計淨賣超 ${formatMoney(
-            Math.abs(netTop5Amount)
-          )}，以「${topSeller}」為首之主力出現逢高調節賣壓，主力買賣超佔比達 ${volumeRate}%，需嚴密關注 20MA 防守點位支撐力道。`;
+          analysis = `主力分點呈現淨賣超 -${Math.abs(majorNetLots).toLocaleString()} 張，前5大成交分點合計${top5NetPhrase}，以「${topSeller}」為首之主力出現逢高調節賣壓，主力買賣超佔比達 ${volumeRate}%，需嚴密關注 20MA 防守點位支撐力道。`;
         } else if (majorNetLots > 0 && netTop5Amount < 0) {
           // 嚴禁在前 5 大成交分點合計為淨賣超時，矛盾顯示「🎯 主力大戶積極佈局買超」
           sentiment = 'NEUTRAL';
           const topSeller = topSellBrokers[0]?.name || '短線主力';
           sentimentLabel = '⚠️ 籌碼分歧（短線大戶／外資調節）';
-          analysis = `整體主力分點雖小幅淨買超 ${majorNetLots.toLocaleString()} 張，但成交量前 5 大核心分點合計呈現淨賣超 ${formatMoney(
-            Math.abs(netTop5Amount)
-          )}（以「${topSeller}」等短線大戶／外資逢高調節為主），籌碼出現分歧，切勿盲目追價。`;
+          analysis = `整體主力分點雖小幅淨買超 +${majorNetLots.toLocaleString()} 張，但成交量前 5 大核心分點合計呈現${top5NetPhrase}（以「${topSeller}」等短線大戶／外資逢高調節為主），籌碼出現分歧，切勿盲目追價。`;
         } else if (majorNetLots > 0) {
           sentiment = 'BULLISH';
           const topBuyer = topBuyBrokers[0]?.name || '主力大戶';
           sentimentLabel = '🎯 主力大戶積極佈局買超';
-          analysis = `主力分點淨買超 ${majorNetLots.toLocaleString()} 張，前5大成交分點合計淨買超 ${formatMoney(
-            netTop5Amount
-          )}，以「${topBuyer}」為首等主力積極吸籌，主力買賣超佔比達 ${volumeRate}%，籌碼具備波段向上推升動能。`;
+          analysis = `主力分點淨買超 +${majorNetLots.toLocaleString()} 張，前5大成交分點合計${top5NetPhrase}，以「${topBuyer}」為首等主力積極吸籌，主力買賣超佔比達 ${volumeRate}%，籌碼具備波段向上推升動能。`;
         } else if (netTop5Amount < 0) {
           sentiment = 'BEARISH';
           const topSeller = topSellBrokers[0]?.name || '主力券商';
           sentimentLabel = '⚠️ 籌碼分歧（短線大戶／外資調節）';
-          analysis = `前5大成交分點合計淨賣超 ${formatMoney(
-            Math.abs(netTop5Amount)
-          )}，以「${topSeller}」為首之主力呈現逢高調節出脫，需留意 20MA 支撐。`;
+          analysis = `前5大成交分點合計${top5NetPhrase}，以「${topSeller}」為首之主力呈現逢高調節出脫，需留意 20MA 支撐。`;
         } else if (netTop5Amount > 0) {
           sentiment = 'BULLISH';
           const topBuyer = topBuyBrokers[0]?.name || '主力大戶';
           sentimentLabel = '🎯 前5大分點偏多佈局';
-          analysis = `前5大成交分點合計淨買超 ${formatMoney(
-            netTop5Amount
-          )}，以「${topBuyer}」為首主力偏多佈局。`;
+          analysis = `前5大成交分點合計${top5NetPhrase}，以「${topBuyer}」為首主力偏多佈局。`;
         }
 
         const data = {
@@ -2897,7 +3080,10 @@ app.get('/api/market/quotes', async (req: Request, res: Response) => {
   }
 
   try {
-    const quoteMap = await fetchBatchTWSEMisQuotes(symbols);
+    const [quoteMap, dispositionMap] = await Promise.all([
+      fetchBatchTWSEMisQuotes(symbols),
+      fetchDispositionStockMap().catch(() => new Map<string, OfficialDispositionInfo>()),
+    ]);
     const quotes = symbols.map((code) => {
       const q = quoteMap.get(code);
       const curPrice = q?.price || 0;
@@ -2905,9 +3091,10 @@ app.get('/api/market/quotes', async (req: Request, res: Response) => {
       const change = Number((curPrice - prevClose).toFixed(2));
       const changePercent = prevClose > 0 ? Number(((change / prevClose) * 100).toFixed(2)) : 0;
 
-      // 取得產業主題標籤
+      // 取得產業主題標籤與官方處置股狀態
       const stockName = getStockName(code, q?.name);
       const { industryTheme, isPriorityWhiteList } = getStockIndustryTheme(code, stockName);
+      const officialDisposition = dispositionMap.get(code) || null;
 
       return {
         symbol: code,
@@ -2921,6 +3108,7 @@ app.get('/api/market/quotes', async (req: Request, res: Response) => {
         updateTime: q?.time || '',
         industryTheme,
         isPriorityWhiteList,
+        officialDisposition,
       };
     });
 
@@ -2984,7 +3172,19 @@ app.post('/api/user/watch-radar', async (req: Request, res: Response) => {
     if (!rawList) {
       return res.status(400).json({ error: 'watchRadarList must be an array' });
     }
-    const saved = await saveWatchRadarList(rawList);
+    // v4.8.0 寫入前強制防呆：嚴禁 stopLossPrice >= targetEntryPrice
+    const guardedList = rawList.map((item: any) => {
+      const targetEntry = Number(item?.targetEntryPrice || 0);
+      const stopLoss = Number(item?.stopLossPrice || 0);
+      if (targetEntry > 0 && (stopLoss <= 0 || stopLoss >= targetEntry)) {
+        return {
+          ...item,
+          stopLossPrice: Number((targetEntry * 0.95).toFixed(1)),
+        };
+      }
+      return item;
+    });
+    const saved = await saveWatchRadarList(guardedList);
     return res.json({ success: true, count: saved.length, watchRadarList: saved });
   } catch (err: any) {
     console.error('Error in POST /api/user/watch-radar:', err);
@@ -3153,9 +3353,10 @@ app.get('/api/stocks/:symbol', async (req: Request, res: Response) => {
     const settledVolLots =
       prices.length > 0 ? Math.round(Number(prices[prices.length - 1].Trading_Volume || 0) / 1000) : misQuote?.volumeLots || 0;
 
-    const [brokerTrading, dayTradingInfo] = await Promise.all([
+    const [brokerTrading, dayTradingInfo, dispositionMap] = await Promise.all([
       fetchBrokerTrading(symbol, curPrice),
       fetchStockDayTradingRatio(symbol, settledVolLots, volumeByDate),
+      fetchDispositionStockMap().catch(() => new Map<string, OfficialDispositionInfo>()),
     ]);
 
     const shortTermBrokersSelling = Array.isArray((brokerTrading as any)?.shortTermBrokersSelling)
@@ -3169,6 +3370,19 @@ app.get('/api/stocks/:symbol', async (req: Request, res: Response) => {
         ? `⚠️ 高當沖/隔日沖籌碼凌亂（當沖率 ${dayTradingRatio.toFixed(1)}%）`
         : `⚠️ 高當沖/隔日沖籌碼凌亂（${shortTermBrokersSelling.join('、')}淨賣超${dayTradingRatio !== null ? `・當沖率 ${dayTradingRatio.toFixed(1)}%` : ''}）`
       : undefined;
+
+    // v4.8.0 統一全站建議防守價公式：Math.min(ma20 * 0.97, price * 0.95)，最多不超過現價下方 -8%，嚴格小於 curPrice
+    const stopCandidates: number[] = [];
+    if (ma20 > 0) stopCandidates.push(ma20 * 0.97);
+    if (curPrice > 0) stopCandidates.push(curPrice * 0.95);
+    let unifiedStopLoss = stopCandidates.length > 0 ? Math.min(...stopCandidates) : curPrice * 0.95;
+    if (curPrice > 0) {
+      const floor8Pct = curPrice * 0.92;
+      if (unifiedStopLoss < floor8Pct) unifiedStopLoss = floor8Pct;
+      if (unifiedStopLoss >= curPrice) unifiedStopLoss = curPrice * 0.95;
+    }
+    const unifiedStopLossPrice = Number(unifiedStopLoss.toFixed(1));
+    const officialDisposition = dispositionMap.get(symbol) || null;
 
     return res.json({
       symbol,
@@ -3186,12 +3400,13 @@ app.get('/api/stocks/:symbol', async (req: Request, res: Response) => {
       ma10,
       ma20,
       bias20ma,
-      stopLossPrice: ma20,
+      stopLossPrice: unifiedStopLossPrice,
       atr20,
       atrPct,
       dayTradingRatio,
       isHighDayTrading,
       dayTradingWarning,
+      officialDisposition,
       prices,
       chips,
       brokerTrading,

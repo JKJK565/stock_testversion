@@ -832,7 +832,7 @@ export function WatchlistView({
                     {/* Header */}
                     <div className="flex items-start justify-between gap-3">
                       <div>
-                        <div className="flex items-center gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
                           <h3 className="text-lg font-black text-white">{item.name}</h3>
                           <span className="text-xs font-mono font-bold px-2 py-0.5 rounded bg-slate-800 text-slate-300">
                             {item.symbol}
@@ -840,6 +840,14 @@ export function WatchlistView({
                           {item.strategyType && (
                             <span className="text-[10px] px-2 py-0.5 rounded bg-indigo-500/15 border border-indigo-500/30 text-indigo-300 font-semibold">
                               {item.strategyType === 'turnaround' ? '低基期轉型' : '動能突破'}
+                            </span>
+                          )}
+                          {item.officialDisposition && (
+                            <span
+                              className="text-[10px] px-2 py-0.5 rounded-full border font-bold bg-rose-600/25 border-rose-500/60 text-rose-300"
+                              title={item.officialDisposition.reason || '官方處置期間（分盤交易、流動性受限）'}
+                            >
+                              🚨 處置股警戒（{item.officialDisposition.period}）
                             </span>
                           )}
                           {item.dispositionLabel && (

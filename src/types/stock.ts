@@ -309,6 +309,12 @@ export interface MorningBriefingResponse {
   source?: string;
 }
 
+export interface OfficialDispositionInfo {
+  symbol: string;
+  period: string;
+  reason: string;
+}
+
 export interface PortfolioStockItem {
   id: string;
   symbol: string;
@@ -352,6 +358,7 @@ export interface PortfolioStockItem {
   holdingTradingDays?: number;
   revenueYoY?: number | null;
   negativeNewsHits?: string[];
+  officialDisposition?: OfficialDispositionInfo | null;
 }
 
 export interface WatchRadarItem {
@@ -482,6 +489,7 @@ export interface StockDetailResponse {
   dayTradingRatio?: number | null;
   isHighDayTrading?: boolean;
   dayTradingWarning?: string;
+  officialDisposition?: OfficialDispositionInfo | null;
 }
 
 export interface NotificationItem {

@@ -41,6 +41,7 @@ export interface LineNotifierDeps {
   ) => Promise<globalThis.Response>;
   safeParseJsonResponse: (res: globalThis.Response, contextLabel: string) => Promise<any>;
   estimateIntradayVolume: (curVolumeLots: number, elapsedMinutes: number) => number;
+  fetchDispositionStockMap: () => Promise<Map<string, { symbol: string; period: string; reason: string }>>;
 }
 
 let notifierDeps: LineNotifierDeps | null = null;
@@ -57,9 +58,8 @@ function getDeps(): LineNotifierDeps {
 }
 
 // -------------------------------------------------------------------------
-// LINE Messaging API 主動推播通知模組 (原生 fetch，無須額外套件)
+// Telegram / LINE 主動推播通知模組 (原生 fetch，無須額外套件)
 // -------------------------------------------------------------------------
-export const SITE_PUBLIC_URL = 'https://tw-stock-radar-nlvb.onrender.com/';
 export const lineAlertedToday = new Set<string>();
 let lineAlertLastDate = '';
 export const lineScreenerAlertedToday = new Set<string>();
@@ -121,7 +121,7 @@ function splitTelegramChunks(text: string, maxChunkLen = 3900): string[] {
   }
 
   if (remaining.length > maxChunkLen) {
-    const suffix = `\n\n...(內容過長已截斷，完整戰報請至網頁查看：${SITE_PUBLIC_URL})`;
+    const suffix = '\n\n...(內容過長已截斷)';
     remaining = remaining.slice(0, maxChunkLen - suffix.length) + suffix;
   }
   if (remaining) {
@@ -186,7 +186,7 @@ export async function sendLinePushMessage(text: string): Promise<boolean> {
 
   let safeText = rawText;
   if (safeText.length > 4800) {
-    const suffix = `\n\n...(內容過長已截斷，完整戰報請至網頁查看：${SITE_PUBLIC_URL})`;
+    const suffix = '\n\n...(內容過長已截斷)';
     safeText = safeText.slice(0, 4800 - suffix.length) + suffix;
   }
 
@@ -283,14 +283,13 @@ export function formatMorningBriefingForLine(dateStr: string, markdown: string):
     }
   }
 
-  const footer = `🔗 完整報告與量化選股雷達：\n${SITE_PUBLIC_URL}`;
   if (blocks.length > 0) {
     const header = `📅 ${dateStr} 台股早盤 6 大實戰精華`;
-    return `${header}\n\n${blocks.join('\n\n')}\n\n${footer}`;
+    return `${header}\n\n${blocks.join('\n\n')}`;
   }
 
   const fallbackSummary = markdown.replace(/\*\*/g, '').replace(/^#+\s*/gm, '').trim().slice(0, 1950);
-  return `📅 ${dateStr} 台股早盤 6 大實戰精華\n\n${fallbackSummary}\n\n${footer}`;
+  return `📅 ${dateStr} 台股早盤 6 大實戰精華\n\n${fallbackSummary}`;
 }
 
 /**
@@ -354,8 +353,13 @@ export function formatEveningBriefingForLine(ctx: EveningBriefingContext): strin
           if (item.targetEntryPrice && item.targetEntryPrice > 0) {
             details.push(`買點參考 $${item.targetEntryPrice}`);
           }
-          if (item.stopLossPrice && item.stopLossPrice > 0) {
-            details.push(`防守 $${item.stopLossPrice}`);
+          let safeStop = item.stopLossPrice && item.stopLossPrice > 0 ? item.stopLossPrice : 0;
+          if (item.targetEntryPrice && item.targetEntryPrice > 0 && (safeStop <= 0 || safeStop >= item.targetEntryPrice)) {
+            const refMin = item.price && item.price > 0 ? Math.min(item.targetEntryPrice, item.price) : item.targetEntryPrice;
+            safeStop = Number((refMin * 0.95).toFixed(1));
+          }
+          if (safeStop > 0) {
+            details.push(`防守 $${safeStop}`);
           }
           if (typeof item.score === 'number' && item.score > 0) {
             details.push(`評分 ${item.score}`);
@@ -368,6 +372,7 @@ export function formatEveningBriefingForLine(ctx: EveningBriefingContext): strin
   const section2 = `2️⃣【明日預備關注名單（Top 3）】\n${watchHeaderNote}${watchLines.join('\n')}`;
 
   // 3️⃣ 庫存持股三色燈號診斷
+  const officialDispositions = ctx.officialDispositions || {};
   let section3 = '';
   if (portfolioSymbols.length === 0) {
     section3 = '3️⃣【庫存持股三色燈號診斷】\n• 目前空手（0 檔），保留現金等待止跌訊號';
@@ -378,12 +383,14 @@ export function formatEveningBriefingForLine(ctx: EveningBriefingContext): strin
     const maxReasonLen = portfolioSymbols.length > 5 ? 42 : 68;
     const stockLines = portfolioSymbols.map((sym) => {
       const d = diagnostics[sym];
-      if (!d) return `• ${sym}｜查無診斷數據`;
+      const disp = officialDispositions[sym];
+      const dispBadge = disp ? `｜🚨處置股(${disp.period})` : '';
+      if (!d) return `• ${sym}${dispBadge}｜查無診斷數據`;
       const pnlNum = d.unrealizedPnlPct ?? 0;
       const pnlStr = `${pnlNum >= 0 ? '+' : ''}${pnlNum}%`;
       const light = d.dispositionLabel || '🟢 續抱發酵';
       const reason = (d.dispositionReason || d.diagnosticNote || '').replace(/\s+/g, ' ').slice(0, maxReasonLen);
-      return `• ${d.name}(${sym})｜損益 ${pnlStr}｜${light}\n  原因：${reason}`;
+      return `• ${d.name}(${sym})${dispBadge}｜損益 ${pnlStr}｜${light}\n  原因：${reason}`;
     });
     section3 =
       `3️⃣【庫存持股三色燈號診斷】(${portfolioSymbols.length}檔｜🟢${greenCount} / 🟡${yellowCount} / 🔴${redCount})\n` +
@@ -391,17 +398,14 @@ export function formatEveningBriefingForLine(ctx: EveningBriefingContext): strin
   }
 
   const header = `🌙 ${dateStr} 20:30 台股盤後覆盤與明日預備晚報`;
-  const footer = `🔗 完整覆盤與選股雷達：\n${SITE_PUBLIC_URL}`;
-  const fullText = `${header}\n\n${section1}\n\n${section2}\n\n${section3}\n\n${footer}`;
+  const fullText = `${header}\n\n${section1}\n\n${section2}\n\n${section3}`;
 
   if (fullText.length <= 1500) {
     return fullText;
   }
 
-  // 安全控制總字數於 1,500 字內（保留開頭、三大模組與結尾連結）
-  const budget = Math.max(200, 1480 - footer.length);
-  const body = `${header}\n\n${section1}\n\n${section2}\n\n${section3}`;
-  return `${body.slice(0, budget).trimEnd()}…\n\n${footer}`;
+  // 安全控制總字數於 1,500 字內
+  return `${fullText.slice(0, 1495).trimEnd()}…`;
 }
 
 /**
@@ -427,8 +431,7 @@ export function formatWatchlistBriefingForLine(
   });
 
   const header = `🌙 ${dateStr} 20:30 持股續抱診斷 (${symbols.length}檔)\n統計：🟢${greenCount} 續抱 / 🟡${yellowCount} 觀察 / 🔴${redCount} 出場`;
-  const footer = `🔗 完整籌碼診斷與操作明細：\n${SITE_PUBLIC_URL}`;
-  return `${header}\n\n${lines.join('\n\n')}\n\n${footer}`;
+  return `${header}\n\n${lines.join('\n\n')}`;
 }
 
 /**
@@ -643,7 +646,7 @@ export async function checkPortfolioAlertsAndNotify(): Promise<number> {
     : onlyClimaxSell
     ? `⚠️【爆量出貨警戒】(${todayTaipeiDate} ${taipeiTimeStr})`
     : `🚨【盤中持股風控快訊】(${todayTaipeiDate} ${taipeiTimeStr})`;
-  const message = `${headerTitle}\n\n${lines.join('\n\n')}\n\n🔗 前往調整持股與停損設定：\n${SITE_PUBLIC_URL}`;
+  const message = `${headerTitle}\n\n${lines.join('\n\n')}`;
 
   const sent = await sendLinePushMessage(message);
   if (sent) {
@@ -761,8 +764,7 @@ export async function checkIntradayScreenerAndNotify(options?: { force?: boolean
       `加權指數：${taiexPriceStr} 點 (${chgStr})\n` +
       `關鍵均線：5MA ${ma5Str}｜20MA ${ma20Str}\n` +
       `量能檢核：${volStr}\n` +
-      `操作紀律：大盤處於空頭架構且缺乏出量止跌跡象，系統不硬選標的，嚴禁逆勢接刀，建議空手觀望等待帶量翻紅確認。\n\n` +
-      `🔗 查看大盤結構與觀察名單：\n${SITE_PUBLIC_URL}`;
+      `操作紀律：大盤處於空頭架構且缺乏出量止跌跡象，系統不硬選標的，嚴禁逆勢接刀，建議空手觀望等待帶量翻紅確認。`;
 
     const sent = await sendLinePushMessage(message);
     if (sent && !force) {
@@ -1038,8 +1040,7 @@ export async function checkIntradayScreenerAndNotify(options?: { force?: boolean
   const message =
     `🚀【盤中選股發動快訊】(${todayTaipeiDate} ${taipeiTimeStr}・精選前 ${freshCandidates.length} 檔)\n\n` +
     brakeBanner +
-    `${stockLines.join('\n\n')}\n\n` +
-    `🔗 立即查看完整籌碼與進場錨定：\n${SITE_PUBLIC_URL}`;
+    `${stockLines.join('\n\n')}`;
 
   const sent = await sendLinePushMessage(message);
   if (sent && !force) {
@@ -1115,7 +1116,8 @@ export async function checkWatchRadarAlertsAndNotify(options?: { force?: boolean
   symbols: string[];
   preview: string;
 }> {
-  const { getTaipeiDateString, fetchBatchTWSEMisQuotes, getTaipeiMarketStatus, getStockName } = getDeps();
+  const { getTaipeiDateString, fetchBatchTWSEMisQuotes, getTaipeiMarketStatus, getStockName, fetchDispositionStockMap } =
+    getDeps();
   const force = Boolean(options?.force);
   const todayTaipeiDate = getTaipeiDateString();
 
@@ -1142,7 +1144,10 @@ export async function checkWatchRadarAlertsAndNotify(options?: { force?: boolean
     return { pushed: false, count: 0, symbols: [], preview: '' };
   }
 
-  const quoteMap = await fetchBatchTWSEMisQuotes(symbols);
+  const [quoteMap, dispositionMap] = await Promise.all([
+    fetchBatchTWSEMisQuotes(symbols),
+    fetchDispositionStockMap().catch(() => new Map<string, { symbol: string; period: string; reason: string }>()),
+  ]);
   const marketStatus = getTaipeiMarketStatus();
 
   interface TriggeredRadarItem {
@@ -1157,10 +1162,28 @@ export async function checkWatchRadarAlertsAndNotify(options?: { force?: boolean
   }
 
   const triggered: TriggeredRadarItem[] = [];
+  const dispositionWarnings: Array<{ symbol: string; name: string; period: string; reason: string }> = [];
 
   for (const item of watchList) {
     const symbol = String(item.symbol || '').trim();
     if (!/^[1-9][0-9]{3}$/.test(symbol)) continue;
+
+    // v4.8.0 官方處置股攔截：略過進場買點推播，改於當日僅推播一次處置警戒
+    const disp = dispositionMap.get(symbol);
+    if (disp) {
+      const dispKey = `${todayTaipeiDate}:DISP:${symbol}`;
+      if (force || !lineWatchRadarAlertedToday.has(dispKey)) {
+        const q = quoteMap.get(symbol);
+        dispositionWarnings.push({
+          symbol,
+          name: getStockName(symbol, item.name || q?.name),
+          period: disp.period,
+          reason: disp.reason,
+        });
+      }
+      continue;
+    }
+
     const dedupKey = `${todayTaipeiDate}:${symbol}`;
     if (!force && lineWatchRadarAlertedToday.has(dedupKey)) continue;
 
@@ -1199,20 +1222,29 @@ export async function checkWatchRadarAlertsAndNotify(options?: { force?: boolean
     }
 
     if (reasons.length > 0) {
+      // v4.8.0 推播前強制防呆：若 stopLossPrice >= targetEntryPrice，自動重算為 Math.min(targetEntryPrice, price) * 0.95
+      let safeStopLoss = Number(item.stopLossPrice || 0);
+      if (
+        item.targetEntryPrice > 0 &&
+        (safeStopLoss <= 0 || safeStopLoss >= item.targetEntryPrice)
+      ) {
+        safeStopLoss = Number((Math.min(item.targetEntryPrice, price) * 0.95).toFixed(1));
+      }
+
       triggered.push({
         symbol,
         name: getStockName(symbol, item.name || q.name),
         price,
         changePercent,
         targetEntryPrice: item.targetEntryPrice,
-        stopLossPrice: item.stopLossPrice,
+        stopLossPrice: safeStopLoss,
         estVolumeRatio,
         reasons,
       });
     }
   }
 
-  if (triggered.length === 0) {
+  if (triggered.length === 0 && dispositionWarnings.length === 0) {
     return { pushed: false, count: 0, symbols: [], preview: '' };
   }
 
@@ -1223,37 +1255,51 @@ export async function checkWatchRadarAlertsAndNotify(options?: { force?: boolean
     minute: '2-digit',
   });
 
-  const blocks = triggered.map((t, idx) => {
-    const chgStr = `${t.changePercent >= 0 ? '+' : ''}${t.changePercent.toFixed(2)}%`;
-    const stopStr = t.stopLossPrice > 0 ? `$${t.stopLossPrice}` : '依 20MA / -7% 防守';
-    return (
-      `${idx + 1}. ${t.symbol} ${t.name}｜現價 $${t.price.toFixed(2)} (${chgStr})\n` +
-      `   觸發：${t.reasons.join(' ＋ ')}\n` +
-      `   防守價：${stopStr}${t.targetEntryPrice > 0 ? `｜觀察進場價：$${t.targetEntryPrice}` : ''}`
-    );
-  });
+  const sections: string[] = [];
 
-  const message =
-    `🎯【積極觀察股・進場訊號觸發】(${todayTaipeiDate} ${taipeiTimeStr})\n\n` +
-    `${blocks.join('\n\n')}\n\n` +
-    `🔗 立即前往確認買點並一鍵轉入自選建倉：\n${SITE_PUBLIC_URL}`;
+  if (triggered.length > 0) {
+    const blocks = triggered.map((t, idx) => {
+      const chgStr = `${t.changePercent >= 0 ? '+' : ''}${t.changePercent.toFixed(2)}%`;
+      const stopStr = t.stopLossPrice > 0 ? `$${t.stopLossPrice}` : '依 20MA / -7% 防守';
+      return (
+        `${idx + 1}. ${t.symbol} ${t.name}｜現價 $${t.price.toFixed(2)} (${chgStr})\n` +
+        `   觸發：${t.reasons.join(' ＋ ')}\n` +
+        `   防守價：${stopStr}${t.targetEntryPrice > 0 ? `｜觀察進場價：$${t.targetEntryPrice}` : ''}`
+      );
+    });
+    sections.push(
+      `🎯【積極觀察股・進場訊號觸發】(${todayTaipeiDate} ${taipeiTimeStr})\n\n${blocks.join('\n\n')}`
+    );
+  }
+
+  if (dispositionWarnings.length > 0) {
+    const dispLines = dispositionWarnings.map(
+      (d) => `• ${d.symbol} ${d.name}｜🚨 處置股警戒（${d.period}），已自動暫停買點推播，請留意分盤流動性風險`
+    );
+    sections.push(`🚨【積極觀察清單・處置股提醒】(${todayTaipeiDate} ${taipeiTimeStr})\n${dispLines.join('\n')}`);
+  }
+
+  const message = sections.join('\n\n');
 
   const sent = await sendLinePushMessage(message);
   if (sent && !force) {
     for (const t of triggered) {
       lineWatchRadarAlertedToday.add(`${todayTaipeiDate}:${t.symbol}`);
     }
+    for (const d of dispositionWarnings) {
+      lineWatchRadarAlertedToday.add(`${todayTaipeiDate}:DISP:${d.symbol}`);
+    }
   }
   if (sent) {
     console.log(
-      `[LINE WatchRadar] 🎯 Sent entry alert for ${triggered.length} stocks (${triggered.map((t) => t.symbol).join(', ')}, force=${force}).`
+      `[LINE WatchRadar] 🎯 Sent alert (entry=${triggered.length}, disposition=${dispositionWarnings.length}, force=${force}).`
     );
   }
 
   return {
     pushed: sent,
-    count: triggered.length,
-    symbols: triggered.map((t) => t.symbol),
+    count: triggered.length + dispositionWarnings.length,
+    symbols: [...triggered.map((t) => t.symbol), ...dispositionWarnings.map((d) => d.symbol)],
     preview: message,
   };
 }
@@ -1500,8 +1546,7 @@ export async function checkTaiexKeyLevelsAndNotify(options?: { force?: boolean }
     `📡【大盤關鍵點位即時警報】(${todayTaipeiDate} ${taipeiTimeStr})\n\n` +
     `${triggeredAlerts.map((a) => a.text).join('\n\n')}\n\n` +
     `📊 今日點位基準：R2 ${resistance2}｜R1 ${resistance1}｜Pivot ${pivotPoint}｜S1 ${support1}` +
-    portfolioSection +
-    `\n\n🔗 即時盤勢與持股風控：\n${SITE_PUBLIC_URL}`;
+    portfolioSection;
 
   const sent = await sendLinePushMessage(message);
   if (sent && !force) {

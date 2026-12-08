@@ -69,6 +69,7 @@ export interface BriefingDeps {
   ) => number;
   estimateIntradayVolume: (curVolumeLots: number, elapsedMinutes: number) => number;
   getTurnaroundCachedRevenueYoY: (symbol: string) => number | null | undefined;
+  fetchDispositionStockMap: () => Promise<Map<string, { symbol: string; period: string; reason: string }>>;
 }
 
 let briefingDeps: BriefingDeps | null = null;
@@ -161,6 +162,7 @@ export interface EveningTomorrowWatchItem {
   stopLossPrice?: number;
   score?: number;
   note?: string;
+  dispositionPeriod?: string;
 }
 
 export interface EveningBriefingContext {
@@ -169,6 +171,7 @@ export interface EveningBriefingContext {
   tomorrowWatchTop3: EveningTomorrowWatchItem[];
   portfolioSymbols: string[];
   diagnostics: Record<string, WatchlistStockDiagnostic>;
+  officialDispositions?: Record<string, { period: string; reason: string }>;
 }
 
 // Daily Persistent Morning Briefing Cache
@@ -1548,7 +1551,7 @@ export async function collectEveningReviewContext(params: {
   fetchMomentumStocks?: () => Promise<any[]>;
   fetchTurnaroundStocks?: () => Promise<any[]>;
 }): Promise<EveningBriefingContext> {
-  const { getTaipeiDateString, getLatestSettledTradingDate, getStockName } = getDeps();
+  const { getTaipeiDateString, getLatestSettledTradingDate, getStockName, fetchDispositionStockMap } = getDeps();
   const todayTaipeiDate = getTaipeiDateString();
   const settledDate = getLatestSettledTradingDate();
 
@@ -1574,7 +1577,7 @@ export async function collectEveningReviewContext(params: {
       ),
     ]);
 
-  const [market, inst, marginData, foreignFuturesOI, levels, diagnostics, momentumList, turnaroundList] =
+  const [market, inst, marginData, foreignFuturesOI, levels, diagnostics, momentumList, turnaroundList, dispositionMap] =
     await Promise.all([
       withSafeTimeout(
         getMarketOverview(),
@@ -1625,6 +1628,12 @@ export async function collectEveningReviewContext(params: {
       needScreenerSupplement && params.fetchTurnaroundStocks
         ? withSafeTimeout(params.fetchTurnaroundStocks(), 15000, [] as any[], 'fetchTurnaroundStocks')
         : Promise.resolve([] as any[]),
+      withSafeTimeout(
+        fetchDispositionStockMap(),
+        8000,
+        new Map<string, { symbol: string; period: string; reason: string }>(),
+        'fetchDispositionStockMap'
+      ),
     ]);
 
   const taiexPrice =
@@ -1667,14 +1676,21 @@ export async function collectEveningReviewContext(params: {
     const sym = String(item?.symbol || '').trim();
     if (!/^[1-9][0-9]{3}$/.test(sym) || seenSymbols.has(sym)) continue;
     seenSymbols.add(sym);
+    const disp = dispositionMap.get(sym);
+    const targetEntry = item.targetEntryPrice > 0 ? Number(item.targetEntryPrice.toFixed(1)) : undefined;
+    let safeStop = item.stopLossPrice > 0 ? Number(item.stopLossPrice.toFixed(1)) : undefined;
+    if (targetEntry && (!safeStop || safeStop >= targetEntry)) {
+      safeStop = Number((targetEntry * 0.95).toFixed(1));
+    }
     tomorrowWatchTop3.push({
       symbol: sym,
       name: item.name || getStockName(sym, sym),
       source: 'WATCH_RADAR',
-      tag: '👁️ 積極觀察',
-      targetEntryPrice: item.targetEntryPrice > 0 ? Number(item.targetEntryPrice.toFixed(1)) : undefined,
-      stopLossPrice: item.stopLossPrice > 0 ? Number(item.stopLossPrice.toFixed(1)) : undefined,
+      tag: disp ? `🚨 處置股警戒(${disp.period})` : '👁️ 積極觀察',
+      targetEntryPrice: targetEntry,
+      stopLossPrice: safeStop,
       note: item.note,
+      dispositionPeriod: disp?.period,
     });
   }
 
@@ -1684,7 +1700,7 @@ export async function collectEveningReviewContext(params: {
     if (Array.isArray(momentumList)) {
       for (const s of momentumList) {
         const sym = String(s?.symbol || '').trim();
-        if (!/^[1-9][0-9]{3}$/.test(sym) || seenSymbols.has(sym)) continue;
+        if (!/^[1-9][0-9]{3}$/.test(sym) || seenSymbols.has(sym) || dispositionMap.has(sym)) continue;
         if (!s?.isMatched) continue;
         const score = typeof s?.buyRatingScore === 'number' ? s.buyRatingScore : 0;
         supplementaryCandidates.push({
@@ -1709,7 +1725,7 @@ export async function collectEveningReviewContext(params: {
     if (Array.isArray(turnaroundList)) {
       for (const s of turnaroundList) {
         const sym = String(s?.symbol || '').trim();
-        if (!/^[1-9][0-9]{3}$/.test(sym) || seenSymbols.has(sym)) continue;
+        if (!/^[1-9][0-9]{3}$/.test(sym) || seenSymbols.has(sym) || dispositionMap.has(sym)) continue;
         if (s?.turnaroundTier !== 'RIGHT_BUY') continue;
         const score = typeof s?.buyRatingScore === 'number' ? s.buyRatingScore : 0;
         supplementaryCandidates.push({
@@ -1741,11 +1757,20 @@ export async function collectEveningReviewContext(params: {
     }
   }
 
+  const officialDispositions: Record<string, { period: string; reason: string }> = {};
+  for (const sym of [...portfolioSymbols, ...tomorrowWatchTop3.map((w) => w.symbol)]) {
+    const disp = dispositionMap.get(sym);
+    if (disp) {
+      officialDispositions[sym] = { period: disp.period, reason: disp.reason };
+    }
+  }
+
   return {
     dateStr: todayTaipeiDate,
     marketSummary,
     tomorrowWatchTop3,
     portfolioSymbols,
     diagnostics,
+    officialDispositions,
   };
 }

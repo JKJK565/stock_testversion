@@ -244,6 +244,15 @@ export function StockDetailModal({
                     {highDayTradingText}
                   </span>
                 )}
+
+                {data?.officialDisposition && (
+                  <span
+                    className="text-xs px-2.5 py-0.5 rounded-full font-bold bg-rose-600/25 border border-rose-500/60 text-rose-300 shadow-sm"
+                    title={data.officialDisposition.reason || '官方處置期間（分盤交易、流動性受限）'}
+                  >
+                    🚨 處置股警戒（{data.officialDisposition.period}）
+                  </span>
+                )}
               </div>
 
               {data && (
@@ -544,7 +553,11 @@ export function StockDetailModal({
                         <Activity className="w-4 h-4 text-indigo-400 flex-shrink-0 mt-0.5" />
                         <div className="space-y-0.5">
                           <span className="font-bold text-indigo-200">主力動態綜效評估：</span>
-                          <span className="text-slate-300 leading-relaxed">{brokerSummary.analysis}</span>
+                          <span className="text-slate-300 leading-relaxed">
+                            {brokerSummary.analysis
+                              .replace(/淨賣超\s*\+/g, '淨賣超 -')
+                              .replace(/淨買超\s*-/g, '淨買超 +')}
+                          </span>
                         </div>
                       </div>
                     )}

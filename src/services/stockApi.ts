@@ -6,6 +6,7 @@ import {
   StockDetailResponse,
   WatchlistBriefingResponse,
   WatchRadarItem,
+  OfficialDispositionInfo,
 } from '../types/stock';
 
 /**
@@ -163,6 +164,7 @@ export interface BatchQuoteItem {
   updateTime: string;
   industryTheme?: string;
   isPriorityWhiteList?: boolean;
+  officialDisposition?: OfficialDispositionInfo | null;
 }
 
 /**
