@@ -265,6 +265,44 @@ export function WatchlistView({
     };
   }, [tradeHistory]);
 
+  // 2.5 v5.0.0 量化實測 30 筆復盤統計（依策略與進場大盤環境拆解）
+  const quantReviewStats = useMemo(() => {
+    const summarize = (items: TradeRecordItem[]) => {
+      const count = items.length;
+      let winCount = 0;
+      let netPL = 0;
+      for (const t of items) {
+        const pl = t.netPL ?? t.realizedPL;
+        netPL += pl;
+        if (pl > 0) winCount++;
+      }
+      const winRate = count > 0 ? Number(((winCount / count) * 100).toFixed(1)) : 0;
+      return { count, winCount, winRate, netPL };
+    };
+
+    const momentumTrades = tradeHistory.filter((t) => (t.strategyType || 'momentum') === 'momentum');
+    const turnaroundTrades = tradeHistory.filter((t) => t.strategyType === 'turnaround');
+
+    const bullTrades = tradeHistory.filter((t) => /大盤:多頭/.test(t.notes || ''));
+    const bearTrades = tradeHistory.filter((t) => /大盤:空頭/.test(t.notes || ''));
+    const untaggedTrades = tradeHistory.filter((t) => !/大盤:(多頭|空頭)/.test(t.notes || ''));
+
+    return {
+      totalCount: tradeHistory.length,
+      progressPct: Math.min(100, Number(((tradeHistory.length / 30) * 100).toFixed(1))),
+      isThresholdMet: tradeHistory.length >= 30,
+      byStrategy: {
+        momentum: summarize(momentumTrades),
+        turnaround: summarize(turnaroundTrades),
+      },
+      byMarket: {
+        bull: summarize(bullTrades),
+        bear: summarize(bearTrades),
+        untagged: summarize(untaggedTrades),
+      },
+    };
+  }, [tradeHistory]);
+
   // 3. 操盤手總資產淨值統計 (初始本金 + 已實現損益 + 未實現淨損益)
   const netWorth = initialCapital + historyMetrics.totalRealizedPL + activeMetrics.totalNetPL;
   const netWorthReturnPct = initialCapital > 0 ? Number((((netWorth - initialCapital) / initialCapital) * 100).toFixed(2)) : 0;
@@ -309,6 +347,16 @@ export function WatchlistView({
 
     const todayDate = new Date().toISOString().split('T')[0];
 
+    // v5.0.0：平倉歸檔時保留建倉時的 [實測|大盤:...|評分:...|乖離:...] 結構化標籤
+    const testTagMatch = closingStock.notes?.match(/\[實測\|[^\]]+\]/);
+    const trimmedCloseNote = closeNote.trim();
+    const finalCloseNote =
+      testTagMatch && !trimmedCloseNote.includes('[實測|')
+        ? trimmedCloseNote
+          ? `${trimmedCloseNote} ${testTagMatch[0]}`
+          : testTagMatch[0]
+        : trimmedCloseNote;
+
     if (onClosePosition) {
       onClosePosition(
         {
@@ -328,7 +376,7 @@ export function WatchlistView({
           feeCostTotal: totalFees,
           netPL: realizedPL,
           netReturnPct: returnPct,
-          notes: closeNote,
+          notes: finalCloseNote,
         },
         closingStock.id
       );
@@ -824,6 +872,19 @@ export function WatchlistView({
                 const grossReturnPct = costTotal > 0 ? Number(((grossPL / costTotal) * 100).toFixed(2)) : 0;
                 const netReturnPct = costTotal > 0 ? Number(((netPL / costTotal) * 100).toFixed(2)) : 0;
 
+                // v5.0.0 時間停損提醒：持有 >= 7 天且未實現報酬率介於 -2% ~ +2%（僅紀律提示，不觸發自動賣出）
+                const holdingCalendarDays = (() => {
+                  if (item.entryDate) {
+                    const parsed = new Date(item.entryDate).getTime();
+                    if (!isNaN(parsed)) {
+                      return Math.max(0, Math.floor((Date.now() - parsed) / (1000 * 60 * 60 * 24)));
+                    }
+                  }
+                  return item.holdingTradingDays ?? 0;
+                })();
+                const isTimeStopStagnant =
+                  holdingCalendarDays >= 7 && netReturnPct >= -2 && netReturnPct <= 2;
+
                 return (
                   <div
                     key={item.id}
@@ -898,6 +959,15 @@ export function WatchlistView({
                         </div>
                       </div>
                     </div>
+
+                    {/* v5.0.0 時間停損提醒標籤（僅紀律提醒，不自動賣出） */}
+                    {isTimeStopStagnant && (
+                      <div className="px-3 py-2 rounded-xl bg-amber-500/15 border border-amber-500/50 text-amber-200 text-xs font-bold flex items-center gap-2">
+                        <span>
+                          ⏳ 持有 {holdingCalendarDays} 天動能停滯（±2% 內）・建議評估換股提升資金效率
+                        </span>
+                      </div>
+                    )}
 
                     {/* 5 項交易參數即時編輯 Grid (成本價, 張數, 手續費折數 %, 停損價, 目標價) */}
                     <div className="bg-slate-950/70 p-3 rounded-xl border border-slate-800/80 space-y-2">
@@ -1093,13 +1163,169 @@ export function WatchlistView({
 
       {/* 分頁 B: 已平倉歷史戰績 (Trade Diary Table) */}
       {activeTab === 'history' && (
-        <section className="rounded-3xl bg-slate-900 border border-slate-800 p-5 sm:p-6 shadow-xl space-y-4">
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-slate-800">
-            <div>
-              <h3 className="text-base sm:text-lg font-black text-white flex items-center gap-2">
-                <FileSpreadsheet className="w-5 h-5 text-indigo-400" />
-                已平倉波段歷史戰績表
-              </h3>
+        <div className="space-y-5">
+          {/* v5.0.0 📊 量化實測復盤統計面板 */}
+          <section className="rounded-3xl bg-gradient-to-br from-slate-900 via-slate-900 to-slate-950 border border-indigo-500/30 p-5 sm:p-6 shadow-xl space-y-4">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+              <div>
+                <h3 className="text-base sm:text-lg font-black text-white flex items-center gap-2">
+                  <span>📊 量化實測復盤統計</span>
+                </h3>
+                <p className="text-xs text-slate-400 mt-0.5">
+                  追蹤 30 筆實單基準樣本，拆解策略勝率與多空大盤出手表現
+                </p>
+              </div>
+              <div className="text-xs font-mono font-bold">
+                {quantReviewStats.isThresholdMet ? (
+                  <span className="px-3 py-1 rounded-full bg-emerald-500/15 border border-emerald-500/40 text-emerald-300">
+                    ✅ 已達 30 筆策略驗證門檻
+                  </span>
+                ) : (
+                  <span className="px-3 py-1 rounded-full bg-indigo-500/15 border border-indigo-500/40 text-indigo-300">
+                    實測進度：{quantReviewStats.totalCount} / 30 筆
+                  </span>
+                )}
+              </div>
+            </div>
+
+            {/* 實測進度條 */}
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between text-xs font-mono">
+                <span className="text-slate-300 font-bold">
+                  實測進度：{quantReviewStats.totalCount} / 30 筆
+                </span>
+                <span className={quantReviewStats.isThresholdMet ? 'text-emerald-400 font-bold' : 'text-slate-400'}>
+                  {quantReviewStats.isThresholdMet
+                    ? '✅ 已達 30 筆策略驗證門檻'
+                    : `已完成 ${quantReviewStats.progressPct}%（尚差 ${Math.max(0, 30 - quantReviewStats.totalCount)} 筆）`}
+                </span>
+              </div>
+              <div className="w-full h-2.5 rounded-full bg-slate-950 border border-slate-800 overflow-hidden">
+                <div
+                  className={`h-full rounded-full transition-all duration-300 ${
+                    quantReviewStats.isThresholdMet
+                      ? 'bg-gradient-to-r from-emerald-500 to-teal-400'
+                      : 'bg-gradient-to-r from-indigo-500 via-sky-500 to-emerald-400'
+                  }`}
+                  style={{ width: `${quantReviewStats.progressPct}%` }}
+                />
+              </div>
+            </div>
+
+            {/* 兩組關鍵對比（手機 1 欄、桌機 2 欄） */}
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+              {/* 對比 1：依策略拆解 */}
+              <div className="p-4 rounded-2xl bg-slate-950/85 border border-slate-800 space-y-2.5">
+                <div className="text-xs font-bold text-slate-300 border-b border-slate-800/80 pb-1.5">
+                  依策略拆解
+                </div>
+                <div className="space-y-2 text-xs font-mono">
+                  <div className="flex items-center justify-between gap-2 p-2.5 rounded-xl bg-slate-900/90 border border-slate-800/70">
+                    <span className="font-sans font-bold text-rose-300 whitespace-nowrap">強勢動能</span>
+                    <div className="flex items-center gap-3 text-right">
+                      <span className="text-slate-300">{quantReviewStats.byStrategy.momentum.count} 筆</span>
+                      <span className="text-amber-300 font-bold">
+                        勝率 {quantReviewStats.byStrategy.momentum.winRate}%
+                      </span>
+                      <span
+                        className={`font-black ${
+                          quantReviewStats.byStrategy.momentum.netPL >= 0 ? 'text-rose-400' : 'text-emerald-400'
+                        }`}
+                      >
+                        {quantReviewStats.byStrategy.momentum.netPL >= 0 ? '+' : ''}$
+                        {Math.round(quantReviewStats.byStrategy.momentum.netPL).toLocaleString()}
+                      </span>
+                    </div>
+                  </div>
+                  <div className="flex items-center justify-between gap-2 p-2.5 rounded-xl bg-slate-900/90 border border-slate-800/70">
+                    <span className="font-sans font-bold text-indigo-300 whitespace-nowrap">低基期轉型</span>
+                    <div className="flex items-center gap-3 text-right">
+                      <span className="text-slate-300">{quantReviewStats.byStrategy.turnaround.count} 筆</span>
+                      <span className="text-amber-300 font-bold">
+                        勝率 {quantReviewStats.byStrategy.turnaround.winRate}%
+                      </span>
+                      <span
+                        className={`font-black ${
+                          quantReviewStats.byStrategy.turnaround.netPL >= 0 ? 'text-rose-400' : 'text-emerald-400'
+                        }`}
+                      >
+                        {quantReviewStats.byStrategy.turnaround.netPL >= 0 ? '+' : ''}$
+                        {Math.round(quantReviewStats.byStrategy.turnaround.netPL).toLocaleString()}
+                      </span>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              {/* 對比 2：依進場大盤拆解 */}
+              <div className="p-4 rounded-2xl bg-slate-950/85 border border-slate-800 space-y-2.5">
+                <div className="text-xs font-bold text-slate-300 border-b border-slate-800/80 pb-1.5">
+                  依進場大盤拆解
+                </div>
+                <div className="space-y-2 text-xs font-mono">
+                  <div className="flex items-center justify-between gap-2 p-2.5 rounded-xl bg-slate-900/90 border border-slate-800/70">
+                    <span className="font-sans font-bold text-emerald-300 whitespace-nowrap">多頭盤出手</span>
+                    <div className="flex items-center gap-3 text-right">
+                      <span className="text-slate-300">{quantReviewStats.byMarket.bull.count} 筆</span>
+                      <span className="text-amber-300 font-bold">
+                        勝率 {quantReviewStats.byMarket.bull.winRate}%
+                      </span>
+                      <span
+                        className={`font-black ${
+                          quantReviewStats.byMarket.bull.netPL >= 0 ? 'text-rose-400' : 'text-emerald-400'
+                        }`}
+                      >
+                        {quantReviewStats.byMarket.bull.netPL >= 0 ? '+' : ''}$
+                        {Math.round(quantReviewStats.byMarket.bull.netPL).toLocaleString()}
+                      </span>
+                    </div>
+                  </div>
+                  <div className="flex items-center justify-between gap-2 p-2.5 rounded-xl bg-slate-900/90 border border-slate-800/70">
+                    <span className="font-sans font-bold text-rose-300 whitespace-nowrap">空頭盤出手</span>
+                    <div className="flex items-center gap-3 text-right">
+                      <span className="text-slate-300">{quantReviewStats.byMarket.bear.count} 筆</span>
+                      <span className="text-amber-300 font-bold">
+                        勝率 {quantReviewStats.byMarket.bear.winRate}%
+                      </span>
+                      <span
+                        className={`font-black ${
+                          quantReviewStats.byMarket.bear.netPL >= 0 ? 'text-rose-400' : 'text-emerald-400'
+                        }`}
+                      >
+                        {quantReviewStats.byMarket.bear.netPL >= 0 ? '+' : ''}$
+                        {Math.round(quantReviewStats.byMarket.bear.netPL).toLocaleString()}
+                      </span>
+                    </div>
+                  </div>
+                  {quantReviewStats.byMarket.untagged.count > 0 && (
+                    <div className="flex items-center justify-between gap-2 px-2.5 py-2 rounded-xl bg-slate-900/50 border border-slate-800/50 text-slate-400">
+                      <span className="font-sans font-semibold whitespace-nowrap">未標記舊紀錄</span>
+                      <div className="flex items-center gap-3 text-right">
+                        <span>{quantReviewStats.byMarket.untagged.count} 筆</span>
+                        <span>勝率 {quantReviewStats.byMarket.untagged.winRate}%</span>
+                        <span
+                          className={`font-bold ${
+                            quantReviewStats.byMarket.untagged.netPL >= 0 ? 'text-rose-400/90' : 'text-emerald-400/90'
+                          }`}
+                        >
+                          {quantReviewStats.byMarket.untagged.netPL >= 0 ? '+' : ''}$
+                          {Math.round(quantReviewStats.byMarket.untagged.netPL).toLocaleString()}
+                        </span>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <section className="rounded-3xl bg-slate-900 border border-slate-800 p-5 sm:p-6 shadow-xl space-y-4">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-slate-800">
+              <div>
+                <h3 className="text-base sm:text-lg font-black text-white flex items-center gap-2">
+                  <FileSpreadsheet className="w-5 h-5 text-indigo-400" />
+                  已平倉波段歷史戰績表
+                </h3>
               <p className="text-xs text-slate-400 mt-0.5">
                 完整記錄每一筆交易的進出場價位、持有天數、已實現金額與出場紀律
               </p>
@@ -1295,6 +1521,7 @@ export function WatchlistView({
             </>
           )}
         </section>
+        </div>
       )}
 
       {/* ========================================================================= */}

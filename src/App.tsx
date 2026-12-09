@@ -92,6 +92,8 @@ interface PendingPortfolioDraft {
   change?: number;
   changePercent?: number;
   updateTime?: string;
+  score?: number | null;
+  bias20ma?: number | null;
 }
 
 // 核心供應鏈白名單代號字典（確保產業快篩 100% 精準命中）
@@ -259,8 +261,10 @@ export default function App() {
   // v4.0.0 今日資金熱度 Top 3 族群快速篩選
   const [selectedHotSector, setSelectedHotSector] = useState<string | null>(null);
 
-  // 選股卡片展開折疊狀態
+  // 選股卡片展開折疊狀態（預設全數收合，維持精簡一屏檢視）
   const [expandedCardSymbols, setExpandedCardSymbols] = useState<Record<string, boolean>>({});
+  // v5.0.0 空頭盤視覺硬煞車：預設折疊選股清單以防逆勢接刀
+  const [allowExpandInBearMarket, setAllowExpandInBearMarket] = useState(false);
 
   // Data states
   const [marketData, setMarketData] = useState<MarketOverviewResponse | null>(null);
@@ -525,8 +529,20 @@ export default function App() {
   // 🎯 停利平倉 / 🛑 停損平倉：自動計算已實現損益、持有天數，移入交易日記並即時呼叫 Supabase 持久化
   const handleClosePosition = useCallback(
     async (tradeData: Omit<TradeRecordItem, 'id'>, removePortfolioId: string) => {
+      // 取得該檔持股原本資料，確保平倉歸檔時完整保留 [實測|...] 標籤
+      const targetStock = portfolio.find((p) => p.id === removePortfolioId);
+      const tagMatch = targetStock?.notes?.match(/\[實測\|[^\]]+\]/);
+      const baseCloseNotes = (tradeData.notes || '').trim();
+      const preservedNotes =
+        tagMatch && !baseCloseNotes.includes('[實測|')
+          ? baseCloseNotes
+            ? `${baseCloseNotes} ${tagMatch[0]}`
+            : tagMatch[0]
+          : baseCloseNotes;
+
       const tradeItem: TradeRecordItem = {
         ...tradeData,
+        notes: preservedNotes,
         id: `trade_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
       };
 
@@ -538,8 +554,6 @@ export default function App() {
         return updated;
       });
 
-      // 取得該檔持股原本的 sharesLots，比對本次賣出的 tradeData.sharesLots
-      const targetStock = portfolio.find((p) => p.id === removePortfolioId);
       let nextPortfolio: PortfolioStockItem[];
 
       if (targetStock && targetStock.sharesLots > tradeData.sharesLots) {
@@ -602,7 +616,7 @@ export default function App() {
   // 備份匯出 (JSON 下載)
   const handleExportBackup = useCallback(() => {
     const backupData = {
-      version: '4.9.2',
+      version: '5.0.0',
       exportedAt: new Date().toISOString(),
       initialCapital,
       portfolio,
@@ -871,7 +885,7 @@ export default function App() {
     return 60;
   }, [portfolio]);
 
-  // 開啟「建立自選持股確認」小視窗
+  // 開啟「建立自選持股確認」小視窗（v5.0.0 自動附加量化實測結構化標籤）
   const openAddPortfolioDialog = useCallback(
     (draft: PendingPortfolioDraft) => {
       const safePrice = draft.currentPrice > 0 ? Number(draft.currentPrice.toFixed(2)) : 0;
@@ -884,7 +898,34 @@ export default function App() {
           ? Number(draft.targetPrice.toFixed(2))
           : Number((safePrice * 1.2).toFixed(2));
 
-      setPendingAddDraft(draft);
+      const activeRegime =
+        marketData?.marketRegime ||
+        screenerData?.marketRegime ||
+        turnaroundData?.marketRegime;
+      const isBear = Boolean(activeRegime?.isBearMarketBrake || activeRegime?.isMarketNotStabilized);
+      const scoreLabel =
+        typeof draft.score === 'number' && !isNaN(draft.score)
+          ? String(Math.round(draft.score))
+          : '手動';
+      const computedBias =
+        typeof draft.bias20ma === 'number' && !isNaN(draft.bias20ma)
+          ? draft.bias20ma
+          : draft.ma20 && draft.ma20 > 0 && safePrice > 0
+          ? Number((((safePrice - draft.ma20) / draft.ma20) * 100).toFixed(1))
+          : null;
+      const biasStr =
+        computedBias !== null
+          ? `${computedBias >= 0 ? '+' : ''}${computedBias.toFixed(1)}%`
+          : 'N/A';
+      const testTag = `[實測|大盤:${isBear ? '空頭' : '多頭'}|評分:${scoreLabel}|乖離:${biasStr}]`;
+      const baseDefaultNotes = (draft.defaultNotes || '').trim();
+      const taggedDefaultNotes = baseDefaultNotes.includes('[實測|')
+        ? baseDefaultNotes
+        : baseDefaultNotes
+        ? `${baseDefaultNotes} ${testTag}`
+        : testTag;
+
+      setPendingAddDraft({ ...draft, defaultNotes: taggedDefaultNotes });
       setAddDialogEntryPrice(safePrice);
       setAddDialogLots(1);
       setAddDialogFeeDiscount(getDefaultFeeDiscount());
@@ -892,7 +933,7 @@ export default function App() {
       setAddDialogTargetPrice(safeTarget);
       setAddDialogNotes('');
     },
-    [getDefaultFeeDiscount]
+    [getDefaultFeeDiscount, marketData, screenerData, turnaroundData]
   );
 
   // 確認加入自選並同步至 Supabase
@@ -910,6 +951,14 @@ export default function App() {
         ? Number(addDialogTargetPrice.toFixed(2))
         : pendingAddDraft.targetPrice;
 
+    const trimmedUserNotes = addDialogNotes.trim();
+    const tagMatch = pendingAddDraft.defaultNotes.match(/\[實測\|[^\]]+\]/);
+    const resolvedNotes = trimmedUserNotes
+      ? tagMatch && !trimmedUserNotes.includes('[實測|')
+        ? `${trimmedUserNotes} ${tagMatch[0]}`
+        : trimmedUserNotes
+      : pendingAddDraft.defaultNotes;
+
     const newItem: PortfolioStockItem = {
       id: `${pendingAddDraft.symbol}-${Date.now()}`,
       symbol: pendingAddDraft.symbol,
@@ -924,7 +973,7 @@ export default function App() {
       stopLossPrice,
       targetPrice,
       entryDate: new Date().toISOString().split('T')[0],
-      notes: addDialogNotes.trim() || pendingAddDraft.defaultNotes,
+      notes: resolvedNotes,
       strategyType: pendingAddDraft.strategyType,
       ma5: pendingAddDraft.ma5,
       ma10: pendingAddDraft.ma10,
@@ -1198,6 +1247,12 @@ export default function App() {
       changePercent:
         liveQuote?.changePercent ?? fromMomentum?.changePercent ?? fromTurnaround?.changePercent,
       updateTime: liveQuote?.updateTime,
+      score: fromMomentum?.buyRatingScore ?? fromTurnaround?.buyRatingScore ?? null,
+      bias20ma:
+        fromMomentum?.bias20ma ??
+        (fromTurnaround?.ma20 && fromTurnaround.ma20 > 0
+          ? Number((((livePrice - fromTurnaround.ma20) / fromTurnaround.ma20) * 100).toFixed(1))
+          : null),
     });
   };
 
@@ -1239,6 +1294,8 @@ export default function App() {
       trustNetBuyLots: stock.trustNetLots,
       change: stock.change,
       changePercent: stock.changePercent,
+      score: stock.buyRatingScore ?? null,
+      bias20ma: stock.bias20ma,
     });
   };
 
@@ -1281,6 +1338,11 @@ export default function App() {
       ma20: stock.ma20,
       change: stock.change,
       changePercent: stock.changePercent,
+      score: stock.buyRatingScore ?? null,
+      bias20ma:
+        stock.ma20 && stock.ma20 > 0
+          ? Number((((stock.price - stock.ma20) / stock.ma20) * 100).toFixed(1))
+          : null,
     });
   };
 
@@ -1318,6 +1380,8 @@ export default function App() {
           change: auditData.change,
           changePercent: auditData.changePercent,
           updateTime: auditData.updateTime,
+          score: null,
+          bias20ma: auditData.bias20ma,
         });
         return true;
       }
@@ -2074,7 +2138,7 @@ export default function App() {
 
           {/* 詳細數據折疊區 */}
           {expandedCardSymbols[stock.symbol] && (
-            <div className="mt-3 space-y-3 animate-fadeIn">
+            <div className="mt-3 space-y-3">
               {/* Position Bar */}
               <div>
                 <div className="flex items-center justify-between text-[11px] text-slate-400 mb-1">
@@ -3370,7 +3434,42 @@ export default function App() {
                       </div>
                     );
                   })()
-                ) : (
+                ) : (() => {
+                  const activeRegime = screenerData?.marketRegime || marketData?.marketRegime;
+                  const isBearDefense = Boolean(
+                    activeRegime?.isBearMarketBrake || activeRegime?.isMarketNotStabilized
+                  );
+                  const isCollapsedByBear = isBearDefense && !allowExpandInBearMarket;
+
+                  return (
+                    <div className="space-y-4">
+                      {isBearDefense && (
+                        <div className="p-4 sm:p-5 rounded-3xl bg-gradient-to-r from-rose-950/75 via-amber-950/45 to-slate-900 border-2 border-rose-500/60 shadow-lg flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                          <div className="space-y-1">
+                            <p className="text-sm sm:text-base font-black text-rose-200">
+                              🛑 大盤空頭架構（建議總倉位 0%～10%・暫停開新倉）
+                            </p>
+                            <p className="text-xs text-amber-100/85 leading-relaxed">
+                              系統已自動收合選股清單以防逆勢接刀；若僅為盤後做功課建立觀察名單，請點擊下方展開。
+                            </p>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => setAllowExpandInBearMarket((prev) => !prev)}
+                            className={`px-4 py-2 rounded-xl text-xs font-bold border transition-colors cursor-pointer whitespace-nowrap flex-shrink-0 ${
+                              allowExpandInBearMarket
+                                ? 'bg-slate-800 hover:bg-slate-700 border-slate-600 text-slate-200'
+                                : 'bg-amber-500/20 hover:bg-amber-500/30 border-amber-400/60 text-amber-200'
+                            }`}
+                          >
+                            {allowExpandInBearMarket
+                              ? '重新收合清單'
+                              : `展開選股清單（僅供做功課觀察・${displayedMomentumStocks.length} 檔）`}
+                          </button>
+                        </div>
+                      )}
+
+                      {!isCollapsedByBear && (
                   <div className="grid grid-cols-1 xl:grid-cols-2 gap-4 lg:gap-5">
                     {displayedMomentumStocks.map((stock) => {
                       const inPortfolio = portfolio.some((p) => p.symbol === stock.symbol);
@@ -3407,7 +3506,7 @@ export default function App() {
                                 </button>
                                 {stock.isIntradaySignal ? (
                                   <span className="text-xs px-2.5 py-0.5 rounded-full bg-emerald-500/20 border border-emerald-500/50 text-emerald-300 font-bold flex items-center gap-1.5 shadow-sm whitespace-nowrap flex-shrink-0">
-                                    <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-ping" />
+                                    <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
                                     🟢 盤中進場
                                   </span>
                                 ) : stock.isMatched ? (
@@ -3558,7 +3657,7 @@ export default function App() {
 
                             {/* 詳細數據折疊區 */}
                             {expandedCardSymbols[stock.symbol] && (
-                              <div className="mt-3 space-y-3 animate-fadeIn">
+                              <div className="mt-3 space-y-3">
                                 {/* Quant Indicators Row (5 Dimensions: 3 top + 2 bottom on desktop) */}
                                 <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5 text-center">
                                   <div
@@ -3940,7 +4039,10 @@ export default function App() {
                       );
                     })}
                   </div>
-                )}
+                      )}
+                    </div>
+                  );
+                })()}
               </div>
             )}
 
@@ -3956,11 +4058,48 @@ export default function App() {
                       />
                     ))}
                   </div>
-                ) : (
-                  <>
+                ) : (() => {
+                  const activeRegime = turnaroundData?.marketRegime || marketData?.marketRegime;
+                  const isBearDefense = Boolean(
+                    activeRegime?.isBearMarketBrake || activeRegime?.isMarketNotStabilized
+                  );
+                  const totalTurnaroundCount =
+                    displayedTurnaroundStocks.length + displayedTurnaroundWatchPool.length;
+                  const isCollapsedByBear =
+                    isBearDefense && totalTurnaroundCount > 0 && !allowExpandInBearMarket;
+
+                  return (
+                  <div className="space-y-4">
+                    {isBearDefense && totalTurnaroundCount > 0 && (
+                      <div className="p-4 sm:p-5 rounded-3xl bg-gradient-to-r from-rose-950/75 via-amber-950/45 to-slate-900 border-2 border-rose-500/60 shadow-lg flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                        <div className="space-y-1">
+                          <p className="text-sm sm:text-base font-black text-rose-200">
+                            🛑 大盤空頭架構（建議總倉位 0%～10%・暫停開新倉）
+                          </p>
+                          <p className="text-xs text-amber-100/85 leading-relaxed">
+                            系統已自動收合選股清單以防逆勢接刀；若僅為盤後做功課建立觀察名單，請點擊下方展開。
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => setAllowExpandInBearMarket((prev) => !prev)}
+                          className={`px-4 py-2 rounded-xl text-xs font-bold border transition-colors cursor-pointer whitespace-nowrap flex-shrink-0 ${
+                            allowExpandInBearMarket
+                              ? 'bg-slate-800 hover:bg-slate-700 border-slate-600 text-slate-200'
+                              : 'bg-amber-500/20 hover:bg-amber-500/30 border-amber-400/60 text-amber-200'
+                          }`}
+                        >
+                          {allowExpandInBearMarket
+                            ? '重新收合清單'
+                            : `展開選股清單（僅供做功課觀察・${totalTurnaroundCount} 檔）`}
+                        </button>
+                      </div>
+                    )}
+
+                    {!isCollapsedByBear && (
+                      <>
                     {displayedTurnaroundStocks.length === 0 ? (
                       (() => {
-                        const activeRegime = turnaroundData?.marketRegime || marketData?.marketRegime;
                         const isNotStabilized = Boolean(activeRegime?.isMarketNotStabilized);
                         if (screenerTab === 'matched' && isNotStabilized) {
                           return (
@@ -4027,8 +4166,11 @@ export default function App() {
                         )}
                       </div>
                     )}
-                  </>
-                )}
+                      </>
+                    )}
+                  </div>
+                  );
+                })()}
               </div>
             )}
 
@@ -4362,6 +4504,8 @@ export default function App() {
                 targetPrice: Number((stk.price * 1.2).toFixed(2)),
                 strategyType: 'momentum',
                 defaultNotes: '【主力籌碼觀察】波段追蹤標的',
+                score: null,
+                bias20ma: null,
               });
             }
           }}
