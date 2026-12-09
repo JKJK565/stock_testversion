@@ -22,6 +22,7 @@ import {
   ArrowUpRight,
   ArrowDownRight,
   ShieldCheck,
+  Eye,
 } from 'lucide-react';
 import { StockDetailResponse, BrokerTradeItem } from '../types/stock';
 import { fetchStockDetail } from '../services/stockApi';
@@ -32,6 +33,19 @@ interface StockDetailModalProps {
   onClose: () => void;
   isInPortfolio?: boolean;
   onTogglePortfolio?: (stock: { symbol: string; name: string; price: number; stopLossPrice: number }) => void;
+  isInWatchRadar?: boolean;
+  onToggleWatchRadar?: (payload: {
+    symbol: string;
+    name: string;
+    price: number;
+    ma20?: number;
+    stopLossPrice?: number;
+    targetPrice?: number;
+    strategyType: 'momentum' | 'turnaround';
+    note: string;
+    officialDisposition?: StockDetailResponse['officialDisposition'];
+    source: 'detail';
+  }) => Promise<{ blockedMessage?: string } | void> | void;
 }
 
 export function StockDetailModal({
@@ -40,10 +54,13 @@ export function StockDetailModal({
   onClose,
   isInPortfolio = false,
   onTogglePortfolio,
+  isInWatchRadar = false,
+  onToggleWatchRadar,
 }: StockDetailModalProps) {
   const [data, setData] = useState<StockDetailResponse | null>(null);
   const [isLoading, setIsLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [watchRadarNotice, setWatchRadarNotice] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<'topVolume' | 'topBuy' | 'topSell' | 'institutional' | 'prices'>('topVolume');
 
   // Helper to translate institutional names to Chinese
@@ -159,6 +176,7 @@ export function StockDetailModal({
   };
 
   useEffect(() => {
+    setWatchRadarNotice(null);
     if (isOpen && symbol) {
       loadDetail();
     }
@@ -274,8 +292,8 @@ export function StockDetailModal({
             </div>
           </div>
 
-          {/* Right Action Controls: Price + Toggle Portfolio + Close */}
-          <div className="flex items-center gap-3 self-end sm:self-center">
+          {/* Right Action Controls: Price + Watch Radar + Toggle Portfolio + Close */}
+          <div className="flex flex-wrap items-center justify-end gap-2 sm:gap-3 self-end sm:self-center">
             {data && (
               <div className="text-right">
                 <div className="text-2xl sm:text-3xl font-black text-white font-mono">
@@ -296,6 +314,46 @@ export function StockDetailModal({
               </div>
             )}
 
+            {onToggleWatchRadar && data && (
+              <button
+                type="button"
+                onClick={async () => {
+                  setWatchRadarNotice(null);
+                  const ma20Val = data.ma20 && data.ma20 > 0 ? data.ma20 : 0;
+                  const computedStop =
+                    data.stopLossPrice && data.stopLossPrice > 0
+                      ? data.stopLossPrice
+                      : ma20Val > 0
+                      ? Math.min(ma20Val * 0.97, data.price * 0.95)
+                      : data.price * 0.95;
+                  const result = await onToggleWatchRadar({
+                    symbol: data.symbol,
+                    name: data.name,
+                    price: data.price,
+                    ma20: data.ma20,
+                    stopLossPrice: Number(computedStop.toFixed(1)),
+                    targetPrice: Number((data.price * 1.15).toFixed(1)),
+                    strategyType: 'momentum',
+                    note: '主力籌碼詳情加入觀察',
+                    officialDisposition: data.officialDisposition,
+                    source: 'detail',
+                  });
+                  if (result && result.blockedMessage) {
+                    setWatchRadarNotice(result.blockedMessage);
+                  }
+                }}
+                className={`px-3 py-2 rounded-xl text-xs font-bold flex items-center gap-1.5 transition cursor-pointer border whitespace-nowrap ${
+                  isInWatchRadar
+                    ? 'bg-cyan-500/20 text-cyan-300 border-cyan-500/50 hover:bg-cyan-500/30 shadow-sm shadow-cyan-950/30'
+                    : 'bg-slate-800/80 hover:bg-cyan-950/60 text-cyan-300 border-cyan-500/40'
+                }`}
+                title={isInWatchRadar ? '已在積極觀察清單中，點擊可移出' : '加入積極觀察清單，盤中每 5 分鐘追蹤進場訊號'}
+              >
+                <Eye className="w-4 h-4" />
+                <span>{isInWatchRadar ? '觀察中' : '積極觀察'}</span>
+              </button>
+            )}
+
             {onTogglePortfolio && data && (
               <button
                 onClick={() =>
@@ -306,7 +364,7 @@ export function StockDetailModal({
                     stopLossPrice: data.stopLossPrice || data.ma20 || data.price * 0.95,
                   })
                 }
-                className={`px-3 py-2 rounded-xl text-xs font-bold flex items-center gap-1.5 transition ${
+                className={`px-3 py-2 rounded-xl text-xs font-bold flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap ${
                   isInPortfolio
                     ? 'bg-slate-800 text-rose-400 border border-rose-500/40 hover:bg-slate-750'
                     : 'bg-rose-600 hover:bg-rose-500 text-white shadow-lg shadow-rose-900/30'
@@ -329,7 +387,7 @@ export function StockDetailModal({
 
             <button
               onClick={onClose}
-              className="p-2 rounded-xl bg-slate-800/80 hover:bg-slate-700 text-slate-400 hover:text-white transition"
+              className="p-2 rounded-xl bg-slate-800/80 hover:bg-slate-700 text-slate-400 hover:text-white transition flex-shrink-0 cursor-pointer"
               title="關閉 (ESC)"
             >
               <X className="w-5 h-5" />
@@ -341,6 +399,18 @@ export function StockDetailModal({
         {/* Modal Body                                                               */}
         {/* ========================================================================= */}
         <div className="p-5 sm:p-6 overflow-y-auto space-y-6 flex-1">
+          {watchRadarNotice && (
+            <div className="p-3 rounded-2xl bg-rose-950/60 border border-rose-500/50 text-xs text-rose-200 flex items-center justify-between gap-2">
+              <span className="font-semibold">{watchRadarNotice}</span>
+              <button
+                type="button"
+                onClick={() => setWatchRadarNotice(null)}
+                className="text-rose-300 hover:text-white p-1 cursor-pointer flex-shrink-0"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
           {isLoading ? (
             <div className="py-20 text-center space-y-3">
               <RefreshCw className="w-8 h-8 text-rose-500 animate-spin mx-auto" />
@@ -372,7 +442,13 @@ export function StockDetailModal({
                   </div>
                   <div className="text-[10px] text-slate-400 mt-1">
                     {data.ma5 && data.ma10 && data.ma20 && data.ma5 > data.ma10 && data.ma10 > data.ma20 ? (
-                      <span className="text-rose-400 font-bold">多頭發散排列 (5&gt;10&gt;20)</span>
+                      data.price >= data.ma5 ? (
+                        <span className="text-rose-400 font-bold">多頭發散排列 (價&gt;5&gt;10&gt;20)</span>
+                      ) : data.price < data.ma20 ? (
+                        <span className="text-amber-400 font-bold">均線多頭但跌破月線 (轉弱警示)</span>
+                      ) : (
+                        <span className="text-amber-300">多頭回測整理 (跌破5MA)</span>
+                      )
                     ) : (
                       <span className="text-slate-400">均線震盪整理</span>
                     )}

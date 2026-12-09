@@ -666,6 +666,7 @@ export interface StrategyAuditResponse {
     majorConcentration5dPct?: number;
     topBuyBroker?: string;
   };
+  officialDisposition?: OfficialDispositionInfo | null;
   timestamp: string;
 }
 

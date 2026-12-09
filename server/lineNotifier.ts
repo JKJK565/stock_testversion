@@ -104,6 +104,56 @@ export function getActiveNotificationChannel(): NotificationChannel {
   return 'none';
 }
 
+/**
+ * v4.9.0：統一格式化大盤現報點位、漲跌點數與漲跌幅
+ * 範例：現報 38,626.7 點 (-350.2 點 / -0.90%)
+ */
+function formatTaiexNowText(params: {
+  price?: number | null;
+  change?: number | null;
+  changePercent?: number | null;
+  prevClose?: number | null;
+}): string {
+  const price = Number(params.price || 0);
+  if (price <= 0) return '現報 —';
+
+  const prevClose = Number(params.prevClose || 0);
+  let change: number | null =
+    typeof params.change === 'number' && !isNaN(params.change)
+      ? params.change
+      : prevClose > 0
+      ? price - prevClose
+      : null;
+
+  let changePct: number | null =
+    typeof params.changePercent === 'number' && !isNaN(params.changePercent)
+      ? params.changePercent
+      : prevClose > 0 && change !== null
+      ? (change / prevClose) * 100
+      : null;
+
+  if (change === null && changePct !== null && changePct !== -100) {
+    const estPrev = price / (1 + changePct / 100);
+    change = price - estPrev;
+  }
+
+  const priceStr = price.toLocaleString('en-US', {
+    minimumFractionDigits: 1,
+    maximumFractionDigits: 1,
+  });
+
+  if (change !== null && changePct !== null) {
+    const chgSign = change > 0 ? '+' : '';
+    const pctSign = changePct > 0 ? '+' : '';
+    return `現報 ${priceStr} 點 (${chgSign}${change.toFixed(1)} 點 / ${pctSign}${changePct.toFixed(2)}%)`;
+  }
+  if (changePct !== null) {
+    const pctSign = changePct > 0 ? '+' : '';
+    return `現報 ${priceStr} 點 (${pctSign}${changePct.toFixed(2)}%)`;
+  }
+  return `現報 ${priceStr} 點`;
+}
+
 function splitTelegramChunks(text: string, maxChunkLen = 3900): string[] {
   const chunks: string[] = [];
   let remaining = text.trim();
@@ -682,6 +732,7 @@ export async function checkIntradayScreenerAndNotify(options?: { force?: boolean
     getTurnaroundData,
     passesLiquidityFilter,
     getStockName,
+    fetchRealtimeTWSEIndices,
   } = getDeps();
 
   const force = Boolean(options?.force);
@@ -749,19 +800,31 @@ export async function checkIntradayScreenerAndNotify(options?: { force?: boolean
       };
     }
 
-    const taiexPriceStr = regime?.taiexPrice ? regime.taiexPrice.toLocaleString() : '—';
-    const chgPct = regime?.taiexChangePct ?? 0;
-    const chgStr = `${chgPct >= 0 ? '+' : ''}${chgPct}%`;
+    const rtIndices = await fetchRealtimeTWSEIndices().catch(() => null);
+    const liveTaiex = rtIndices?.taiex;
+    const resolvedTaiexPrice =
+      liveTaiex?.price && liveTaiex.price > 0 ? liveTaiex.price : regime?.taiexPrice ?? 0;
+    const taiexNowText = formatTaiexNowText({
+      price: resolvedTaiexPrice,
+      change: liveTaiex?.change,
+      changePercent:
+        typeof liveTaiex?.changePercent === 'number' && !isNaN(liveTaiex.changePercent)
+          ? liveTaiex.changePercent
+          : regime?.taiexChangePct,
+      prevClose: liveTaiex?.prevClose,
+    });
     const ma5Str = regime?.taiexMa5 ? regime.taiexMa5.toLocaleString() : '—';
     const ma20Str = regime?.taiexMa20 ? regime.taiexMa20.toLocaleString() : '—';
     const volStr =
       regime?.taiexVolumeRatio5d !== null && regime?.taiexVolumeRatio5d !== undefined
-        ? `${regime.taiexVolumeRatio5d}x 五日均量`
+        ? `${regime.taiexVolumeRatio5d.toFixed(2)}x 五日均量`
+        : liveTaiex?.tradeValue && liveTaiex.tradeValue > 0
+        ? `累計成交約 ${(liveTaiex.tradeValue / 1e8).toFixed(1)} 億元`
         : '尚無出量換手訊號';
 
     const message =
       `🛑【盤中風控快訊】大盤尚未出量止跌，空手觀望 (${todayTaipeiDate} ${taipeiTimeStr})\n\n` +
-      `加權指數：${taiexPriceStr} 點 (${chgStr})\n` +
+      `加權指數：${taiexNowText}\n` +
       `關鍵均線：5MA ${ma5Str}｜20MA ${ma20Str}\n` +
       `量能檢核：${volStr}\n` +
       `操作紀律：大盤處於空頭架構且缺乏出量止跌跡象，系統不硬選標的，嚴禁逆勢接刀，建議空手觀望等待帶量翻紅確認。`;
@@ -1116,8 +1179,15 @@ export async function checkWatchRadarAlertsAndNotify(options?: { force?: boolean
   symbols: string[];
   preview: string;
 }> {
-  const { getTaipeiDateString, fetchBatchTWSEMisQuotes, getTaipeiMarketStatus, getStockName, fetchDispositionStockMap } =
-    getDeps();
+  const {
+    getTaipeiDateString,
+    fetchBatchTWSEMisQuotes,
+    getTaipeiMarketStatus,
+    getStockName,
+    fetchDispositionStockMap,
+    fetchRealtimeTWSEIndices,
+    fetchTaiexKeyLevels,
+  } = getDeps();
   const force = Boolean(options?.force);
   const todayTaipeiDate = getTaipeiDateString();
 
@@ -1144,11 +1214,50 @@ export async function checkWatchRadarAlertsAndNotify(options?: { force?: boolean
     return { pushed: false, count: 0, symbols: [], preview: '' };
   }
 
-  const [quoteMap, dispositionMap] = await Promise.all([
+  // v4.9.0 巡檢前先讀取當下大盤狀態（加權現價、漲跌幅、5MA、20MA、量能止跌與否）以啟動大盤空頭煞車
+  const [quoteMap, dispositionMap, realtimeIndices] = await Promise.all([
     fetchBatchTWSEMisQuotes(symbols),
     fetchDispositionStockMap().catch(() => new Map<string, { symbol: string; period: string; reason: string }>()),
+    fetchRealtimeTWSEIndices().catch(() => null),
   ]);
   const marketStatus = getTaipeiMarketStatus();
+
+  let isMarketWeak = false;
+  try {
+    const taiex = realtimeIndices?.taiex;
+    if (taiex && taiex.price > 0) {
+      const levels = await fetchTaiexKeyLevels(taiex.price, taiex.tradeValue);
+      const taiexPrice = Number(taiex.price);
+      const taiexPrevClose = Number(taiex.prevClose || 0);
+      const taiexChangePct =
+        typeof taiex.changePercent === 'number' && !isNaN(taiex.changePercent)
+          ? taiex.changePercent
+          : taiexPrevClose > 0
+          ? Number((((taiexPrice - taiexPrevClose) / taiexPrevClose) * 100).toFixed(2))
+          : Number(levels.latestChangePct || 0);
+      const taiexMa5 = Number(levels.ma5 || 0);
+      const taiexMa20 = Number(levels.ma20 || 0);
+      const taiexVolumeRatio5d =
+        typeof levels.volumeRatio5d === 'number' && !isNaN(levels.volumeRatio5d)
+          ? levels.volumeRatio5d
+          : null;
+      const hasStabilizationSignal =
+        (taiexMa5 > 0 &&
+          taiexPrice >= taiexMa5 &&
+          taiexChangePct > 0 &&
+          (taiexVolumeRatio5d === null || taiexVolumeRatio5d >= 0.85 || taiexChangePct >= 0.8)) ||
+        (taiexChangePct >= 0.6 && (taiexVolumeRatio5d === null || taiexVolumeRatio5d >= 1.05));
+      const isBearUnstabilized =
+        taiexMa5 > 0 &&
+        taiexMa20 > 0 &&
+        taiexPrice < taiexMa5 &&
+        taiexPrice < taiexMa20 &&
+        !hasStabilizationSignal;
+      isMarketWeak = isBearUnstabilized || taiexChangePct <= -1.0;
+    }
+  } catch (err: any) {
+    console.warn('[LINE WatchRadar] Failed to evaluate TAIEX weakness brake:', err?.message || err);
+  }
 
   interface TriggeredRadarItem {
     symbol: string;
@@ -1193,7 +1302,8 @@ export async function checkWatchRadarAlertsAndNotify(options?: { force?: boolean
     const price = q.price;
     const prevClose = q.prevClose > 0 ? q.prevClose : price;
     const changePercent = Number((((price - prevClose) / prevClose) * 100).toFixed(2));
-    const openPrice = q.open && q.open > 0 ? q.open : prevClose;
+    const hasValidOpen = Boolean(q.open && q.open > 0);
+    const openPrice = hasValidOpen ? q.open : prevClose;
 
     const avg5dLots = await resolveAvg5dVolumeLots(symbol, item.volumeAvg5d);
     let estVolumeRatio = 0;
@@ -1208,17 +1318,29 @@ export async function checkWatchRadarAlertsAndNotify(options?: { force?: boolean
 
     const reasons: string[] = [];
 
-    // 1) 回測低接訊號：現價回測至 targetEntryPrice ±1.5% 區間內、當日跌幅 > -2%，且未開高走低長黑砸盤 (price >= openPrice * 0.985)
-    if (item.targetEntryPrice > 0) {
-      const distPct = Math.abs(((price - item.targetEntryPrice) / item.targetEntryPrice) * 100);
-      if (distPct <= 1.5 && changePercent > -2.0 && price >= openPrice * 0.985) {
-        reasons.push(`回測低接訊號（距目標進場 $${item.targetEntryPrice} 僅 ${distPct.toFixed(2)}%，守穩不破）`);
+    if (isMarketWeak) {
+      // v4.9.0 大盤弱勢煞車：暫停一般回測低接訊號，僅允許「逆勢帶量起漲」紅 K 標的
+      if (changePercent >= 1.5 && estVolumeRatio >= 1.3 && price >= openPrice) {
+        reasons.push(
+          `逆勢帶量起漲（紅 K 漲 +${changePercent.toFixed(2)}%、預估量比 ${estVolumeRatio}x）`
+        );
       }
-    }
+    } else {
+      // 1) 回測低接訊號（v4.9.0 新增當日紅 K 止跌確認：changePercent >= 0 且若有開盤價須 price >= openPrice）
+      if (item.targetEntryPrice > 0) {
+        const distPct = Math.abs(((price - item.targetEntryPrice) / item.targetEntryPrice) * 100);
+        const isRedKStopDrop = changePercent >= 0 && (!hasValidOpen || price >= q.open);
+        if (distPct <= 1.5 && isRedKStopDrop) {
+          reasons.push(
+            `回測低接訊號（距目標進場 $${item.targetEntryPrice} 僅 ${distPct.toFixed(2)}%，紅K止跌守穩）`
+          );
+        }
+      }
 
-    // 2) 出量起漲訊號：當日漲幅落在 +1.5% ~ +5.0%、收紅 K (現價 >= 開盤價) 且預估量比 >= 1.2x
-    if (changePercent >= 1.5 && changePercent <= 5.0 && price >= openPrice && estVolumeRatio >= 1.2) {
-      reasons.push(`出量起漲訊號（紅 K 漲 ${changePercent >= 0 ? '+' : ''}${changePercent}%、預估量比 ${estVolumeRatio}x）`);
+      // 2) 出量起漲訊號：當日漲幅落在 +1.5% ~ +5.0%、收紅 K (現價 >= 開盤價) 且預估量比 >= 1.2x
+      if (changePercent >= 1.5 && changePercent <= 5.0 && price >= openPrice && estVolumeRatio >= 1.2) {
+        reasons.push(`出量起漲訊號（紅 K 漲 ${changePercent >= 0 ? '+' : ''}${changePercent}%、預估量比 ${estVolumeRatio}x）`);
+      }
     }
 
     if (reasons.length > 0) {
@@ -1267,9 +1389,17 @@ export async function checkWatchRadarAlertsAndNotify(options?: { force?: boolean
         `   防守價：${stopStr}${t.targetEntryPrice > 0 ? `｜觀察進場價：$${t.targetEntryPrice}` : ''}`
       );
     });
-    sections.push(
-      `🎯【積極觀察股・進場訊號觸發】(${todayTaipeiDate} ${taipeiTimeStr})\n\n${blocks.join('\n\n')}`
-    );
+    if (isMarketWeak) {
+      sections.push(
+        `⚡【大盤弱勢・逆勢抗跌觀察】(${todayTaipeiDate} ${taipeiTimeStr})\n` +
+          `⚠️ 大盤目前偏弱，僅提示逆勢帶量紅K標的，進場請嚴控倉位與停損。\n\n` +
+          `${blocks.join('\n\n')}`
+      );
+    } else {
+      sections.push(
+        `🎯【積極觀察股・進場訊號觸發】(${todayTaipeiDate} ${taipeiTimeStr})\n\n${blocks.join('\n\n')}`
+      );
+    }
   }
 
   if (dispositionWarnings.length > 0) {
@@ -1354,17 +1484,17 @@ export async function checkTaiexKeyLevelsAndNotify(options?: { force?: boolean }
     return { pushed: false, events: [], snapshot: null, preview: '' };
   }
 
-  // 每日鎖定一次 R1 / R2 / Pivot / S1 / 20MA，確保盤中判定基準一致不飄移
+  // 每日鎖定一次 R1 / R2 / Pivot / S1 / 20MA，確保盤中判定基準一致不飄移；同時即時計算盤中預估量能比
+  const liveLevels = await fetchTaiexKeyLevels(taiex.price, taiex.tradeValue).catch(() => null);
   if (!dailyLockedTaiexLevels || dailyLockedTaiexLevels.date !== todayTaipeiDate) {
-    const levels = await fetchTaiexKeyLevels(taiex.price, taiex.tradeValue);
-    if (levels.pivotPoint > 0) {
+    if (liveLevels && liveLevels.pivotPoint > 0) {
       dailyLockedTaiexLevels = {
         date: todayTaipeiDate,
-        pivotPoint: levels.pivotPoint,
-        resistance1: levels.resistance1,
-        resistance2: levels.resistance2,
-        support1: levels.support1,
-        ma20: levels.ma20,
+        pivotPoint: liveLevels.pivotPoint,
+        resistance1: liveLevels.resistance1,
+        resistance2: liveLevels.resistance2,
+        support1: liveLevels.support1,
+        ma20: liveLevels.ma20,
       };
     }
   }
@@ -1377,6 +1507,16 @@ export async function checkTaiexKeyLevelsAndNotify(options?: { force?: boolean }
   const price = Number(taiex.price.toFixed(1));
   const high = Number((taiex.high && taiex.high > 0 ? Math.max(taiex.high, price) : price).toFixed(1));
   const low = Number((taiex.low && taiex.low > 0 ? Math.min(taiex.low, price) : price).toFixed(1));
+  const taiexNowText = formatTaiexNowText({
+    price,
+    change: taiex.change,
+    changePercent: taiex.changePercent,
+    prevClose: taiex.prevClose,
+  });
+  const liveVolRatio5d =
+    liveLevels && typeof liveLevels.volumeRatio5d === 'number' && !isNaN(liveLevels.volumeRatio5d) && liveLevels.volumeRatio5d > 0
+      ? liveLevels.volumeRatio5d
+      : null;
 
   const snapshot = { price, high, low, pivotPoint, resistance1, resistance2, support1, ma20 };
 
@@ -1402,7 +1542,7 @@ export async function checkTaiexKeyLevelsAndNotify(options?: { force?: boolean }
       triggeredAlerts.push({
         key: r2Key,
         code: 'BREAKOUT_R2',
-        text: `🟢【大盤突破壓力】加權站穩第二重壓 R2 (${resistance2} 點，現報 ${price} 點，已連續站穩 10 分鐘)，多單可續抱觀察`,
+        text: `🟢【大盤突破壓力】加權站穩第二重壓 R2 (${resistance2} 點，${taiexNowText}，已連續站穩 10 分鐘)，多單可續抱觀察`,
       });
     }
   } else if (resistance1 > 0 && (taiexBreakoutStreak.r1Count >= 2 || (force && price >= resistance1 * 1.002))) {
@@ -1410,7 +1550,7 @@ export async function checkTaiexKeyLevelsAndNotify(options?: { force?: boolean }
       triggeredAlerts.push({
         key: r1Key,
         code: 'BREAKOUT_R1',
-        text: `🟢【大盤突破壓力】加權站穩第一壓力 R1 (${resistance1} 點，現報 ${price} 點，已連續站穩 10 分鐘)，多單可續抱觀察`,
+        text: `🟢【大盤突破壓力】加權站穩第一壓力 R1 (${resistance1} 點，${taiexNowText}，已連續站穩 10 分鐘)，多單可續抱觀察`,
       });
     }
   }
@@ -1430,7 +1570,7 @@ export async function checkTaiexKeyLevelsAndNotify(options?: { force?: boolean }
       triggeredAlerts.push({
         key: rejectKey,
         code: 'REJECT_RESISTANCE',
-        text: `⚠️【大盤測壓失敗】高點 ${high} 遇壓（${rejectedTarget.label} ${rejectedTarget.level}）拉回至 ${price}（回落 ${Math.round(pullbackPts)} 點 / -${pullbackPct}%，留長上影線），建議獲利持股分批減碼`,
+        text: `⚠️【大盤測壓失敗】高點 ${high} 遇壓（${rejectedTarget.label} ${rejectedTarget.level}）拉回，${taiexNowText}（自高點回落 ${Math.round(pullbackPts)} 點 / -${pullbackPct}%，留長上影線），建議獲利持股分批減碼`,
       });
     }
   }
@@ -1443,7 +1583,7 @@ export async function checkTaiexKeyLevelsAndNotify(options?: { force?: boolean }
       triggeredAlerts.push({
         key: breakS1Key,
         code: 'BREAK_S1',
-        text: `🛑【大盤失守支撐】加權跌破關鍵支撐 S1 (${support1} 點，現報 ${price} 點)，啟動防守減碼紀律`,
+        text: `🛑【大盤失守支撐】加權跌破關鍵支撐 S1 (${support1} 點，${taiexNowText})，啟動防守減碼紀律`,
       });
     }
   } else if (pivotPoint > 0 && price <= pivotPoint * 0.998) {
@@ -1451,7 +1591,7 @@ export async function checkTaiexKeyLevelsAndNotify(options?: { force?: boolean }
       triggeredAlerts.push({
         key: breakPivotKey,
         code: 'BREAK_PIVOT',
-        text: `🛑【大盤失守支撐】加權跌破多空分水嶺 Pivot (${pivotPoint} 點，現報 ${price} 點)，啟動防守減碼紀律`,
+        text: `🛑【大盤失守支撐】加權跌破多空分水嶺 Pivot (${pivotPoint} 點，${taiexNowText})，啟動防守減碼紀律`,
       });
     }
   }
@@ -1542,10 +1682,20 @@ export async function checkTaiexKeyLevelsAndNotify(options?: { force?: boolean }
     console.warn('[LINE TAIEX Levels] Failed to enrich portfolio status:', err?.message || err);
   }
 
+  const volumeStatusLine =
+    liveVolRatio5d !== null
+      ? `📈 盤中預估量能：約 ${liveVolRatio5d.toFixed(2)}x 五日均量`
+      : taiex.tradeValue && taiex.tradeValue > 0
+      ? `📈 盤中預估量能：累計成交金額約 ${(taiex.tradeValue / 1e8).toFixed(1)} 億元`
+      : taiex.volume && taiex.volume > 0
+      ? `📈 盤中預估量能：累計成交金額約 ${Number(taiex.volume).toFixed(1)} 億元`
+      : `📈 盤中預估量能：待交易所量能更新`;
+
   const message =
     `📡【大盤關鍵點位即時警報】(${todayTaipeiDate} ${taipeiTimeStr})\n\n` +
     `${triggeredAlerts.map((a) => a.text).join('\n\n')}\n\n` +
-    `📊 今日點位基準：R2 ${resistance2}｜R1 ${resistance1}｜Pivot ${pivotPoint}｜S1 ${support1}` +
+    `📊 今日點位基準：R2 ${resistance2}｜R1 ${resistance1}｜Pivot ${pivotPoint}｜S1 ${support1}\n` +
+    `${volumeStatusLine}` +
     portfolioSection;
 
   const sent = await sendLinePushMessage(message);
@@ -1554,6 +1704,10 @@ export async function checkTaiexKeyLevelsAndNotify(options?: { force?: boolean }
       lineTaiexLevelAlertedToday.add(a.key);
       if (a.code === 'BREAKOUT_R2') {
         lineTaiexLevelAlertedToday.add(r1Key);
+      }
+      // v4.9.0：跌破 S1 同時鎖定當日 BREAK_PIVOT，避免盤中小反彈站回 S1 但仍在 Pivot 下方時重複誤報
+      if (a.code === 'BREAK_S1') {
+        lineTaiexLevelAlertedToday.add(breakPivotKey);
       }
     }
   }

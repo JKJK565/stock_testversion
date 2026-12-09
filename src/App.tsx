@@ -602,7 +602,7 @@ export default function App() {
   // 備份匯出 (JSON 下載)
   const handleExportBackup = useCallback(() => {
     const backupData = {
-      version: '4.8.0',
+      version: '4.9.0',
       exportedAt: new Date().toISOString(),
       initialCapital,
       portfolio,
@@ -1051,6 +1051,110 @@ export default function App() {
       saveWatchRadarListToServer(next);
       return next;
     });
+  };
+
+  // v4.9.0：從個股體檢視窗或個股詳情視窗切換加入／移出「👁️ 積極觀察清單」（含官方處置股攔截與 Supabase 同步）
+  const handleToggleWatchRadarFromLookup = async (payload: {
+    symbol: string;
+    name?: string;
+    price: number;
+    ma20?: number;
+    suggestedEntryPrice?: number;
+    stopLossPrice?: number;
+    targetPrice?: number;
+    volumeAvg5d?: number;
+    strategyType?: 'momentum' | 'turnaround';
+    note?: string;
+    officialDisposition?: { symbol: string; period: string; reason: string } | null;
+    source?: 'audit' | 'detail';
+  }): Promise<{ blockedMessage?: string }> => {
+    const cleanSymbol = String(payload.symbol || '').trim();
+    if (!cleanSymbol) return {};
+
+    const alreadyExists = watchRadarList.some((w) => w.symbol === cleanSymbol);
+    if (alreadyExists) {
+      setWatchRadarList((prev) => {
+        const next = prev.filter((w) => w.symbol !== cleanSymbol);
+        try {
+          localStorage.setItem('tw_swing_watch_radar', JSON.stringify(next));
+        } catch {}
+        saveWatchRadarListToServer(next);
+        return next;
+      });
+      return {};
+    }
+
+    // 沿用 v4.8.0 官方處置股檢查邏輯：處置期間阻止加入積極觀察並提示原因
+    let disposition =
+      payload.officialDisposition ??
+      watchRadarQuotes[cleanSymbol]?.officialDisposition ??
+      watchlistQuotes[cleanSymbol]?.officialDisposition ??
+      null;
+
+    if (payload.officialDisposition === undefined && !disposition) {
+      try {
+        const quotes = await fetchBatchQuotes([cleanSymbol]);
+        const matched = quotes.find((q) => q.symbol === cleanSymbol);
+        if (matched?.officialDisposition) {
+          disposition = matched.officialDisposition;
+        }
+      } catch {}
+    }
+
+    if (disposition) {
+      const blockedMessage = `🚨 ${cleanSymbol} ${payload.name || ''} 目前為官方處置股（${disposition.period}｜${
+        disposition.reason || '分盤交易流動性受限'
+      }），已自動阻止加入積極觀察清單。`;
+      setErrorMessage(blockedMessage);
+      setTimeout(() => setErrorMessage(null), 6000);
+      return { blockedMessage };
+    }
+
+    const basePrice = Number(payload.price || 0);
+    const rawTargetEntry = Number(
+      (payload.suggestedEntryPrice && payload.suggestedEntryPrice > 0
+        ? payload.suggestedEntryPrice
+        : basePrice
+      ).toFixed(2)
+    );
+    const ma20Val = payload.ma20 && payload.ma20 > 0 ? payload.ma20 : 0;
+    const unifiedStop =
+      ma20Val > 0 ? Math.min(ma20Val * 0.97, basePrice * 0.95) : basePrice * 0.95;
+    const preferredStop =
+      payload.stopLossPrice && payload.stopLossPrice > 0 ? payload.stopLossPrice : unifiedStop;
+    const safeStopLoss =
+      preferredStop > 0 && preferredStop < rawTargetEntry
+        ? Number(preferredStop.toFixed(1))
+        : Number((Math.min(rawTargetEntry, basePrice > 0 ? basePrice : rawTargetEntry) * 0.95).toFixed(1));
+    const resolvedTarget =
+      payload.targetPrice && payload.targetPrice > 0
+        ? Number(payload.targetPrice.toFixed(1))
+        : Number((basePrice * 1.15).toFixed(1));
+
+    const newItem: WatchRadarItem = {
+      symbol: cleanSymbol,
+      name: payload.name || `股票${cleanSymbol}`,
+      strategyType: payload.strategyType || 'momentum',
+      targetEntryPrice: rawTargetEntry,
+      stopLossPrice: safeStopLoss,
+      targetPrice: resolvedTarget,
+      volumeAvg5d: payload.volumeAvg5d,
+      addedAt: new Date().toISOString(),
+      note:
+        payload.note ||
+        (payload.source === 'audit' ? '個股體檢加入觀察' : '主力籌碼詳情加入觀察'),
+    };
+
+    setWatchRadarList((prev) => {
+      if (prev.some((w) => w.symbol === cleanSymbol)) return prev;
+      const next = [newItem, ...prev];
+      try {
+        localStorage.setItem('tw_swing_watch_radar', JSON.stringify(next));
+      } catch {}
+      saveWatchRadarListToServer(next);
+      return next;
+    });
+    return {};
   };
 
   const handleConvertWatchRadarToPortfolio = (item: WatchRadarItem) => {
@@ -2023,24 +2127,26 @@ export default function App() {
                   </div>
                 </div>
 
-                <div
-                  className={`p-2.5 rounded-xl border text-xs ${
-                    stock.isSafeBottom
-                      ? 'bg-purple-500/10 border-purple-500/30 text-purple-300'
-                      : stock.price < stock.stopLossPrice
-                      ? 'bg-rose-950/25 border-rose-800/40 text-rose-300'
-                      : 'bg-slate-950 border-slate-800 text-slate-400'
-                  }`}
-                >
-                  <div className="text-[10px] text-slate-500 mb-0.5 truncate">20MA 剛性安全閥</div>
-                  <div className="font-bold truncate">
-                    {stock.isSafeBottom
-                      ? '站上20MA微揚'
-                      : stock.price < stock.stopLossPrice
-                      ? '跌破20MA弱勢'
-                      : '均線整理中'}
-                  </div>
-                </div>
+                {(() => {
+                  const hasMa20 = typeof stock.ma20 === 'number' && stock.ma20 > 0;
+                  const isAboveMa20 = hasMa20 ? stock.price >= stock.ma20! : Boolean(stock.isSafeBottom);
+                  return (
+                    <div
+                      className={`p-2.5 rounded-xl border text-xs ${
+                        isAboveMa20
+                          ? 'bg-purple-500/10 border-purple-500/30 text-purple-300'
+                          : stock.price < stock.stopLossPrice
+                          ? 'bg-rose-950/25 border-rose-800/40 text-rose-300'
+                          : 'bg-slate-950 border-slate-800 text-slate-400'
+                      }`}
+                    >
+                      <div className="text-[10px] text-slate-500 mb-0.5 truncate">20MA 剛性安全閥</div>
+                      <div className="font-bold truncate">
+                        {isAboveMa20 ? '站上20MA微揚' : '月線下築底觀察'}
+                      </div>
+                    </div>
+                  );
+                })()}
 
                 {/* 20日 ATR% 波動度 */}
                 <div className="p-2.5 rounded-xl border text-xs bg-slate-950 border-slate-800 text-slate-300">
@@ -4225,6 +4331,8 @@ export default function App() {
           isOpen={isStockDetailOpen}
           onClose={handleCloseStockDetail}
           isInPortfolio={portfolio.some((p) => p.symbol === selectedStockSymbol)}
+          isInWatchRadar={watchRadarList.some((w) => w.symbol === selectedStockSymbol)}
+          onToggleWatchRadar={handleToggleWatchRadarFromLookup}
           onTogglePortfolio={(stk) => {
             const exists = portfolio.some((p) => p.symbol === stk.symbol);
             if (exists) {
@@ -4260,6 +4368,9 @@ export default function App() {
           onAddToPortfolio={handleOpenAddPortfolioFromAudit}
           isInPortfolio={auditSymbol ? portfolio.some((p) => p.symbol === auditSymbol) : false}
           portfolioSymbols={portfolio.map((p) => p.symbol)}
+          isInWatchRadar={auditSymbol ? watchRadarList.some((w) => w.symbol === auditSymbol) : false}
+          watchRadarSymbols={watchRadarList.map((w) => w.symbol)}
+          onToggleWatchRadar={handleToggleWatchRadarFromLookup}
         />
       )}
 

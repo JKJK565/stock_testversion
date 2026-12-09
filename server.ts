@@ -3264,6 +3264,31 @@ app.post('/api/watchlist/portfolio', async (req: Request, res: Response) => {
   }
 });
 
+// v4.9.0：個股詳情 / 體檢 API 的 updateTime 合理性檢查
+// 若目前台北時間處於盤中時段 (09:00:00 ~ 13:35:00)，且來源報價 HH:MM:SS 大於當下台北時間（抓到前一日收盤/盤後撮合時間），改用當下台北時間
+function resolveSafeStockUpdateTime(rawQuoteTime?: string): string {
+  const nowTaipeiTime = new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Asia/Taipei',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hour12: false,
+  }).format(new Date());
+
+  const cleanRaw = String(rawQuoteTime || '').trim();
+  if (!cleanRaw) return nowTaipeiTime;
+
+  const match = cleanRaw.match(/^(\d{1,2}):(\d{2})(?::(\d{2}))?$/);
+  if (!match) return cleanRaw;
+
+  const normalizedRaw = `${match[1].padStart(2, '0')}:${match[2]}:${(match[3] || '00').padStart(2, '0')}`;
+  const isTaipeiIntradayWindow = nowTaipeiTime >= '09:00:00' && nowTaipeiTime <= '13:35:00';
+  if (isTaipeiIntradayWindow && normalizedRaw > nowTaipeiTime) {
+    return nowTaipeiTime;
+  }
+  return normalizedRaw;
+}
+
 // 6. 單一個股詳情：即時報價、均線、法人明細與主力分點籌碼統計
 app.get('/api/stocks/:symbol', async (req: Request, res: Response) => {
   const rawSymbol = String(req.params.symbol).trim();
@@ -3384,6 +3409,8 @@ app.get('/api/stocks/:symbol', async (req: Request, res: Response) => {
     const unifiedStopLossPrice = Number(unifiedStopLoss.toFixed(1));
     const officialDisposition = dispositionMap.get(symbol) || null;
 
+    const safeUpdateTime = resolveSafeStockUpdateTime(misQuote?.time);
+
     return res.json({
       symbol,
       name,
@@ -3392,7 +3419,7 @@ app.get('/api/stocks/:symbol', async (req: Request, res: Response) => {
       changePercent,
       prevClose,
       volume: misQuote?.volumeLots || (prices.length > 0 ? Math.round(prices[prices.length - 1].Trading_Volume / 1000) : 0),
-      updateTime: misQuote?.time || new Date().toLocaleTimeString('zh-TW', { timeZone: 'Asia/Taipei' }),
+      updateTime: safeUpdateTime,
       industry: industryTheme,
       industryTheme,
       isPriorityWhiteList,
@@ -3496,8 +3523,8 @@ app.get('/api/stocks/:symbol/strategy-audit', async (req: Request, res: Response
   const start30 = d30.toISOString().split('T')[0];
 
   try {
-    // 平行查詢：MIS 即時撮合報價、一年走勢、30日法人、30日融資、主力分點
-    const [misQuotes, finPriceRes, chipsRes, marginRes, brokerData] = await Promise.all([
+    // 平行查詢：MIS 即時撮合報價、一年走勢、30日法人、30日融資、主力分點、官方處置股
+    const [misQuotes, finPriceRes, chipsRes, marginRes, brokerData, dispositionMap] = await Promise.all([
       fetchBatchTWSEMisQuotes([symbol]),
       fetchWithTimeout(
         `https://api.finmindtrade.com/api/v4/data?dataset=TaiwanStockPrice&data_id=${symbol}&start_date=${start365}&token=${FINMIND_TOKEN}`,
@@ -3521,6 +3548,7 @@ app.get('/api/stocks/:symbol/strategy-audit', async (req: Request, res: Response
         .then((r) => (r.ok ? safeParseJsonResponse(r, `Audit-Margin-${symbol}`) : null))
         .catch(() => null),
       fetchBrokerTrading(symbol, 0).catch(() => null),
+      fetchDispositionStockMap().catch(() => new Map<string, OfficialDispositionInfo>()),
     ]);
 
     const misQuote = misQuotes.get(symbol);
@@ -3556,7 +3584,7 @@ app.get('/api/stocks/:symbol/strategy-audit', async (req: Request, res: Response
     const prevClose = misQuote?.prevClose || (prices.length >= 2 ? Number(prices[prices.length - 2].close) : curPrice);
     const change = Number((curPrice - prevClose).toFixed(2));
     const changePercent = prevClose > 0 ? Number(((change / prevClose) * 100).toFixed(2)) : 0;
-    const updateTime = misQuote?.time || new Date().toLocaleTimeString('zh-TW', { timeZone: 'Asia/Taipei' });
+    const updateTime = resolveSafeStockUpdateTime(misQuote?.time);
 
     // 技術指標：5MA, 10MA, 20MA, ATR20, ATR%
     const histCloses = prices.map((p: any) => Number(p.close));
@@ -3840,6 +3868,7 @@ app.get('/api/stocks/:symbol/strategy-audit', async (req: Request, res: Response
       industryTheme,
       isPriorityWhiteList,
       updateTime,
+      officialDisposition: dispositionMap.get(symbol) || null,
       momentum: {
         isMatched: isMomentumMatched,
         verdict: momentumVerdict,

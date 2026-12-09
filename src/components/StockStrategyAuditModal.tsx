@@ -16,6 +16,7 @@ import {
   Check,
   RefreshCw,
   Compass,
+  Eye,
 } from 'lucide-react';
 import { StrategyAuditResponse } from '../types/stock';
 
@@ -27,6 +28,22 @@ interface StockStrategyAuditModalProps {
   onAddToPortfolio?: (symbol: string, auditData?: StrategyAuditResponse | null) => Promise<boolean> | void;
   isInPortfolio?: boolean;
   portfolioSymbols?: string[];
+  isInWatchRadar?: boolean;
+  watchRadarSymbols?: string[];
+  onToggleWatchRadar?: (payload: {
+    symbol: string;
+    name: string;
+    price: number;
+    ma20?: number;
+    suggestedEntryPrice?: number;
+    stopLossPrice?: number;
+    targetPrice?: number;
+    volumeAvg5d?: number;
+    strategyType: 'momentum' | 'turnaround';
+    note: string;
+    officialDisposition?: StrategyAuditResponse['officialDisposition'];
+    source: 'audit';
+  }) => Promise<{ blockedMessage?: string } | void> | void;
 }
 
 const SAMPLE_CHIPS = [
@@ -46,12 +63,16 @@ export function StockStrategyAuditModal({
   onAddToPortfolio,
   isInPortfolio = false,
   portfolioSymbols = [],
+  isInWatchRadar = false,
+  watchRadarSymbols = [],
+  onToggleWatchRadar,
 }: StockStrategyAuditModalProps) {
   const [activeCode, setActiveCode] = useState<string>(symbol || '');
   const [searchInput, setSearchInput] = useState<string>(symbol || '');
   const [data, setData] = useState<StrategyAuditResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [watchRadarNotice, setWatchRadarNotice] = useState<string | null>(null);
 
   const inputRef = useRef<HTMLInputElement>(null);
 
@@ -78,6 +99,7 @@ export function StockStrategyAuditModal({
     } else {
       setData(null);
       setError(null);
+      setWatchRadarNotice(null);
     }
   }, [isOpen, symbol]);
 
@@ -86,6 +108,7 @@ export function StockStrategyAuditModal({
     if (!clean) return;
     setLoading(true);
     setError(null);
+    setWatchRadarNotice(null);
 
     fetch(`/api/stocks/${encodeURIComponent(clean)}/strategy-audit`)
       .then(async (res) => {
@@ -129,11 +152,43 @@ export function StockStrategyAuditModal({
     currentSymbolForAdd &&
       (portfolioSymbols.includes(currentSymbolForAdd) || (isInPortfolio && currentSymbolForAdd === symbol))
   );
+  const isCurrentInWatchRadar = Boolean(
+    currentSymbolForAdd &&
+      (watchRadarSymbols.includes(currentSymbolForAdd) || (isInWatchRadar && currentSymbolForAdd === symbol))
+  );
 
   const handleAdd = async () => {
     if (!currentSymbolForAdd || isCurrentInPortfolio) return;
     if (onAddToPortfolio) {
       await onAddToPortfolio(currentSymbolForAdd, data);
+    }
+  };
+
+  const handleWatchRadarClick = async () => {
+    if (!onToggleWatchRadar || !data || !currentSymbolForAdd) return;
+    setWatchRadarNotice(null);
+    const isTurnaround = Boolean(data.turnaround?.isMatched) && !data.momentum?.isMatched;
+    const stopLoss =
+      data.ma20 > 0
+        ? Math.min(data.ma20 * 0.97, data.price * 0.95)
+        : data.price * 0.95;
+    const targetPrice = Number((data.price * 1.15).toFixed(1));
+    const result = await onToggleWatchRadar({
+      symbol: data.symbol,
+      name: data.name || `股票${data.symbol}`,
+      price: data.price,
+      ma20: data.ma20,
+      suggestedEntryPrice: data.price,
+      stopLossPrice: Number(stopLoss.toFixed(1)),
+      targetPrice,
+      volumeAvg5d: data.volumeAvg5d,
+      strategyType: isTurnaround ? 'turnaround' : 'momentum',
+      note: '個股體檢加入觀察',
+      officialDisposition: data.officialDisposition,
+      source: 'audit',
+    });
+    if (result && result.blockedMessage) {
+      setWatchRadarNotice(result.blockedMessage);
     }
   };
 
@@ -528,51 +583,82 @@ export function StockStrategyAuditModal({
         </div>
 
         {/* Footer Actions */}
-        <div className="px-5 sm:px-7 py-4 border-t border-slate-800 bg-slate-950/80 flex flex-wrap items-center justify-between gap-3 sticky bottom-0">
-          <button
-            onClick={onClose}
-            className="px-4 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white text-xs font-bold transition cursor-pointer"
-          >
-            關閉
-          </button>
-
-          <div className="flex items-center gap-2.5">
-            {onOpenStockDetail && currentSymbolForAdd && (
+        <div className="px-5 sm:px-7 py-4 border-t border-slate-800 bg-slate-950/80 space-y-2.5 sticky bottom-0">
+          {watchRadarNotice && (
+            <div className="p-2.5 rounded-xl bg-rose-950/60 border border-rose-500/50 text-xs text-rose-200 flex items-center justify-between gap-2">
+              <span className="font-semibold">{watchRadarNotice}</span>
               <button
-                onClick={() => {
-                  onClose();
-                  onOpenStockDetail(currentSymbolForAdd);
-                }}
-                className="px-4 py-2.5 rounded-xl bg-indigo-600/30 hover:bg-indigo-600 text-indigo-300 hover:text-white border border-indigo-500/40 text-xs font-bold flex items-center gap-1.5 transition cursor-pointer"
+                type="button"
+                onClick={() => setWatchRadarNotice(null)}
+                className="text-rose-300 hover:text-white p-0.5 cursor-pointer flex-shrink-0"
               >
-                <Building2 className="w-3.5 h-3.5" />
-                <span>查看主力分點籌碼</span>
+                <X className="w-3.5 h-3.5" />
               </button>
-            )}
+            </div>
+          )}
 
-            {onAddToPortfolio && currentSymbolForAdd && (
-              <button
-                onClick={handleAdd}
-                disabled={isCurrentInPortfolio}
-                className={`px-4 py-2.5 rounded-xl text-xs font-bold flex items-center gap-1.5 transition cursor-pointer disabled:opacity-60 ${
-                  isCurrentInPortfolio
-                    ? 'bg-emerald-600/20 border border-emerald-500/40 text-emerald-300'
-                    : 'bg-rose-600 hover:bg-rose-500 text-white shadow-md shadow-rose-900/40 active:scale-95'
-                }`}
-              >
-                {isCurrentInPortfolio ? (
-                  <>
-                    <Check className="w-4 h-4" />
-                    <span>已在自選清單</span>
-                  </>
-                ) : (
-                  <>
-                    <PlusCircle className="w-4 h-4" />
-                    <span>＋ 納入自選追蹤</span>
-                  </>
-                )}
-              </button>
-            )}
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <button
+              onClick={onClose}
+              className="px-4 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white text-xs font-bold transition cursor-pointer"
+            >
+              關閉
+            </button>
+
+            <div className="flex flex-wrap items-center gap-2">
+              {onOpenStockDetail && currentSymbolForAdd && (
+                <button
+                  onClick={() => {
+                    onClose();
+                    onOpenStockDetail(currentSymbolForAdd);
+                  }}
+                  className="px-4 py-2.5 rounded-xl bg-indigo-600/30 hover:bg-indigo-600 text-indigo-300 hover:text-white border border-indigo-500/40 text-xs font-bold flex items-center gap-1.5 transition cursor-pointer"
+                >
+                  <Building2 className="w-3.5 h-3.5" />
+                  <span>查看主力分點籌碼</span>
+                </button>
+              )}
+
+              {onToggleWatchRadar && data && currentSymbolForAdd && (
+                <button
+                  type="button"
+                  onClick={handleWatchRadarClick}
+                  className={`px-4 py-2.5 rounded-xl text-xs font-bold flex items-center gap-1.5 transition cursor-pointer border ${
+                    isCurrentInWatchRadar
+                      ? 'bg-cyan-500/20 text-cyan-300 border-cyan-500/50 hover:bg-cyan-500/30 shadow-sm shadow-cyan-950/30'
+                      : 'bg-slate-800/80 hover:bg-cyan-950/60 text-cyan-300 border-cyan-500/40'
+                  }`}
+                  title={isCurrentInWatchRadar ? '已在積極觀察清單中，點擊可移出' : '加入積極觀察清單，盤中每 5 分鐘追蹤進場訊號'}
+                >
+                  <Eye className="w-4 h-4" />
+                  <span>{isCurrentInWatchRadar ? '觀察中' : '積極觀察'}</span>
+                </button>
+              )}
+
+              {onAddToPortfolio && currentSymbolForAdd && (
+                <button
+                  onClick={handleAdd}
+                  disabled={isCurrentInPortfolio}
+                  className={`px-4 py-2.5 rounded-xl text-xs font-bold flex items-center gap-1.5 transition cursor-pointer disabled:opacity-60 ${
+                    isCurrentInPortfolio
+                      ? 'bg-emerald-600/20 border border-emerald-500/40 text-emerald-300'
+                      : 'bg-rose-600 hover:bg-rose-500 text-white shadow-md shadow-rose-900/40 active:scale-95'
+                  }`}
+                >
+                  {isCurrentInPortfolio ? (
+                    <>
+                      <Check className="w-4 h-4" />
+                      <span>已在自選清單</span>
+                    </>
+                  ) : (
+                    <>
+                      <PlusCircle className="w-4 h-4" />
+                      <span>＋ 納入自選追蹤</span>
+                    </>
+                  )}
+                </button>
+              )}
+            </div>
           </div>
         </div>
       </div>
