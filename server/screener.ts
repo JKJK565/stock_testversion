@@ -923,43 +923,19 @@ export function calculateEntryTactic(params: {
     entryActionNote = `均線區間整理蓄勢中，建議於 20MA ($${ma20.toFixed(1)}) 附近支撐位階分批佈局。`;
   }
 
-  // 建議防守價 stopLossPrice：
-  // 1. 若為 EARLY_REBOUND，防守點取當週低點或現價 * 0.95，目標價取上方 20MA
-  // 2. 若破 20MA (BEARISH_BROKEN)，防守點取當週低點（且必須嚴格小於現價），若當週低點無效則取現價 * 0.95
-  // 3. 若多頭守在 20MA 之上，防守點取 20MA 或當週低點較小者
-  let stopLossPrice: number;
+  // v4.9.1 全站初始硬停損公式完全統一：Math.min(ma20 * 0.97, price * 0.95)（無 ma20 則取 price * 0.95）
+  const stopLossPrice =
+    ma20 > 0
+      ? Number(Math.min(ma20 * 0.97, price * 0.95).toFixed(2))
+      : Number((price * 0.95).toFixed(2));
   let targetPrice: number;
 
   if (entryTactic === 'EARLY_REBOUND') {
-    if (weeklyLow > 0 && weeklyLow < price * 0.99) {
-      stopLossPrice = Number(weeklyLow.toFixed(1));
-    } else {
-      stopLossPrice = Number((price * 0.95).toFixed(1));
-    }
-    if (stopLossPrice >= price) {
-      stopLossPrice = Number((price * 0.95).toFixed(1));
-    }
     targetPrice = Number(ma20.toFixed(1));
   } else if (entryTactic === 'BEARISH_BROKEN') {
-    // 破線股：防守價必須嚴格小於現價
-    if (weeklyLow > 0 && weeklyLow < price * 0.99) {
-      stopLossPrice = Number(weeklyLow.toFixed(1));
-    } else {
-      stopLossPrice = Number((price * 0.95).toFixed(1));
-    }
-    if (stopLossPrice >= price) {
-      stopLossPrice = Number((price * 0.95).toFixed(1));
-    }
     // 反彈目標價：上方 20MA 沉重反壓，反彈即減碼解套
     targetPrice = Number(Math.max(ma20, price * 1.05).toFixed(1));
   } else {
-    // 正常守在 20MA 之上的個股
-    const candidateStop = weeklyLow > 0 && weeklyLow < price ? Math.min(weeklyLow, ma20) : ma20;
-    stopLossPrice = Number(candidateStop.toFixed(1));
-    // 嚴格確保 stopLossPrice 必須小於現價與進場價
-    if (stopLossPrice >= price) {
-      stopLossPrice = Number((price * 0.95).toFixed(1));
-    }
     // 1:2 盈虧比目標價
     const risk = Math.max(1, suggestedEntryPrice - stopLossPrice);
     targetPrice = Number((suggestedEntryPrice + risk * 2.0).toFixed(1));
@@ -1050,6 +1026,18 @@ export async function scanAllMarketTrustBuys(marketRegime?: MarketRegime): Promi
           : hasToday && klines.opens && klines.opens.length > 0
           ? klines.opens[klines.opens.length - 1]
           : prevClose;
+      const dayOpen =
+        misQuote?.open && misQuote.open > 0
+          ? misQuote.open
+          : (hasToday || !isIntraday) && klines.opens && klines.opens.length > 0
+          ? klines.opens[klines.opens.length - 1]
+          : 0;
+      const dayHigh =
+        misQuote?.high && misQuote.high > 0
+          ? Math.max(misQuote.high, curClose)
+          : (hasToday || !isIntraday) && klines.highs && klines.highs.length > 0
+          ? Math.max(klines.highs[klines.highs.length - 1], curClose)
+          : 0;
 
       // 【核心過濾 2】：剔除股價 > 500 元之千金股，鎖定 15 ~ 500 元之間具備爆發力的中小型與傳產股
       if (curClose < 15 || curClose > 500) continue;
@@ -1068,6 +1056,20 @@ export async function scanAllMarketTrustBuys(marketRegime?: MarketRegime): Promi
 
       const change = Number((curClose - prevClose).toFixed(2));
       const changePercent = prevClose > 0 ? Number(((change / prevClose) * 100).toFixed(2)) : 0;
+
+      // 【核心過濾 5：v4.9.1 長上影線避雷過濾】：當日留長上影線 (>=3.5% 且 > 實體2倍) 且收黑出貨形態，直接排除不列入推薦清單
+      if (dayOpen > 0 && dayHigh > 0 && curClose > 0) {
+        const upperShadow = dayHigh - Math.max(dayOpen, curClose);
+        const body = Math.abs(curClose - dayOpen);
+        const isLongUpperShadowSelloff =
+          upperShadow / curClose >= 0.035 &&
+          upperShadow > Math.max(body, curClose * 0.005) * 2 &&
+          (curClose < dayOpen || changePercent < 0);
+        if (isLongUpperShadowSelloff) {
+          continue;
+        }
+      }
+
       const alphaToday = Number((changePercent - taiexChangePercent).toFixed(2));
       const curVolumeLots =
         misQuote?.volumeLots !== undefined ? misQuote.volumeLots : histVolumes[histVolumes.length - 1];
@@ -1121,9 +1123,7 @@ export async function scanAllMarketTrustBuys(marketRegime?: MarketRegime): Promi
       const trailingStopPrice = isJointSwing
         ? Number((ma10 < curClose ? Math.max(ma10, curClose * 0.94) : curClose * 0.94).toFixed(1))
         : Number((ma5 < curClose ? Math.max(ma5, curClose * 0.95) : curClose * 0.95).toFixed(1));
-      const trailingStopLabel = isJointSwing
-        ? `10MA ($${ma10.toFixed(1)}) / -6% 硬停損`
-        : `5MA ($${ma5.toFixed(1)}) / -5% 硬停損`;
+      const trailingStopLabel = `10MA ($${ma10.toFixed(1)})`;
 
       const chipSummaryText =
         chipSourceTag === 'FOREIGN_LOCKED'

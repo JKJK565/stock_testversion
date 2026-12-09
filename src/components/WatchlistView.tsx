@@ -1126,32 +1126,107 @@ export function WatchlistView({
               </p>
             </div>
           ) : (
-            <div className="overflow-x-auto">
-              <table className="w-full text-left text-xs font-mono">
-                <thead className="bg-slate-950 text-slate-400 border-b border-slate-800 text-[11px]">
-                  <tr>
-                    <th className="py-3 px-3">標的名稱</th>
-                    <th className="py-3 px-3">策略 / 標籤</th>
-                    <th className="py-3 px-3">進場 ~ 平倉日</th>
-                    <th className="py-3 px-3 text-right">進場價</th>
-                    <th className="py-3 px-3 text-right">出場價</th>
-                    <th className="py-3 px-3 text-center">張數</th>
-                    <th className="py-3 px-3 text-center">持有天數</th>
-                    <th className="py-3 px-3 text-right">已實現損益 (TWD)</th>
-                    <th className="py-3 px-3 text-right">報酬率 %</th>
-                    <th className="py-3 px-3 text-center">操作</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-800/60">
-                  {tradeHistory.map((t) => (
-                    <tr key={t.id} className="hover:bg-slate-850/50 transition">
-                      <td className="py-3 px-3">
-                        <div className="font-bold text-white text-sm">{t.name}</div>
-                        <div className="text-[11px] text-slate-400">{t.symbol}</div>
-                      </td>
-                      <td className="py-3 px-3">
+            <>
+              {/* 桌機版：原表格加上 whitespace-nowrap 防止中文字與日期直排斷行 */}
+              <div className="hidden md:block overflow-x-auto">
+                <table className="w-full text-left text-xs font-mono">
+                  <thead className="bg-slate-950 text-slate-400 border-b border-slate-800 text-[11px]">
+                    <tr>
+                      <th className="py-3 px-3 whitespace-nowrap">標的名稱</th>
+                      <th className="py-3 px-3 whitespace-nowrap">策略 / 標籤</th>
+                      <th className="py-3 px-3 whitespace-nowrap">進場 ~ 平倉日</th>
+                      <th className="py-3 px-3 text-right whitespace-nowrap">進場價</th>
+                      <th className="py-3 px-3 text-right whitespace-nowrap">出場價</th>
+                      <th className="py-3 px-3 text-center whitespace-nowrap">張數</th>
+                      <th className="py-3 px-3 text-center whitespace-nowrap">持有天數</th>
+                      <th className="py-3 px-3 text-right whitespace-nowrap">已實現損益 (TWD)</th>
+                      <th className="py-3 px-3 text-right whitespace-nowrap">報酬率 %</th>
+                      <th className="py-3 px-3 text-center whitespace-nowrap">操作</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-800/60">
+                    {tradeHistory.map((t) => (
+                      <tr key={t.id} className="hover:bg-slate-850/50 transition">
+                        <td className="py-3 px-3 whitespace-nowrap">
+                          <div className="font-bold text-white text-sm">{t.name}</div>
+                          <div className="text-[11px] text-slate-400">{t.symbol}</div>
+                        </td>
+                        <td className="py-3 px-3 whitespace-nowrap">
+                          <span
+                            className={`px-2 py-0.5 rounded-full text-[10px] font-bold border whitespace-nowrap ${
+                              t.exitType === 'TAKE_PROFIT'
+                                ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+                                : 'bg-rose-500/15 border-rose-500/40 text-rose-300'
+                            }`}
+                          >
+                            {t.exitType === 'TAKE_PROFIT' ? '🎯 達標停利' : '🛑 紀律停損'}
+                          </span>
+                        </td>
+                        <td className="py-3 px-3 text-slate-300 text-[11px] whitespace-nowrap">
+                          <div>{t.entryDate || '-'}</div>
+                          <div className="text-slate-500">至 {t.exitDate}</div>
+                        </td>
+                        <td className="py-3 px-3 text-right font-bold text-slate-300 whitespace-nowrap">
+                          ${t.entryPrice.toFixed(2)}
+                        </td>
+                        <td className="py-3 px-3 text-right font-bold text-white whitespace-nowrap">
+                          ${t.exitPrice.toFixed(2)}
+                        </td>
+                        <td className="py-3 px-3 text-center text-slate-300 whitespace-nowrap">
+                          {t.sharesLots} 張
+                        </td>
+                        <td className="py-3 px-3 text-center text-slate-400 whitespace-nowrap">
+                          {t.holdingDays} 天
+                        </td>
+                        <td
+                          className={`py-3 px-3 text-right font-black text-sm whitespace-nowrap ${
+                            t.realizedPL >= 0 ? 'text-rose-400' : 'text-emerald-400'
+                          }`}
+                        >
+                          {t.realizedPL >= 0 ? '+' : ''}${Math.round(t.realizedPL).toLocaleString()}
+                        </td>
+                        <td
+                          className={`py-3 px-3 text-right font-bold whitespace-nowrap ${
+                            t.returnPct >= 0 ? 'text-rose-400' : 'text-emerald-400'
+                          }`}
+                        >
+                          {t.returnPct >= 0 ? '+' : ''}{t.returnPct}%
+                        </td>
+                        <td className="py-3 px-3 text-center whitespace-nowrap">
+                          {onDeleteTradeRecord && (
+                            <button
+                              onClick={() => onDeleteTradeRecord(t.id)}
+                              className="p-1 rounded bg-slate-800 hover:bg-rose-500/20 text-slate-500 hover:text-rose-400 transition cursor-pointer"
+                              title="刪除此平倉紀錄"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+
+              {/* 手機版：垂直深色卡片列表，避免窄螢幕表格斷行跑版 */}
+              <div className="block md:hidden space-y-3">
+                {tradeHistory.map((t) => (
+                  <div
+                    key={t.id}
+                    className="p-4 rounded-2xl bg-slate-950/90 border border-slate-800 space-y-3 shadow-md"
+                  >
+                    {/* 第一行：左側標的名稱+代號+出場徽章，右側已實現淨損益+報酬率 */}
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0 space-y-1">
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          <span className="font-black text-white text-sm whitespace-nowrap">{t.name}</span>
+                          <span className="font-mono text-[11px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 font-bold whitespace-nowrap">
+                            {t.symbol}
+                          </span>
+                        </div>
                         <span
-                          className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${
+                          className={`inline-block px-2 py-0.5 rounded-full text-[10px] font-bold border whitespace-nowrap ${
                             t.exitType === 'TAKE_PROFIT'
                               ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
                               : 'bg-rose-500/15 border-rose-500/40 text-rose-300'
@@ -1159,53 +1234,65 @@ export function WatchlistView({
                         >
                           {t.exitType === 'TAKE_PROFIT' ? '🎯 達標停利' : '🛑 紀律停損'}
                         </span>
-                      </td>
-                      <td className="py-3 px-3 text-slate-300 text-[11px]">
-                        <div>{t.entryDate || '-'}</div>
-                        <div className="text-slate-500">至 {t.exitDate}</div>
-                      </td>
-                      <td className="py-3 px-3 text-right font-bold text-slate-300">
-                        ${t.entryPrice.toFixed(2)}
-                      </td>
-                      <td className="py-3 px-3 text-right font-bold text-white">
-                        ${t.exitPrice.toFixed(2)}
-                      </td>
-                      <td className="py-3 px-3 text-center text-slate-300">
-                        {t.sharesLots} 張
-                      </td>
-                      <td className="py-3 px-3 text-center text-slate-400">
-                        {t.holdingDays} 天
-                      </td>
-                      <td
-                        className={`py-3 px-3 text-right font-black text-sm ${
-                          t.realizedPL >= 0 ? 'text-rose-400' : 'text-emerald-400'
-                        }`}
-                      >
-                        {t.realizedPL >= 0 ? '+' : ''}${Math.round(t.realizedPL).toLocaleString()}
-                      </td>
-                      <td
-                        className={`py-3 px-3 text-right font-bold ${
-                          t.returnPct >= 0 ? 'text-rose-400' : 'text-emerald-400'
-                        }`}
-                      >
-                        {t.returnPct >= 0 ? '+' : ''}{t.returnPct}%
-                      </td>
-                      <td className="py-3 px-3 text-center">
+                      </div>
+
+                      <div className="flex items-start gap-2 flex-shrink-0">
+                        <div className="text-right font-mono">
+                          <div
+                            className={`text-base font-black whitespace-nowrap ${
+                              t.realizedPL >= 0 ? 'text-rose-400' : 'text-emerald-400'
+                            }`}
+                          >
+                            {t.realizedPL >= 0 ? '+' : ''}${Math.round(t.realizedPL).toLocaleString()}
+                          </div>
+                          <div
+                            className={`text-xs font-bold whitespace-nowrap ${
+                              t.returnPct >= 0 ? 'text-rose-400' : 'text-emerald-400'
+                            }`}
+                          >
+                            {t.returnPct >= 0 ? '+' : ''}{t.returnPct}%
+                          </div>
+                        </div>
+
                         {onDeleteTradeRecord && (
                           <button
                             onClick={() => onDeleteTradeRecord(t.id)}
-                            className="p-1 rounded bg-slate-800 hover:bg-rose-500/20 text-slate-500 hover:text-rose-400 transition cursor-pointer"
+                            className="p-1.5 rounded-lg bg-slate-900 hover:bg-rose-500/20 text-slate-500 hover:text-rose-400 border border-slate-800 transition cursor-pointer flex-shrink-0"
                             title="刪除此平倉紀錄"
                           >
                             <Trash2 className="w-3.5 h-3.5" />
                           </button>
                         )}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
+                      </div>
+                    </div>
+
+                    {/* 第二行：進場價→出場價、張數與持有天數、進場～平倉日期 */}
+                    <div className="grid grid-cols-2 gap-2 pt-2.5 border-t border-slate-800/80 text-[11px] font-mono">
+                      <div className="p-2 rounded-xl bg-slate-900/90 border border-slate-800/70">
+                        <div className="text-[10px] text-slate-500 font-sans mb-0.5 whitespace-nowrap">進場 → 出場價</div>
+                        <div className="text-white font-bold whitespace-nowrap">
+                          ${t.entryPrice.toFixed(1)} → ${t.exitPrice.toFixed(1)}
+                        </div>
+                      </div>
+
+                      <div className="p-2 rounded-xl bg-slate-900/90 border border-slate-800/70">
+                        <div className="text-[10px] text-slate-500 font-sans mb-0.5 whitespace-nowrap">張數 / 持有天數</div>
+                        <div className="text-slate-200 font-bold whitespace-nowrap">
+                          {t.sharesLots} 張 · {t.holdingDays} 天
+                        </div>
+                      </div>
+
+                      <div className="col-span-2 px-2.5 py-1.5 rounded-xl bg-slate-900/70 border border-slate-800/60 flex items-center justify-between gap-2">
+                        <span className="text-[10px] text-slate-500 font-sans whitespace-nowrap">進場 ~ 平倉日</span>
+                        <span className="text-slate-300 whitespace-nowrap">
+                          {t.entryDate || '-'} ~ {t.exitDate}
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </>
           )}
         </section>
       )}

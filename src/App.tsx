@@ -602,7 +602,7 @@ export default function App() {
   // 備份匯出 (JSON 下載)
   const handleExportBackup = useCallback(() => {
     const backupData = {
-      version: '4.9.0',
+      version: '4.9.1',
       exportedAt: new Date().toISOString(),
       initialCapital,
       portfolio,
@@ -970,13 +970,15 @@ export default function App() {
       } else {
         const rawTargetEntry = Number((stock.suggestedEntryPrice || stock.price).toFixed(2));
         const rawStopLoss =
-          stock.trailingStopPrice && stock.trailingStopPrice > 0
-            ? stock.trailingStopPrice
-            : stock.stopLossPrice;
+          stock.stopLossPrice > 0
+            ? stock.stopLossPrice
+            : stock.ma20 > 0
+            ? Number(Math.min(stock.ma20 * 0.97, stock.price * 0.95).toFixed(2))
+            : Number((stock.price * 0.95).toFixed(2));
         const safeStopLoss =
           rawStopLoss > 0 && rawStopLoss < rawTargetEntry
             ? Number(rawStopLoss.toFixed(2))
-            : Number((Math.min(rawTargetEntry, stock.price) * 0.95).toFixed(1));
+            : Number((Math.min(rawTargetEntry, stock.price) * 0.95).toFixed(2));
         const newItem: WatchRadarItem = {
           symbol: stock.symbol,
           name: stock.name,
@@ -1215,9 +1217,11 @@ export default function App() {
     }
 
     const suggestedStop =
-      stock.trailingStopPrice && stock.trailingStopPrice > 0
-        ? stock.trailingStopPrice
-        : stock.stopLossPrice;
+      stock.stopLossPrice > 0
+        ? stock.stopLossPrice
+        : stock.ma20 > 0
+        ? Number(Math.min(stock.ma20 * 0.97, stock.price * 0.95).toFixed(2))
+        : Number((stock.price * 0.95).toFixed(2));
 
     openAddPortfolioDialog({
       symbol: stock.symbol,
@@ -2094,8 +2098,8 @@ export default function App() {
                 </div>
               </div>
 
-              {/* Quant Indicators Row (5 Dimensions) */}
-              <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2 text-center">
+              {/* Quant Indicators Row (5 Dimensions: 3 top + 2 bottom on desktop) */}
+              <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5 text-center">
                 <div
                   className={`p-2.5 rounded-xl border text-xs ${
                     stock.isRevGrowing
@@ -2103,10 +2107,10 @@ export default function App() {
                       : 'bg-slate-950 border-slate-800 text-slate-400'
                   }`}
                 >
-                  <div className="text-[10px] text-slate-500 mb-0.5 truncate">最新營收年增率</div>
-                  <div className="font-bold truncate">YoY +{stock.revenueYoY.toFixed(1)}%</div>
+                  <div className="text-[10px] text-slate-500 mb-0.5">最新營收年增率</div>
+                  <div className="font-bold">YoY +{stock.revenueYoY.toFixed(1)}%</div>
                   {stock.cumulativeRevenueYoY !== null && stock.cumulativeRevenueYoY !== undefined && (
-                    <div className="text-[10px] text-indigo-200/80 font-mono mt-0.5 truncate">
+                    <div className="text-[11px] text-indigo-200/80 font-mono mt-0.5">
                       累計 {stock.cumulativeRevenueYoY >= 0 ? '+' : ''}{stock.cumulativeRevenueYoY.toFixed(1)}%
                     </div>
                   )}
@@ -2119,8 +2123,8 @@ export default function App() {
                       : 'bg-slate-950 border-slate-800 text-slate-400'
                   }`}
                 >
-                  <div className="text-[10px] text-slate-500 mb-0.5 truncate">近四季累計 EPS</div>
-                  <div className="font-bold truncate">
+                  <div className="text-[10px] text-slate-500 mb-0.5">近四季累計 EPS</div>
+                  <div className="font-bold">
                     {stock.eps4Q !== null && stock.eps4Q !== undefined
                       ? `$${stock.eps4Q.toFixed(2)} 元`
                       : '未揭露'}
@@ -2140,8 +2144,8 @@ export default function App() {
                           : 'bg-slate-950 border-slate-800 text-slate-400'
                       }`}
                     >
-                      <div className="text-[10px] text-slate-500 mb-0.5 truncate">20MA 剛性安全閥</div>
-                      <div className="font-bold truncate">
+                      <div className="text-[10px] text-slate-500 mb-0.5">20MA 剛性安全閥</div>
+                      <div className="font-bold leading-snug">
                         {isAboveMa20 ? '站上20MA微揚' : '月線下築底觀察'}
                       </div>
                     </div>
@@ -2150,27 +2154,29 @@ export default function App() {
 
                 {/* 20日 ATR% 波動度 */}
                 <div className="p-2.5 rounded-xl border text-xs bg-slate-950 border-slate-800 text-slate-300">
-                  <div className="text-[10px] text-slate-500 mb-0.5 truncate">20日 ATR% 波動度</div>
-                  <div className="font-bold text-emerald-400 truncate">
+                  <div className="text-[10px] text-slate-500 mb-0.5">20日 ATR% 波動度</div>
+                  <div className="font-bold text-emerald-400">
                     {stock.atrPct ? `${stock.atrPct}%` : '≥2.2%'}
-                    <span className="text-[10px] text-emerald-500 font-normal ml-1">≥2.2% 達標</span>
                   </div>
+                  <div className="text-[11px] text-emerald-500 font-normal mt-0.5">≥2.2% 達標</div>
                 </div>
 
                 {/* 5日均量／成交金額流動性 */}
                 <div className="p-2.5 rounded-xl border text-xs bg-slate-950 border-slate-800 text-slate-300">
-                  <div className="text-[10px] text-slate-500 mb-0.5 truncate">5日均量 / 均額流動性</div>
-                  <div className="font-bold text-sky-400 truncate">
+                  <div className="text-[10px] text-slate-500 mb-0.5">5日均量 / 均額流動性</div>
+                  <div className="font-bold text-sky-400">
                     {stock.volumeAvg5d ? `${stock.volumeAvg5d.toLocaleString()} 張` : '-'}
+                  </div>
+                  <div className="text-[11px] font-normal mt-0.5 flex flex-wrap items-center justify-center gap-x-1">
                     {stock.volumeAvg5d && stock.price ? (
-                      <span className="text-[10px] text-slate-400 font-normal ml-1">
+                      <span className="text-slate-400">
                         ({((stock.price * stock.volumeAvg5d * 1000) / 1e8).toFixed(1)}億)
                       </span>
                     ) : null}
                     <span
-                      className={`text-[10px] font-normal ml-1 ${
+                      className={
                         passesLiquidityFilter(stock.price, stock.volumeAvg5d) ? 'text-emerald-400' : 'text-rose-400'
-                      }`}
+                      }
                     >
                       {passesLiquidityFilter(stock.price, stock.volumeAvg5d) ? '雙重達標' : '流動性不足'}
                     </span>
@@ -3553,8 +3559,8 @@ export default function App() {
                             {/* 詳細數據折疊區 */}
                             {expandedCardSymbols[stock.symbol] && (
                               <div className="mt-3 space-y-3 animate-fadeIn">
-                                {/* Quant Indicators Row (5 Dimensions) */}
-                                <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2 text-center">
+                                {/* Quant Indicators Row (5 Dimensions: 3 top + 2 bottom on desktop) */}
+                                <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5 text-center">
                                   <div
                                     className={`p-2.5 rounded-xl border text-xs ${
                                       stock.isBullishMa
@@ -3564,8 +3570,8 @@ export default function App() {
                                         : 'bg-slate-950 border-slate-800 text-slate-400'
                                     }`}
                                   >
-                                    <div className="text-[10px] text-slate-500 mb-0.5 truncate">均線排列</div>
-                                    <div className="font-bold truncate">
+                                    <div className="text-[10px] text-slate-500 mb-0.5">均線排列</div>
+                                    <div className="font-bold leading-snug">
                                       {stock.isBullishMa ? '5>10>20 多頭排列' : '整理未發散'}
                                     </div>
                                   </div>
@@ -3579,24 +3585,26 @@ export default function App() {
                                         : 'bg-slate-950 border-slate-800 text-slate-400'
                                     }`}
                                   >
-                                    <div className="text-[10px] text-slate-500 mb-0.5 truncate">
+                                    <div className="text-[10px] text-slate-500 mb-0.5">
                                       {screenerData?.mode === 'intraday' ? '預估全天成交量' : '量能攻擊'}
                                     </div>
-                                    <div className="font-bold truncate">
-                                      {screenerData?.mode === 'intraday' && stock.estVolume ? (
-                                        <>
+                                    {screenerData?.mode === 'intraday' && stock.estVolume ? (
+                                      <>
+                                        <div className="font-bold">
                                           {stock.estVolume.toLocaleString()} 張
-                                          <span className="text-[10px] text-emerald-400 ml-1">
-                                            ({stock.estVolumeRatio?.toFixed(1) || stock.volumeRatio.toFixed(1)}x)
-                                          </span>
-                                        </>
-                                      ) : (
-                                        <>
-                                          {stock.volumeRatio.toFixed(1)}x 均量
-                                          {stock.isVolumeExpanding ? ' (出量)' : ''}
-                                        </>
-                                      )}
-                                    </div>
+                                        </div>
+                                        <div className="text-[11px] text-emerald-400 font-mono mt-0.5">
+                                          ({stock.estVolumeRatio?.toFixed(1) || stock.volumeRatio.toFixed(1)}x)
+                                        </div>
+                                      </>
+                                    ) : (
+                                      <>
+                                        <div className="font-bold">{stock.volumeRatio.toFixed(1)}x 均量</div>
+                                        {stock.isVolumeExpanding && (
+                                          <div className="text-[11px] text-amber-400 mt-0.5">(出量)</div>
+                                        )}
+                                      </>
+                                    )}
                                   </div>
 
                                   <div
@@ -3606,40 +3614,46 @@ export default function App() {
                                         : 'bg-slate-950 border-slate-800 text-slate-400'
                                     }`}
                                   >
-                                    <div className="text-[10px] text-slate-500 mb-0.5 truncate">投信籌碼</div>
-                                    <div className="font-bold flex items-center justify-between truncate">
-                                      <span className="truncate">
-                                        {stock.consecutiveTrustDays > 0
-                                          ? `連 ${stock.consecutiveTrustDays} 日買超`
-                                          : '今日買超'}
-                                      </span>
-                                      <span className="font-mono text-rose-400 font-extrabold ml-1 flex-shrink-0">
-                                        {stock.trustNetLots > 0 ? '+' : ''}
-                                        {stock.trustNetLots.toLocaleString()} 張
-                                      </span>
+                                    <div className="text-[10px] text-slate-500 mb-0.5">投信籌碼</div>
+                                    <div className="font-bold leading-snug">
+                                      {stock.consecutiveTrustDays > 0
+                                        ? `連 ${stock.consecutiveTrustDays} 日買超`
+                                        : '今日買超'}
+                                    </div>
+                                    <div className="text-[11px] font-mono text-rose-400 font-extrabold mt-0.5">
+                                      {stock.trustNetLots > 0 ? '+' : ''}
+                                      {stock.trustNetLots.toLocaleString()} 張
                                     </div>
                                   </div>
 
                                   {/* 20日 ATR% 波動度 */}
                                   <div className="p-2.5 rounded-xl border text-xs bg-slate-950 border-slate-800 text-slate-300">
-                                    <div className="text-[10px] text-slate-500 mb-0.5 truncate">20日 ATR% 波動度</div>
-                                    <div className="font-bold text-emerald-400 truncate">
+                                    <div className="text-[10px] text-slate-500 mb-0.5">20日 ATR% 波動度</div>
+                                    <div className="font-bold text-emerald-400">
                                       {stock.atrPct ? `${stock.atrPct}%` : '≥2.5%'}
-                                      <span className="text-[10px] text-emerald-500 font-normal ml-1">≥2.5% 達標</span>
                                     </div>
+                                    <div className="text-[11px] text-emerald-500 font-normal mt-0.5">≥2.5% 達標</div>
                                   </div>
 
                                   {/* 5日均量／成交金額流動性 */}
                                   <div className="p-2.5 rounded-xl border text-xs bg-slate-950 border-slate-800 text-slate-300">
-                                    <div className="text-[10px] text-slate-500 mb-0.5 truncate">5日均量 / 均額流動性</div>
-                                    <div className="font-bold text-sky-400 truncate">
+                                    <div className="text-[10px] text-slate-500 mb-0.5">5日均量 / 均額流動性</div>
+                                    <div className="font-bold text-sky-400">
                                       {stock.volumeAvg5d ? `${stock.volumeAvg5d.toLocaleString()} 張` : '-'}
+                                    </div>
+                                    <div className="text-[11px] font-normal mt-0.5 flex flex-wrap items-center justify-center gap-x-1">
                                       {stock.volumeAvg5d && stock.price ? (
-                                        <span className="text-[10px] text-slate-400 font-normal ml-1">
+                                        <span className="text-slate-400">
                                           ({((stock.price * stock.volumeAvg5d * 1000) / 1e8).toFixed(1)}億)
                                         </span>
                                       ) : null}
-                                      <span className={`text-[10px] font-normal ml-1 ${passesLiquidityFilter(stock.price, stock.volumeAvg5d) ? 'text-emerald-400' : 'text-rose-400'}`}>
+                                      <span
+                                        className={
+                                          passesLiquidityFilter(stock.price, stock.volumeAvg5d)
+                                            ? 'text-emerald-400'
+                                            : 'text-rose-400'
+                                        }
+                                      >
                                         {passesLiquidityFilter(stock.price, stock.volumeAvg5d) ? '雙重達標' : '流動性不足'}
                                       </span>
                                     </div>
@@ -3823,10 +3837,10 @@ export default function App() {
 
                                 <div className="p-2 rounded-xl bg-amber-950/40 border border-amber-900/60">
                                   <div className="text-[10px] text-amber-400 font-medium">
-                                    {stock.entryTactic === 'EARLY_REBOUND' || stock.entryTactic === 'BEARISH_BROKEN' ? '建議防守價 (當周低)' : '建議防守價 (20MA)'}
+                                    初始硬停損 (20MA-3% / -5%)
                                   </div>
                                   <div className="font-extrabold text-base text-amber-300 mt-0.5">
-                                    ${stock.stopLossPrice.toFixed(1)}
+                                    ${stock.stopLossPrice.toFixed(2)}
                                   </div>
                                 </div>
 
@@ -3840,14 +3854,12 @@ export default function App() {
                                 </div>
                               </div>
 
-                              {stock.trailingStopLabel && (
+                              {(stock.ma10 > 0 || stock.trailingStopLabel) && (
                                 <div className="text-[11px] text-amber-200/95 bg-amber-950/30 border border-amber-500/30 rounded-xl px-2.5 py-1.5 flex items-center justify-between gap-2">
-                                  <span className="font-semibold">🛡️ 移動防守：{stock.trailingStopLabel}</span>
-                                  {stock.trailingStopPrice !== undefined && stock.trailingStopPrice > 0 && (
-                                    <span className="font-mono font-bold text-amber-300 whitespace-nowrap">
-                                      防線 ${stock.trailingStopPrice.toFixed(1)}
-                                    </span>
-                                  )}
+                                  <span className="font-semibold">
+                                    📈 進場獲利後移動停利參考：10MA ($
+                                    {(stock.ma10 > 0 ? stock.ma10 : stock.trailingStopPrice ?? stock.ma5).toFixed(1)})
+                                  </span>
                                 </div>
                               )}
 
