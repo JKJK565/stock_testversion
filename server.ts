@@ -3328,12 +3328,50 @@ app.get('/api/stocks/:symbol', async (req: Request, res: Response) => {
     const prices = Array.isArray(priceRes?.data) ? priceRes.data : [];
     const chips = Array.isArray(chipsRes?.data) ? chipsRes.data : [];
     const misQuote = quoteMap.get(symbol);
+    const marketStatus = getTaipeiMarketStatus();
+    const isIntraday = marketStatus.isIntradayTrading;
+    const todayDate = marketStatus.dateString;
+
+    // v4.9.2：若 FinMind 日K不足 20 筆（例如逾時或空陣列），自動備援呼叫 getStockHistoricalKlines（內含 Yahoo Finance 備援）補齊 3 個月日K
+    let fallbackKlines: {
+      opens?: number[];
+      closes: number[];
+      highs?: number[];
+      lows?: number[];
+      volumes: number[];
+      lastDataDate?: string;
+    } | null = null;
+    if (prices.length < 20) {
+      fallbackKlines = await getStockHistoricalKlines(symbol, todayDate).catch(() => null);
+    }
+
+    const useFallbackKlines = Boolean(fallbackKlines && fallbackKlines.closes.length > prices.length);
+    const histCloses: number[] = useFallbackKlines
+      ? fallbackKlines!.closes
+      : prices.map((p: any) => Number(p.close));
+    const histHighs: number[] = useFallbackKlines
+      ? (fallbackKlines!.highs && fallbackKlines!.highs.length === fallbackKlines!.closes.length
+          ? fallbackKlines!.highs
+          : fallbackKlines!.closes)
+      : prices.map((p: any) => Number(p.max || p.close));
+    const histLows: number[] = useFallbackKlines
+      ? (fallbackKlines!.lows && fallbackKlines!.lows.length === fallbackKlines!.closes.length
+          ? fallbackKlines!.lows
+          : fallbackKlines!.closes)
+      : prices.map((p: any) => Number(p.min || p.close));
+    const lastPriceDate = useFallbackKlines
+      ? fallbackKlines!.lastDataDate || ''
+      : prices.length > 0
+      ? prices[prices.length - 1]?.date || ''
+      : '';
 
     let curPrice = misQuote?.price || 0;
-    if (curPrice <= 0 && prices.length > 0) {
-      curPrice = Number(prices[prices.length - 1].close);
+    if (curPrice <= 0 && histCloses.length > 0) {
+      curPrice = Number(histCloses[histCloses.length - 1]);
     }
-    const prevClose = misQuote?.prevClose || (prices.length >= 2 ? Number(prices[prices.length - 2].close) : curPrice);
+    const prevClose =
+      misQuote?.prevClose ||
+      (histCloses.length >= 2 ? Number(histCloses[histCloses.length - 2]) : curPrice);
     const change = Number((curPrice - prevClose).toFixed(2));
     const changePercent = prevClose > 0 ? Number(((change / prevClose) * 100).toFixed(2)) : 0;
     const name = getStockName(symbol, misQuote?.name);
@@ -3345,20 +3383,10 @@ app.get('/api/stocks/:symbol', async (req: Request, res: Response) => {
     let atr20 = 0;
     let atrPct = 0;
 
-    if (prices.length >= 5) {
-      const histCloses = prices.map((p: any) => Number(p.close));
-      const histHighs = prices.map((p: any) => Number(p.max || p.close));
-      const histLows = prices.map((p: any) => Number(p.min || p.close));
-
-      const lastPriceRow = prices[prices.length - 1];
-      const lastPriceDate = lastPriceRow?.date || '';
-      const marketStatus = getTaipeiMarketStatus();
-      const isIntraday = marketStatus.isIntradayTrading;
-      const todayDate = marketStatus.dateString;
-
+    if (histCloses.length >= 5) {
       ma5 = calculateMovingAverage(histCloses, 5, curPrice, isIntraday, lastPriceDate, todayDate);
-      ma10 = prices.length >= 10 ? calculateMovingAverage(histCloses, 10, curPrice, isIntraday, lastPriceDate, todayDate) : ma5;
-      ma20 = prices.length >= 20 ? calculateMovingAverage(histCloses, 20, curPrice, isIntraday, lastPriceDate, todayDate) : ma10;
+      ma10 = histCloses.length >= 10 ? calculateMovingAverage(histCloses, 10, curPrice, isIntraday, lastPriceDate, todayDate) : ma5;
+      ma20 = histCloses.length >= 20 ? calculateMovingAverage(histCloses, 20, curPrice, isIntraday, lastPriceDate, todayDate) : ma10;
 
       const atrObj = calculateATR20Pct(histCloses, histHighs, histLows, curPrice);
       atr20 = atrObj.atr20;
@@ -3375,8 +3403,14 @@ app.get('/api/stocks/:symbol', async (req: Request, res: Response) => {
         volumeByDate.set(String(p.date), Math.round(Number(p.Trading_Volume) / 1000));
       }
     }
+    const fallbackVolLots =
+      useFallbackKlines && fallbackKlines!.volumes.length > 0
+        ? fallbackKlines!.volumes[fallbackKlines!.volumes.length - 1] || 0
+        : 0;
     const settledVolLots =
-      prices.length > 0 ? Math.round(Number(prices[prices.length - 1].Trading_Volume || 0) / 1000) : misQuote?.volumeLots || 0;
+      prices.length > 0
+        ? Math.round(Number(prices[prices.length - 1].Trading_Volume || 0) / 1000)
+        : misQuote?.volumeLots || fallbackVolLots;
 
     const [brokerTrading, dayTradingInfo, dispositionMap] = await Promise.all([
       fetchBrokerTrading(symbol, curPrice),
@@ -3418,7 +3452,9 @@ app.get('/api/stocks/:symbol', async (req: Request, res: Response) => {
       change,
       changePercent,
       prevClose,
-      volume: misQuote?.volumeLots || (prices.length > 0 ? Math.round(prices[prices.length - 1].Trading_Volume / 1000) : 0),
+      volume:
+        misQuote?.volumeLots ||
+        (prices.length > 0 ? Math.round(prices[prices.length - 1].Trading_Volume / 1000) : fallbackVolLots),
       updateTime: safeUpdateTime,
       industry: industryTheme,
       industryTheme,

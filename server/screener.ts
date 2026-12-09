@@ -923,11 +923,11 @@ export function calculateEntryTactic(params: {
     entryActionNote = `均線區間整理蓄勢中，建議於 20MA ($${ma20.toFixed(1)}) 附近支撐位階分批佈局。`;
   }
 
-  // v4.9.1 全站初始硬停損公式完全統一：Math.min(ma20 * 0.97, price * 0.95)（無 ma20 則取 price * 0.95）
-  const stopLossPrice =
-    ma20 > 0
-      ? Number(Math.min(ma20 * 0.97, price * 0.95).toFixed(2))
-      : Number((price * 0.95).toFixed(2));
+  // v4.9.2 全站初始硬停損公式完全統一：Math.min(ma20 * 0.97, price * 0.95)，並加上 -8% 地板保護與嚴格小於現價
+  const rawStop = ma20 > 0 ? Math.min(ma20 * 0.97, price * 0.95) : price * 0.95;
+  const floor8Pct = price * 0.92;
+  const boundedStop = Math.max(rawStop, floor8Pct);
+  const stopLossPrice = Number((boundedStop >= price ? price * 0.95 : boundedStop).toFixed(1));
   let targetPrice: number;
 
   if (entryTactic === 'EARLY_REBOUND') {
@@ -1057,15 +1057,18 @@ export async function scanAllMarketTrustBuys(marketRegime?: MarketRegime): Promi
       const change = Number((curClose - prevClose).toFixed(2));
       const changePercent = prevClose > 0 ? Number(((change / prevClose) * 100).toFixed(2)) : 0;
 
-      // 【核心過濾 5：v4.9.1 長上影線避雷過濾】：當日留長上影線 (>=3.5% 且 > 實體2倍) 且收黑出貨形態，直接排除不列入推薦清單
+      // 【核心過濾 5：v4.9.2 長上影線避雷過濾】：兩段式攔截出貨避雷針形態（含衝漲停倒貨尾盤硬拉小紅之假強勢股）
       if (dayOpen > 0 && dayHigh > 0 && curClose > 0) {
         const upperShadow = dayHigh - Math.max(dayOpen, curClose);
         const body = Math.abs(curClose - dayOpen);
-        const isLongUpperShadowSelloff =
+        const isLongUpperShadowBearish =
           upperShadow / curClose >= 0.035 &&
           upperShadow > Math.max(body, curClose * 0.005) * 2 &&
           (curClose < dayOpen || changePercent < 0);
-        if (isLongUpperShadowSelloff) {
+        const isExtremeLightningRod =
+          upperShadow / curClose >= 0.045 &&
+          upperShadow > Math.max(body, curClose * 0.005) * 2;
+        if (isLongUpperShadowBearish || isExtremeLightningRod) {
           continue;
         }
       }
@@ -1514,7 +1517,7 @@ export async function fetchAllMarketLatestRevenue(): Promise<MarketRevenueSnapsh
           const rev = parseFloat(item['營業收入-當月營收'] || '0');
           const dateStr = String(item['資料年月'] || '');
           const revenueMonth = dateStr.length >= 5 ? parseInt(dateStr.slice(3), 10) : 9;
-          const revenueYear = dateStr.length >= 5 ? parseInt(dateStr.slice(0, 3), 10) + 1911 : 2026;
+          const revenueYear = dateStr.length >= 5 ? parseInt(dateStr.slice(0, 3), 10) + 1911 : new Date().getFullYear();
           mergedMap.set(code, {
             code,
             name,
@@ -1548,7 +1551,7 @@ export async function fetchAllMarketLatestRevenue(): Promise<MarketRevenueSnapsh
           const rev = parseFloat(String(item['營業收入-當月營收'] ?? item['當月營收'] ?? '0'));
           const dateStr = String(item['資料年月'] || '');
           const revenueMonth = dateStr.length >= 5 ? parseInt(dateStr.slice(3), 10) : 9;
-          const revenueYear = dateStr.length >= 5 ? parseInt(dateStr.slice(0, 3), 10) + 1911 : 2026;
+          const revenueYear = dateStr.length >= 5 ? parseInt(dateStr.slice(0, 3), 10) + 1911 : new Date().getFullYear();
           if (!isNaN(yoy)) {
             mergedMap.set(code, {
               code,
@@ -2156,7 +2159,7 @@ export async function scanTurnaroundFallback(todayTaipeiDate: string, isIntraday
           if (revRows.length > 0) {
             const lastRev = revRows[revRows.length - 1];
             const curRevVal = Number(lastRev.revenue || 0);
-            const curYear = Number(lastRev.revenue_year || (lastRev.date ? parseInt(String(lastRev.date).slice(0, 4), 10) : 2026));
+            const curYear = Number(lastRev.revenue_year || (lastRev.date ? parseInt(String(lastRev.date).slice(0, 4), 10) : new Date().getFullYear()));
             latestRevMonth = Number(lastRev.revenue_month || (lastRev.date ? parseInt(String(lastRev.date).slice(5, 7), 10) : 9));
 
             if (lastRev.revenue_yoy !== undefined || lastRev.YoY !== undefined) {
