@@ -616,7 +616,7 @@ export default function App() {
   // 備份匯出 (JSON 下載)
   const handleExportBackup = useCallback(() => {
     const backupData = {
-      version: '5.2.0',
+      version: '5.4.0',
       exportedAt: new Date().toISOString(),
       initialCapital,
       portfolio,

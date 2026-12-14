@@ -1293,6 +1293,12 @@ export async function checkWatchRadarAlertsAndNotify(options?: { force?: boolean
       continue;
     }
 
+    // v5.4.0 大盤空頭總閘門：當大盤弱勢未止跌 (isMarketWeak === true) 且非強制測試時，
+    // 完全靜音所有買點與逆勢紅K推播（僅保留上方官方處置股警戒提醒），徹底貫徹「大盤未止跌不進單」紀律
+    if (isMarketWeak && !force) {
+      continue;
+    }
+
     const dedupKey = `${todayTaipeiDate}:${symbol}`;
     if (!force && lineWatchRadarAlertedToday.has(dedupKey)) continue;
 
@@ -1318,29 +1324,21 @@ export async function checkWatchRadarAlertsAndNotify(options?: { force?: boolean
 
     const reasons: string[] = [];
 
-    if (isMarketWeak) {
-      // v4.9.0 大盤弱勢煞車：暫停一般回測低接訊號，僅允許「逆勢帶量起漲」紅 K 標的
-      if (changePercent >= 1.5 && estVolumeRatio >= 1.3 && price >= openPrice) {
+    // 正常多頭盤 (isMarketWeak === false，或手動 force 測試) 保留原本的「回測低接紅K止跌」與「+1.5% ~ +5.0% 出量起漲」推播邏輯
+    // 1) 回測低接訊號（當日紅 K 止跌確認：changePercent >= 0 且若有開盤價須 price >= openPrice）
+    if (item.targetEntryPrice > 0) {
+      const distPct = Math.abs(((price - item.targetEntryPrice) / item.targetEntryPrice) * 100);
+      const isRedKStopDrop = changePercent >= 0 && (!hasValidOpen || price >= q.open);
+      if (distPct <= 1.5 && isRedKStopDrop) {
         reasons.push(
-          `逆勢帶量起漲（紅 K 漲 +${changePercent.toFixed(2)}%、預估量比 ${estVolumeRatio}x）`
+          `回測低接訊號（距目標進場 $${item.targetEntryPrice} 僅 ${distPct.toFixed(2)}%，紅K止跌守穩）`
         );
       }
-    } else {
-      // 1) 回測低接訊號（v4.9.0 新增當日紅 K 止跌確認：changePercent >= 0 且若有開盤價須 price >= openPrice）
-      if (item.targetEntryPrice > 0) {
-        const distPct = Math.abs(((price - item.targetEntryPrice) / item.targetEntryPrice) * 100);
-        const isRedKStopDrop = changePercent >= 0 && (!hasValidOpen || price >= q.open);
-        if (distPct <= 1.5 && isRedKStopDrop) {
-          reasons.push(
-            `回測低接訊號（距目標進場 $${item.targetEntryPrice} 僅 ${distPct.toFixed(2)}%，紅K止跌守穩）`
-          );
-        }
-      }
+    }
 
-      // 2) 出量起漲訊號：當日漲幅落在 +1.5% ~ +5.0%、收紅 K (現價 >= 開盤價) 且預估量比 >= 1.2x
-      if (changePercent >= 1.5 && changePercent <= 5.0 && price >= openPrice && estVolumeRatio >= 1.2) {
-        reasons.push(`出量起漲訊號（紅 K 漲 ${changePercent >= 0 ? '+' : ''}${changePercent}%、預估量比 ${estVolumeRatio}x）`);
-      }
+    // 2) 出量起漲訊號：當日漲幅落在 +1.5% ~ +5.0%、收紅 K (現價 >= 開盤價) 且預估量比 >= 1.2x
+    if (changePercent >= 1.5 && changePercent <= 5.0 && price >= openPrice && estVolumeRatio >= 1.2) {
+      reasons.push(`出量起漲訊號（紅 K 漲 ${changePercent >= 0 ? '+' : ''}${changePercent}%、預估量比 ${estVolumeRatio}x）`);
     }
 
     if (reasons.length > 0) {
@@ -1367,6 +1365,15 @@ export async function checkWatchRadarAlertsAndNotify(options?: { force?: boolean
   }
 
   if (triggered.length === 0 && dispositionWarnings.length === 0) {
+    if (isMarketWeak && !force) {
+      console.log('[LINE WatchRadar] 🛡️ 大盤弱勢未止跌，已暫停積極觀察清單進場推播。');
+      return {
+        pushed: false,
+        count: 0,
+        symbols: [],
+        preview: '大盤弱勢未止跌，已暫停積極觀察清單進場推播',
+      };
+    }
     return { pushed: false, count: 0, symbols: [], preview: '' };
   }
 
@@ -1389,17 +1396,11 @@ export async function checkWatchRadarAlertsAndNotify(options?: { force?: boolean
         `   防守價：${stopStr}${t.targetEntryPrice > 0 ? `｜觀察進場價：$${t.targetEntryPrice}` : ''}`
       );
     });
-    if (isMarketWeak) {
-      sections.push(
-        `⚡【大盤弱勢・逆勢抗跌觀察】(${todayTaipeiDate} ${taipeiTimeStr})\n` +
-          `⚠️ 大盤目前偏弱，僅提示逆勢帶量紅K標的，進場請嚴控倉位與停損。\n\n` +
-          `${blocks.join('\n\n')}`
-      );
-    } else {
-      sections.push(
-        `🎯【積極觀察股・進場訊號觸發】(${todayTaipeiDate} ${taipeiTimeStr})\n\n${blocks.join('\n\n')}`
-      );
-    }
+    sections.push(
+      `🎯【積極觀察股・進場訊號觸發】(${todayTaipeiDate} ${taipeiTimeStr})${
+        isMarketWeak ? '\n⚠️（強制測試模式｜目前大盤偏弱，常態巡檢已自動靜音）' : ''
+      }\n\n${blocks.join('\n\n')}`
+    );
   }
 
   if (dispositionWarnings.length > 0) {

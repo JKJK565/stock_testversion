@@ -4156,10 +4156,11 @@ app.get('/api/line/test-taiex-levels', async (req: Request, res: Response) => {
   }
 });
 
-// Health check endpoint
+// Health check endpoint (lightweight instant 200 OK — zero DB/external API calls)
 app.get('/api/health', (_req: Request, res: Response) => {
   res.json({
     status: 'ok',
+    version: '5.4.0',
     uptime: process.uptime(),
     timestamp: new Date().toISOString(),
   });
@@ -4170,6 +4171,13 @@ let isMorningBriefingGenerating = false;
 let morningBriefingRetryDate = '';
 let morningBriefingRetryCount = 0;
 const MAX_MORNING_BRIEFING_DAILY_RETRIES = 2;
+
+// v5.4.0 20:30 晚報防漏補跑狀態鎖（每日最多補跑重試 2 次）
+let eveningBriefingPushedDate = '';
+let isEveningBriefingRunning = false;
+let eveningBriefingRetryDate = '';
+let eveningBriefingRetryCount = 0;
+const MAX_EVENING_BRIEFING_DAILY_RETRIES = 2;
 
 function setupQuantCronSchedulers() {
   console.log('[Cron] Initializing Taiwan Quant Scheduled Jobs (Asia/Taipei)...');
@@ -4316,64 +4324,113 @@ function setupQuantCronSchedulers() {
     cron.schedule('30 12 * * 1-5', () => runScheduledIntradayScreener('12:30'), { timezone: 'Asia/Taipei' });
   }
 
-  // 3. v4.7.0 台股盤後覆盤與明日預備晚報：每個交易日（週一至週五）晚上 20:30 (30 20 * * 1-5)
+  // 3. v5.4.0 台股盤後覆盤與明日預備晚報：20:30 主排程 + 20:31~21:15 每 5 分鐘防漏補跑保護（每日最多重試 2 次）
+  const runEveningBriefingWithLockAndPush = async (triggerLabel: string) => {
+    if (isEveningBriefingRunning) {
+      console.log(`[Cron Scheduler ${triggerLabel}] ⏳ 20:30 盤後覆盤晚報正在執行中，略過重複觸發。`);
+      return;
+    }
+    isEveningBriefingRunning = true;
+    console.log(`[Cron Scheduler ${triggerLabel}] ⏰ 觸發台股盤後覆盤與明日預備晚報（三模組）...`);
+    try {
+      const userData = await getUserData();
+      const todayTaipeiDate = getTaipeiDateString();
+
+      // 並行取得今日盤後籌碼、明日預備觀察名單 Top 3 與庫存持股三色燈號診斷（即使 0 持股亦正常產出並推播！）
+      const { ctx, digest } = await buildEveningReviewBriefingData(userData);
+      const symbols = ctx.portfolioSymbols;
+      const diagnostics = ctx.diagnostics;
+      let briefingDate = ctx.dateStr || todayTaipeiDate;
+
+      if (symbols.length === 0) {
+        console.log(
+          `[Cron Scheduler ${triggerLabel}] 🛡️ 目前空手 (0檔)：跳過 Gemini 個股深度診斷，正常推播盤後籌碼與明日預備觀察晚報。`
+        );
+        await saveWatchlistBriefingToSupabaseAndCache({
+          date: todayTaipeiDate,
+          markdown: '',
+          model: 'NONE',
+          diagnostics: {},
+          status: 'NO_STOCKS',
+        }).catch((e: any) =>
+          console.warn(`[Cron Scheduler ${triggerLabel}] Save NO_STOCKS status failed:`, e?.message || e)
+        );
+      } else {
+        console.log(`[Cron Scheduler ${triggerLabel}] 📊 正在為 ${symbols.length} 檔庫存持股定稿深度戰報...`);
+        try {
+          const gen = await generateWatchlistBriefing(symbols, diagnostics, true);
+          briefingDate = gen.date || todayTaipeiDate;
+          await saveWatchlistBriefingToSupabaseAndCache({
+            date: briefingDate,
+            markdown: gen.markdown,
+            model: gen.model,
+            diagnostics,
+            status: 'COMPLETED',
+          });
+          console.log(`[Cron Scheduler ${triggerLabel}] ✅ 持股健診戰報已定稿並鎖定：${briefingDate} (${symbols.length} 檔)`);
+        } catch (aiErr: any) {
+          console.error(
+            `[Cron Scheduler ${triggerLabel}] ⚠️ Gemini 持股深度健診生成失敗（仍繼續推播三模組晚報）:`,
+            aiErr?.message || aiErr
+          );
+        }
+      }
+
+      const pushed = await sendLinePushMessage(digest);
+      const ch = getActiveNotificationChannel().toUpperCase();
+      if (pushed) {
+        eveningBriefingPushedDate = todayTaipeiDate;
+        console.log(
+          `[Cron Scheduler ${triggerLabel}] 📲 已推播 20:30 台股盤後覆盤與明日預備晚報至 ${ch} (${briefingDate}｜持股 ${symbols.length} 檔｜觀察 ${ctx.tomorrowWatchTop3.length} 檔)`
+        );
+      } else {
+        console.error(`[Cron Scheduler ${triggerLabel}] ❌ 20:30 晚報推播至 ${ch} 失敗 (${briefingDate})`);
+      }
+    } catch (err: any) {
+      console.error(`[Cron Scheduler ${triggerLabel}] ❌ 產出 20:30 盤後覆盤晚報失敗:`, err?.message || err);
+    } finally {
+      isEveningBriefingRunning = false;
+    }
+  };
+
   cron.schedule(
     '30 20 * * 1-5',
     async () => {
-      console.log('[Cron Scheduler 20:30] ⏰ 觸發台股盤後覆盤與明日預備晚報（三模組）...');
+      await runEveningBriefingWithLockAndPush('20:30');
+    },
+    {
+      timezone: 'Asia/Taipei',
+    }
+  );
+
+  // 3-1. v5.4.0 晚報防漏補跑檢查排程（每個交易日 20:31 ~ 21:15 每 5 分鐘檢查，每日最多自動補跑 2 次）
+  cron.schedule(
+    '*/5 20-21 * * 1-5',
+    async () => {
       try {
-        const userData = await getUserData();
-        const todayTaipeiDate = getTaipeiDateString();
+        const marketStatus = getTaipeiMarketStatus();
+        const totalMins = marketStatus.hour * 60 + marketStatus.minute;
+        const todayTaipeiDate = marketStatus.dateString;
 
-        // 並行取得今日盤後籌碼、明日預備觀察名單 Top 3 與庫存持股三色燈號診斷（即使 0 持股亦正常產出並推播！）
-        const { ctx, digest } = await buildEveningReviewBriefingData(userData);
-        const symbols = ctx.portfolioSymbols;
-        const diagnostics = ctx.diagnostics;
-        let briefingDate = ctx.dateStr || todayTaipeiDate;
-
-        if (symbols.length === 0) {
-          console.log(
-            '[Cron Scheduler 20:30] 🛡️ 目前空手 (0檔)：跳過 Gemini 個股深度診斷，正常推播盤後籌碼與明日預備觀察晚報。'
-          );
-          await saveWatchlistBriefingToSupabaseAndCache({
-            date: todayTaipeiDate,
-            markdown: '',
-            model: 'NONE',
-            diagnostics: {},
-            status: 'NO_STOCKS',
-          }).catch((e: any) => console.warn('[Cron Scheduler 20:30] Save NO_STOCKS status failed:', e?.message || e));
-        } else {
-          console.log(`[Cron Scheduler 20:30] 📊 正在為 ${symbols.length} 檔庫存持股定稿深度戰報...`);
-          try {
-            const gen = await generateWatchlistBriefing(symbols, diagnostics, true);
-            briefingDate = gen.date || todayTaipeiDate;
-            await saveWatchlistBriefingToSupabaseAndCache({
-              date: briefingDate,
-              markdown: gen.markdown,
-              model: gen.model,
-              diagnostics,
-              status: 'COMPLETED',
-            });
-            console.log(`[Cron Scheduler 20:30] ✅ 持股健診戰報已定稿並鎖定：${briefingDate} (${symbols.length} 檔)`);
-          } catch (aiErr: any) {
-            console.error(
-              `[Cron Scheduler 20:30] ⚠️ Gemini 持股深度健診生成失敗（仍繼續推播三模組晚報）:`,
-              aiErr?.message || aiErr
+        if (totalMins >= 20 * 60 + 31 && totalMins <= 21 * 60 + 15) {
+          if (eveningBriefingRetryDate !== todayTaipeiDate) {
+            eveningBriefingRetryDate = todayTaipeiDate;
+            eveningBriefingRetryCount = 0;
+          }
+          if (
+            eveningBriefingPushedDate !== todayTaipeiDate &&
+            !isEveningBriefingRunning &&
+            eveningBriefingRetryCount < MAX_EVENING_BRIEFING_DAILY_RETRIES
+          ) {
+            eveningBriefingRetryCount += 1;
+            console.warn(
+              `[Cron Scheduler 20:31~21:15 晚報補跑] ⚠️ 偵測到今日 (${todayTaipeiDate}) 晚報尚未成功推播，啟動第 ${eveningBriefingRetryCount}/${MAX_EVENING_BRIEFING_DAILY_RETRIES} 次自動補跑...`
             );
+            await runEveningBriefingWithLockAndPush(`晚報自動補跑#${eveningBriefingRetryCount}`);
           }
         }
-
-        const pushed = await sendLinePushMessage(digest);
-        const ch = getActiveNotificationChannel().toUpperCase();
-        if (pushed) {
-          console.log(
-            `[Cron Scheduler 20:30] 📲 已推播 20:30 台股盤後覆盤與明日預備晚報至 ${ch} (${briefingDate}｜持股 ${symbols.length} 檔｜觀察 ${ctx.tomorrowWatchTop3.length} 檔)`
-          );
-        } else {
-          console.error(`[Cron Scheduler 20:30] ❌ 20:30 晚報推播至 ${ch} 失敗 (${briefingDate})`);
-        }
       } catch (err: any) {
-        console.error('[Cron Scheduler 20:30] ❌ 產出 20:30 盤後覆盤晚報失敗:', err?.message || err);
+        console.error('[Cron Scheduler Evening Catch-up] ❌ 晚報補跑檢查失敗:', err?.message || err);
       }
     },
     {
@@ -4381,7 +4438,7 @@ function setupQuantCronSchedulers() {
     }
   );
 
-  console.log('[Cron] ✅ Quant scheduled jobs registered for 08:55 (Market 6-Module + Telegram/LINE, with 08:56-09:25 auto-retry max 2/day), */5 08:00-13:55 (08:56-09:25 Briefing Catch-up + 09:00-13:35 Portfolio/WatchRadar/TAIEX Levels), Intraday Screener, and 20:30 (Evening Review & Watchlist) Asia/Taipei.');
+  console.log('[Cron] ✅ Quant scheduled jobs registered for 08:55 (Market 6-Module + Telegram/LINE, with 08:56-09:25 auto-retry max 2/day), */5 08:00-13:55 (08:56-09:25 Briefing Catch-up + 09:00-13:35 Portfolio/WatchRadar/TAIEX Levels), Intraday Screener, and 20:30 (Evening Review & Watchlist, with 20:31-21:15 auto-retry max 2/day) Asia/Taipei.');
 }
 
 // Start Server and Mount Vite
