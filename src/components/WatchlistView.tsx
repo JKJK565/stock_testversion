@@ -36,6 +36,7 @@ import {
   WatchlistBriefingResponse,
 } from '../types/stock';
 import { MarkdownRenderer } from './MarkdownRenderer';
+import { evaluatePositionExit } from '../utils/exits';
 
 interface WatchlistViewProps {
   portfolio: PortfolioStockItem[];
@@ -885,6 +886,19 @@ export function WatchlistView({
                 const isTimeStopStagnant =
                   holdingCalendarDays >= 7 && netReturnPct >= -2 && netReturnPct <= 2;
 
+                // v5.2.0 統一出場規則：動態保本上移 (+8%) 與移動停利 (+15%) 狀態計算
+                const exitEval = evaluatePositionExit({
+                  entryPrice: item.entryPrice,
+                  currentPrice: curPrice,
+                  highestPriceSinceEntry: Math.max(
+                    item.entryPrice,
+                    curPrice,
+                    typeof item.highestPriceSinceEntry === 'number' ? item.highestPriceSinceEntry : 0
+                  ),
+                  initialStopPrice: item.stopLossPrice,
+                  holdingTradingDays: item.holdingTradingDays ?? holdingCalendarDays,
+                });
+
                 return (
                   <div
                     key={item.id}
@@ -901,6 +915,22 @@ export function WatchlistView({
                           {item.strategyType && (
                             <span className="text-[10px] px-2 py-0.5 rounded bg-indigo-500/15 border border-indigo-500/30 text-indigo-300 font-semibold">
                               {item.strategyType === 'turnaround' ? '低基期轉型' : '動能突破'}
+                            </span>
+                          )}
+                          {exitEval.stopStage === 'BREAKEVEN' && (
+                            <span
+                              className="text-[10px] px-2 py-0.5 rounded-full border font-bold bg-teal-500/20 border-teal-500/50 text-teal-300"
+                              title={exitEval.exitReason || '波段獲利已達 +8%，防守價已自動上移至成本 +0.5% 保本'}
+                            >
+                              🛡️ 保本防守 {exitEval.effectiveStopPrice}
+                            </span>
+                          )}
+                          {exitEval.stopStage === 'TRAILING' && (
+                            <span
+                              className="text-[10px] px-2 py-0.5 rounded-full border font-bold bg-purple-500/20 border-purple-500/50 text-purple-300"
+                              title={exitEval.exitReason || '波段獲利已達 +15%，已啟動最高點回檔 7% 移動停利防守'}
+                            >
+                              📈 移動停利 {exitEval.effectiveStopPrice}
                             </span>
                           )}
                           {item.officialDisposition && (

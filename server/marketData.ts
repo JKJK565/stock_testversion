@@ -1,4 +1,6 @@
 import 'dotenv/config';
+import fs from 'fs';
+import path from 'path';
 
 const FINMIND_TOKEN = process.env.FINMIND_TOKEN || '';
 
@@ -34,6 +36,7 @@ export interface MarketDataDeps {
     histCloses: number[],
     curPrice?: number
   ) => { k: number; d: number; prevK: number; prevD: number; isKdGoldenCrossLow: boolean };
+  getStockInfoMap?: () => Map<string, { name: string; industry: string; type?: string }>;
 }
 
 let marketDeps: MarketDataDeps | null = null;
@@ -126,6 +129,31 @@ export interface MarketRegime {
   suggestionText: string;
 }
 
+export type FeedSettlementStatus = 'INTRADAY' | 'SETTLING' | 'SETTLED';
+
+export interface SectorBreadthItem {
+  industry: string;
+  up: number;
+  down: number;
+  flat: number;
+  avgChangePct: number;
+}
+
+export interface MarketBreadthSummary {
+  asOfDate: string;
+  settlementStatus: FeedSettlementStatus;
+  up: number;
+  down: number;
+  flat: number;
+  total: number;
+  untraded: number;
+  upRatio: number;
+  topSectors: SectorBreadthItem[];
+  bottomSectors: SectorBreadthItem[];
+  divergenceAlert: string | null;
+  source: string;
+}
+
 export interface MarketOverviewResponse {
   taiex: MarketIndexItem | null;
   tpex: MarketIndexItem | null;
@@ -141,6 +169,7 @@ export interface MarketOverviewResponse {
   };
   morningReport: MorningReport | null;
   marketRegime?: MarketRegime;
+  marketBreadth?: MarketBreadthSummary | null;
   timestamp: string;
 }
 
@@ -1141,6 +1170,328 @@ export function generateMorningReport(
   };
 }
 
+// =========================================================================
+// 5.5 盤後 17:35 完稿閘門 + 免費上市漲跌家數與等權類股寬度 (v5.1.0)
+// =========================================================================
+
+/**
+ * 嚴格以台北時間 (Asia/Taipei) 判斷目前證交所資料結算狀態：
+ * - 週一至週五 09:00–13:29 → 'INTRADAY'（盤中即時）
+ * - 週一至週五 13:30–17:34 → 'SETTLING'（盤後結算中，證交所收盤資料將於 17:35 定稿）
+ * - 週一至週五 17:35 後、00:00–08:59 或週末 → 'SETTLED'（已定稿）
+ */
+export function getTaipeiFeedSettlementState(now: Date = new Date()): {
+  status: FeedSettlementStatus;
+  taipeiDate: string;
+} {
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone: 'Asia/Taipei',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    weekday: 'short',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  }).formatToParts(now);
+
+  const getPart = (type: string) => parts.find((p) => p.type === type)?.value || '';
+  const year = getPart('year');
+  const month = getPart('month');
+  const day = getPart('day');
+  const weekday = getPart('weekday');
+  const rawHour = parseInt(getPart('hour'), 10);
+  const hour = rawHour === 24 ? 0 : isNaN(rawHour) ? 0 : rawHour;
+  const minute = parseInt(getPart('minute'), 10) || 0;
+
+  const taipeiDate = `${year}-${month}-${day}`;
+  const isWeekday = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri'].includes(weekday);
+  const minutes = hour * 60 + minute;
+
+  let status: FeedSettlementStatus = 'SETTLED';
+  if (isWeekday) {
+    if (minutes >= 9 * 60 && minutes <= 13 * 60 + 29) {
+      status = 'INTRADAY';
+    } else if (minutes >= 13 * 60 + 30 && minutes <= 17 * 60 + 34) {
+      status = 'SETTLING';
+    } else {
+      status = 'SETTLED';
+    }
+  }
+
+  return { status, taipeiDate };
+}
+
+let diskStockInfoCache: Map<string, { name: string; industry: string; type?: string }> | null = null;
+
+function resolveStockInfoMap(): Map<string, { name: string; industry: string; type?: string }> {
+  const fromDeps = marketDeps?.getStockInfoMap?.();
+  if (fromDeps && fromDeps.size > 0) {
+    return fromDeps;
+  }
+  if (diskStockInfoCache && diskStockInfoCache.size > 0) {
+    return diskStockInfoCache;
+  }
+  const map = new Map<string, { name: string; industry: string; type?: string }>();
+  try {
+    const cacheFile = path.join(process.cwd(), '.cached_stock_info.json');
+    if (fs.existsSync(cacheFile)) {
+      const raw = fs.readFileSync(cacheFile, 'utf-8');
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object') {
+        for (const [code, item] of Object.entries(parsed)) {
+          if (item && typeof item === 'object') {
+            const rec = item as { name?: string; industry?: string; type?: string };
+            map.set(code, {
+              name: String(rec.name || ''),
+              industry: String(rec.industry || ''),
+              type: rec.type ? String(rec.type) : undefined,
+            });
+          }
+        }
+      }
+    }
+  } catch (err) {
+    console.warn('[MarketBreadth] Failed to read .cached_stock_info.json:', err);
+  }
+  if (map.size > 0) {
+    diskStockInfoCache = map;
+  }
+  return map;
+}
+
+function parseTwseRocDateToIso(rawDate: unknown): string | null {
+  const str = String(rawDate ?? '').trim();
+  if (!str) return null;
+  if (/^\d{4}-\d{2}-\d{2}$/.test(str)) return str;
+  const digits = str.replace(/\D/g, '');
+  if (digits.length === 7) {
+    const year = parseInt(digits.slice(0, 3), 10) + 1911;
+    const mm = digits.slice(3, 5);
+    const dd = digits.slice(5, 7);
+    if (year >= 2000 && year <= 2100) {
+      return `${year}-${mm}-${dd}`;
+    }
+  } else if (digits.length === 6) {
+    const year = parseInt(digits.slice(0, 2), 10) + 1911;
+    const mm = digits.slice(2, 4);
+    const dd = digits.slice(4, 6);
+    if (year >= 1980 && year <= 2100) {
+      return `${year}-${mm}-${dd}`;
+    }
+  } else if (digits.length === 8) {
+    return `${digits.slice(0, 4)}-${digits.slice(4, 6)}-${digits.slice(6, 8)}`;
+  }
+  return null;
+}
+
+let marketBreadthCache: {
+  data: MarketBreadthSummary;
+  expireAt: number;
+  cachedStatus: FeedSettlementStatus;
+} | null = null;
+
+/**
+ * 免費抓取證交所上市個股日收盤行情 (STOCK_DAY_ALL)，計算普通股漲跌家數與等權類股寬度
+ * 失敗或逾時（8 秒）一律捕捉並回傳 null，絕不阻塞 getMarketOverview()
+ */
+export async function fetchTWSEMarketBreadth(force = false): Promise<MarketBreadthSummary | null> {
+  const { fetchWithTimeout, safeParseJsonResponse } = getDeps();
+  const settlementState = getTaipeiFeedSettlementState();
+  const now = Date.now();
+
+  // 若跨過 17:35 由 SETTLING 進入 SETTLED 且快取仍是舊日期，立即重抓以取得定稿資料
+  const crossedToSettled = Boolean(
+    marketBreadthCache &&
+      marketBreadthCache.cachedStatus === 'SETTLING' &&
+      settlementState.status === 'SETTLED' &&
+      marketBreadthCache.data.asOfDate !== settlementState.taipeiDate
+  );
+
+  if (!force && !crossedToSettled && marketBreadthCache && now < marketBreadthCache.expireAt) {
+    return {
+      ...marketBreadthCache.data,
+      settlementStatus: settlementState.status,
+    };
+  }
+
+  try {
+    const url = 'https://openapi.twse.com.tw/v1/exchangeReport/STOCK_DAY_ALL';
+    const res = await fetchWithTimeout(
+      url,
+      {
+        headers: {
+          'User-Agent':
+            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
+          Accept: 'application/json',
+        },
+      },
+      8000
+    );
+
+    if (!res.ok) {
+      return null;
+    }
+
+    const rows = await safeParseJsonResponse<any[]>(res, 'TWSE-OpenAPI-STOCK_DAY_ALL');
+    if (!Array.isArray(rows) || rows.length === 0) {
+      return null;
+    }
+
+    const stockInfoMap = resolveStockInfoMap();
+
+    let asOfDate = '';
+    let up = 0;
+    let down = 0;
+    let flat = 0;
+    let untraded = 0;
+
+    const sectorAgg = new Map<
+      string,
+      { up: number; down: number; flat: number; sumChangePct: number; count: number }
+    >();
+
+    for (const row of rows) {
+      if (!asOfDate) {
+        const parsedDate = parseTwseRocDateToIso(row?.Date);
+        if (parsedDate) {
+          asOfDate = parsedDate;
+        }
+      }
+
+      const code = String(row?.Code ?? '').trim();
+      // 僅保留長度恰好 4 碼、純數字且非 0 開頭的普通股（排除 00xx ETF、特別股、權證）
+      if (!/^[1-9]\d{3}$/.test(code)) {
+        continue;
+      }
+
+      const closeStr = String(row?.ClosingPrice ?? '').replace(/,/g, '').trim();
+      const changeStr = String(row?.Change ?? '').replace(/,/g, '').trim();
+
+      if (closeStr === '' || changeStr === '') {
+        untraded++;
+        continue;
+      }
+
+      const close = Number(closeStr);
+      const change = Number(changeStr);
+
+      if (isNaN(close) || isNaN(change) || close <= 0) {
+        untraded++;
+        continue;
+      }
+
+      if (change > 0) up++;
+      else if (change < 0) down++;
+      else flat++;
+
+      const prevClose = close - change;
+      if (prevClose > 0) {
+        const changePct = (change / prevClose) * 100;
+        const info = stockInfoMap.get(code);
+        const industry = String(info?.industry || '').trim();
+        if (industry) {
+          const bucket = sectorAgg.get(industry) || {
+            up: 0,
+            down: 0,
+            flat: 0,
+            sumChangePct: 0,
+            count: 0,
+          };
+          if (change > 0) bucket.up++;
+          else if (change < 0) bucket.down++;
+          else bucket.flat++;
+          bucket.sumChangePct += changePct;
+          bucket.count++;
+          sectorAgg.set(industry, bucket);
+        }
+      }
+    }
+
+    const total = up + down + flat;
+    if (total === 0) {
+      return null;
+    }
+
+    const upRatio = Number(((up / total) * 100).toFixed(1));
+    const sectorList: SectorBreadthItem[] = [];
+    for (const [industry, agg] of sectorAgg.entries()) {
+      if (agg.count < 3) continue;
+      sectorList.push({
+        industry,
+        up: agg.up,
+        down: agg.down,
+        flat: agg.flat,
+        avgChangePct: Number((agg.sumChangePct / agg.count).toFixed(2)),
+      });
+    }
+
+    const sortedDesc = [...sectorList].sort((a, b) => {
+      if (b.avgChangePct !== a.avgChangePct) return b.avgChangePct - a.avgChangePct;
+      return b.up - b.down - (a.up - a.down);
+    });
+    const topSectors = sortedDesc.slice(0, 3);
+    const bottomSectors = [...sortedDesc].reverse().slice(0, 3);
+
+    const resolvedDate = asOfDate || settlementState.taipeiDate;
+    const summary: MarketBreadthSummary = {
+      asOfDate: resolvedDate,
+      settlementStatus: settlementState.status,
+      up,
+      down,
+      flat,
+      total,
+      untraded,
+      upRatio,
+      topSectors,
+      bottomSectors,
+      divergenceAlert: null,
+      source: '臺灣證券交易所 OpenAPI',
+    };
+
+    // 快取閘門：已定稿且為今日資料快取 60 分鐘；盤後結算中 (13:30–17:34) 或尚未更新至今日則縮短為 5 分鐘
+    const ttlMs =
+      settlementState.status === 'SETTLED' && resolvedDate === settlementState.taipeiDate
+        ? 60 * 60 * 1000
+        : 5 * 60 * 1000;
+
+    marketBreadthCache = {
+      data: summary,
+      expireAt: now + ttlMs,
+      cachedStatus: settlementState.status,
+    };
+
+    return summary;
+  } catch (err: any) {
+    console.warn('[MarketBreadth] Failed to fetch TWSE STOCK_DAY_ALL:', err?.message || err);
+    return null;
+  }
+}
+
+function resolveLatestTaiexDate(
+  taiex: MarketIndexItem | null,
+  marketStatus: { dateString: string; isWeekday: boolean; timeInMinutes: number }
+): string {
+  const updateStr = String(taiex?.updateTime || '').trim();
+  const explicitDateMatch = updateStr.match(/^(\d{4}-\d{2}-\d{2})/);
+  if (explicitDateMatch) {
+    return explicitDateMatch[1];
+  }
+
+  // 若 updateTime 僅含時間（例如 Yahoo 報價），依台北時間推算最新一個交易日日期
+  const [y, m, d] = marketStatus.dateString.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  const dow = dt.getUTCDay(); // 0=Sun, 6=Sat
+  if (dow === 6) {
+    dt.setUTCDate(dt.getUTCDate() - 1);
+  } else if (dow === 0) {
+    dt.setUTCDate(dt.getUTCDate() - 2);
+  } else if (marketStatus.timeInMinutes < 9 * 60) {
+    dt.setUTCDate(dt.getUTCDate() - (dow === 1 ? 3 : 1));
+  }
+  return dt.toISOString().split('T')[0];
+}
+
 // 6. Get or Refresh Market Overview with 15-second cache (and rapid invalidation during 08:40~09:10 open transition)
 export async function getMarketOverview(force = false): Promise<MarketOverviewResponse> {
   const { getTaipeiMarketStatus } = getDeps();
@@ -1161,23 +1512,59 @@ export async function getMarketOverview(force = false): Promise<MarketOverviewRe
     return marketCache.data;
   }
 
-  // 臺灣證券交易所官方即時 API (tse_t00.tw|otc_o00.tw) + Yahoo WTX& + US Market
-  const [twseIndices, wtx, usIndices] = await Promise.all([
-    fetchRealtimeTWSEIndices().catch(() => ({ taiex: null, tpex: null, isPreOpen: false })),
-    fetchYahooTaiwanIndexFutures().catch(() => null),
-    fetchUSMarketData().catch(() => ({
-      dow: null,
-      nasdaq: null,
-      sox: null,
-      tsm: null,
-      vix: null,
-      tnx: null,
-      btc: null,
-    })),
+  // 臺灣證券交易所官方即時 API (tse_t00.tw|otc_o00.tw) + Yahoo WTX& + US Market + TWSE 漲跌家數與類股寬度
+  const [twseRes, wtxRes, usRes, breadthRes] = await Promise.allSettled([
+    fetchRealtimeTWSEIndices(),
+    fetchYahooTaiwanIndexFutures(),
+    fetchUSMarketData(),
+    fetchTWSEMarketBreadth(force),
   ]);
+
+  const twseIndices =
+    twseRes.status === 'fulfilled'
+      ? twseRes.value
+      : { taiex: null, tpex: null, isPreOpen: false };
+  const wtx = wtxRes.status === 'fulfilled' ? wtxRes.value : null;
+  const usIndices =
+    usRes.status === 'fulfilled'
+      ? usRes.value
+      : {
+          dow: null,
+          nasdaq: null,
+          sox: null,
+          tsm: null,
+          vix: null,
+          tnx: null,
+          btc: null,
+        };
+  const rawBreadth = breadthRes.status === 'fulfilled' ? breadthRes.value : null;
 
   const taiex = twseIndices.taiex;
   const tpex = twseIndices.tpex;
+
+  // 僅在 asOfDate 與最新大盤日期一致時判斷「指數與漲跌家數背離警示」
+  let marketBreadth: MarketBreadthSummary | null = null;
+  if (rawBreadth) {
+    const taiexDate = resolveLatestTaiexDate(taiex, marketStatus);
+    const taiexChangePct = taiex?.changePercent;
+    let divergenceAlert: string | null = null;
+    if (
+      taiexDate &&
+      rawBreadth.asOfDate === taiexDate &&
+      typeof taiexChangePct === 'number' &&
+      !isNaN(taiexChangePct)
+    ) {
+      if (taiexChangePct > 0.3 && rawBreadth.upRatio < 40) {
+        divergenceAlert = '指數漲但多數個股跌（拉權值股）';
+      } else if (taiexChangePct < -0.3 && rawBreadth.upRatio > 55) {
+        divergenceAlert = '指數跌但中小型股抗跌';
+      }
+    }
+    marketBreadth = {
+      ...rawBreadth,
+      divergenceAlert,
+    };
+  }
 
   const morningReport = generateMorningReport(
     usIndices.sox,
@@ -1196,6 +1583,7 @@ export async function getMarketOverview(force = false): Promise<MarketOverviewRe
     usIndices,
     morningReport,
     marketRegime,
+    marketBreadth,
     timestamp: new Date().toISOString(),
   };
 

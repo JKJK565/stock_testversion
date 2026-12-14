@@ -616,7 +616,7 @@ export default function App() {
   // 備份匯出 (JSON 下載)
   const handleExportBackup = useCallback(() => {
     const backupData = {
-      version: '5.0.0',
+      version: '5.2.0',
       exportedAt: new Date().toISOString(),
       initialCapital,
       portfolio,
@@ -2700,6 +2700,166 @@ export default function App() {
                 </div>
               )}
             </div>
+
+            {/* 1.5 上市漲跌家數與等權類股寬度卡片 (v5.1.0 臺灣證券交易所 OpenAPI) */}
+            {marketData?.marketBreadth && (() => {
+              const breadth = marketData.marketBreadth;
+              const safeTotal = breadth.total > 0 ? breadth.total : 1;
+              const upPct = Number(((breadth.up / safeTotal) * 100).toFixed(1));
+              const flatPct = Number(((breadth.flat / safeTotal) * 100).toFixed(1));
+              const downPct = Number(Math.max(0, 100 - upPct - flatPct).toFixed(1));
+
+              return (
+                <div className="rounded-2xl bg-slate-900 border border-slate-800 p-4 sm:p-5 space-y-3.5 shadow-sm">
+                  {/* 標題列：名稱 + 資料日期 + 完稿狀態徽章 */}
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <Activity className="w-4 h-4 text-rose-400 flex-shrink-0" />
+                      <h3 className="text-sm sm:text-base font-bold text-white">
+                        上市漲跌家數與類股寬度
+                      </h3>
+                    </div>
+                    <div className="flex items-center gap-2 text-xs">
+                      <span className="font-mono text-slate-400">{breadth.asOfDate}</span>
+                      {breadth.settlementStatus === 'SETTLING' ? (
+                        <span className="px-2 py-0.5 rounded-md bg-orange-500/15 border border-orange-500/40 text-orange-300 font-semibold text-[11px]">
+                          盤後結算中（17:35 定稿）
+                        </span>
+                      ) : (
+                        <span className="px-2 py-0.5 rounded-md bg-emerald-500/15 border border-emerald-500/35 text-emerald-300 font-semibold text-[11px]">
+                          已完稿
+                        </span>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* 漲跌平統計與紅／灰／綠比例條 */}
+                  <div className="space-y-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-mono">
+                      <div className="text-slate-200 font-semibold">
+                        <span className="text-rose-400 font-bold">
+                          漲 {breadth.up} 家 ({breadth.upRatio}%)
+                        </span>
+                        <span className="text-slate-500 mx-1.5">・</span>
+                        <span className="text-slate-300">平 {breadth.flat}</span>
+                        <span className="text-slate-500 mx-1.5">・</span>
+                        <span className="text-emerald-400 font-bold">跌 {breadth.down} 家</span>
+                      </div>
+                      <span className="text-[11px] text-slate-500">
+                        普通股合計 {breadth.total} 檔
+                        {breadth.untraded > 0 ? `（未成交 ${breadth.untraded}）` : ''}
+                      </span>
+                    </div>
+
+                    <div
+                      className="w-full h-3 rounded-full bg-slate-950 border border-slate-800 overflow-hidden flex"
+                      title={`上漲 ${upPct}% / 平盤 ${flatPct}% / 下跌 ${downPct}%`}
+                    >
+                      {upPct > 0 && (
+                        <div
+                          className="h-full bg-rose-500 transition-all duration-300"
+                          style={{ width: `${upPct}%` }}
+                        />
+                      )}
+                      {flatPct > 0 && (
+                        <div
+                          className="h-full bg-slate-500 transition-all duration-300"
+                          style={{ width: `${flatPct}%` }}
+                        />
+                      )}
+                      {downPct > 0 && (
+                        <div
+                          className="h-full bg-emerald-500 transition-all duration-300"
+                          style={{ width: `${downPct}%` }}
+                        />
+                      )}
+                    </div>
+
+                    {breadth.divergenceAlert && (
+                      <div className="px-3 py-2 rounded-xl bg-amber-500/15 border border-amber-500/50 text-amber-200 text-xs font-bold flex items-center gap-1.5">
+                        <span>⚠️ {breadth.divergenceAlert}</span>
+                      </div>
+                    )}
+                  </div>
+
+                  {/* 左右兩欄：最強 3 類股 / 最弱 3 類股 */}
+                  {(breadth.topSectors.length > 0 || breadth.bottomSectors.length > 0) && (
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+                      {/* 左欄：最強 3 類股 */}
+                      <div className="p-3 rounded-xl bg-slate-950/75 border border-slate-800/80 space-y-2">
+                        <div className="text-[11px] font-bold text-rose-300 border-b border-slate-800/70 pb-1">
+                          最強 3 類股（等權平均）
+                        </div>
+                        <div className="space-y-1.5 text-xs">
+                          {breadth.topSectors.map((sec) => (
+                            <div
+                              key={`top-${sec.industry}`}
+                              className="flex items-center justify-between gap-2"
+                            >
+                              <span className="text-slate-200 font-medium truncate">
+                                {sec.industry}
+                              </span>
+                              <div className="flex items-center gap-2 font-mono flex-shrink-0">
+                                <span
+                                  className={`font-bold ${
+                                    sec.avgChangePct >= 0 ? 'text-rose-400' : 'text-emerald-400'
+                                  }`}
+                                >
+                                  {sec.avgChangePct > 0 ? '+' : ''}
+                                  {sec.avgChangePct.toFixed(2)}%
+                                </span>
+                                <span className="text-[11px] text-slate-400">
+                                  {sec.up}漲/{sec.down}跌
+                                </span>
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+
+                      {/* 右欄：最弱 3 類股 */}
+                      <div className="p-3 rounded-xl bg-slate-950/75 border border-slate-800/80 space-y-2">
+                        <div className="text-[11px] font-bold text-emerald-300 border-b border-slate-800/70 pb-1">
+                          最弱 3 類股（等權平均）
+                        </div>
+                        <div className="space-y-1.5 text-xs">
+                          {breadth.bottomSectors.map((sec) => (
+                            <div
+                              key={`bot-${sec.industry}`}
+                              className="flex items-center justify-between gap-2"
+                            >
+                              <span className="text-slate-200 font-medium truncate">
+                                {sec.industry}
+                              </span>
+                              <div className="flex items-center gap-2 font-mono flex-shrink-0">
+                                <span
+                                  className={`font-bold ${
+                                    sec.avgChangePct >= 0 ? 'text-rose-400' : 'text-emerald-400'
+                                  }`}
+                                >
+                                  {sec.avgChangePct > 0 ? '+' : ''}
+                                  {sec.avgChangePct.toFixed(2)}%
+                                </span>
+                                <span className="text-[11px] text-slate-400">
+                                  {sec.up}漲/{sec.down}跌
+                                </span>
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* 右下角極小灰字來源標註 */}
+                  <div className="flex justify-end">
+                    <span className="text-[10px] text-slate-500">
+                      資料來源：{breadth.source || '臺灣證券交易所 OpenAPI'}
+                    </span>
+                  </div>
+                </div>
+              );
+            })()}
 
             {/* 2. 美股四大指標橫幅 */}
             <div className="rounded-2xl bg-slate-900 border border-slate-800 p-4">

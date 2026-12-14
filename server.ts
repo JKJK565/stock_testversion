@@ -58,6 +58,13 @@ export type {
   InstitutionalSummary,
 };
 
+import { computeInitialStopLoss } from './server/exits';
+import {
+  sanitizeAndAdjustKlines,
+  type KlineSource,
+  type RawKlineBar,
+} from './server/klineGuard';
+
 import {
   registerBriefingDeps,
   getAiClient,
@@ -134,6 +141,7 @@ registerMarketDataDeps({
   safeParseJsonResponse,
   fetchDayMargin,
   calculateKD9,
+  getStockInfoMap: () => taiwanStockInfoMap,
 });
 registerScreenerDeps({
   getTaipeiMarketStatus,
@@ -1545,11 +1553,14 @@ interface CachedStockKline {
   code: string;
   date: string; // 今天日期 (todayTaipeiDate)
   lastDataDate?: string; // 歷史資料中最後一筆K線交易日 (例如 '2026-10-20')
+  dates?: string[];
   opens?: number[];
   closes: number[];
   highs?: number[];
   lows?: number[];
   volumes: number[]; // 張
+  source?: KlineSource;
+  hasCorporateActionAdjusted?: boolean;
   fetchedAt: number; // 抓取快取時間戳 (毫秒)
 }
 
@@ -1574,12 +1585,15 @@ function loadKlineCache() {
  * 極速自 Yahoo Finance 抓取個股最近 3 個月日K歷史數據（0.2 秒極速響應，支援上市 .TW 與上櫃 .TWO，整合最新撮合價）
  */
 async function fetchYahooStockKlines(code: string): Promise<{
-  opens?: number[];
+  dates: string[];
+  opens: number[];
   closes: number[];
-  highs?: number[];
-  lows?: number[];
+  highs: number[];
+  lows: number[];
   volumes: number[];
   lastDataDate?: string;
+  source: 'yahoo';
+  hasCorporateActionAdjusted: boolean;
   regularMarketPrice?: number;
   regularMarketVolume?: number;
 } | null> {
@@ -1596,11 +1610,7 @@ async function fetchYahooStockKlines(code: string): Promise<{
         const adjcloseArr = result?.indicators?.adjclose?.[0]?.adjclose;
         const meta = result?.meta;
         if (quote && Array.isArray(quote.close) && quote.close.length >= 20) {
-          const opens: number[] = [];
-          const closes: number[] = [];
-          const highs: number[] = [];
-          const lows: number[] = [];
-          const volumes: number[] = [];
+          const rawBars: RawKlineBar[] = [];
           let lastDataDate = '';
 
           for (let i = 0; i < quote.close.length; i++) {
@@ -1610,18 +1620,21 @@ async function fetchYahooStockKlines(code: string): Promise<{
                 adjcloseArr && typeof adjcloseArr[i] === 'number' && !isNaN(adjcloseArr[i]) && adjcloseArr[i] > 0
                   ? adjcloseArr[i]
                   : null;
-              opens.push(typeof quote.open?.[i] === 'number' && !isNaN(quote.open[i]) ? quote.open[i] : c);
-              closes.push(adj !== null ? adj : c);
-              highs.push(typeof quote.high?.[i] === 'number' ? quote.high[i] : c);
-              lows.push(typeof quote.low?.[i] === 'number' ? quote.low[i] : c);
-              volumes.push(
-                typeof quote.volume?.[i] === 'number' ? Math.round(quote.volume[i] / 1000) : 0
-              );
-              if (timestamps[i]) {
-                lastDataDate = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Taipei' }).format(
-                  new Date(timestamps[i] * 1000)
-                );
-              }
+              const dateStr = timestamps[i]
+                ? new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Taipei' }).format(
+                    new Date(timestamps[i] * 1000)
+                  )
+                : '';
+              if (!dateStr) continue;
+              lastDataDate = dateStr;
+              rawBars.push({
+                date: dateStr,
+                open: typeof quote.open?.[i] === 'number' && !isNaN(quote.open[i]) ? quote.open[i] : c,
+                high: typeof quote.high?.[i] === 'number' && !isNaN(quote.high[i]) ? quote.high[i] : c,
+                low: typeof quote.low?.[i] === 'number' && !isNaN(quote.low[i]) ? quote.low[i] : c,
+                close: adj !== null ? adj : c,
+                volume: typeof quote.volume?.[i] === 'number' ? Math.round(quote.volume[i] / 1000) : 0,
+              });
             }
           }
 
@@ -1636,27 +1649,33 @@ async function fetchYahooStockKlines(code: string): Promise<{
                 ? Number(meta.regularMarketOpen)
                 : livePrice;
             const todayTaipei = getTaipeiMarketStatus().dateString;
-            if (lastDataDate === todayTaipei && closes.length > 0) {
-              closes[closes.length - 1] = livePrice;
-              if (liveVol > 0) volumes[volumes.length - 1] = liveVol;
-            } else if (lastDataDate < todayTaipei) {
-              opens.push(liveOpen);
-              closes.push(livePrice);
-              highs.push(livePrice);
-              lows.push(livePrice);
-              volumes.push(liveVol);
-              lastDataDate = todayTaipei;
+            if (lastDataDate === todayTaipei && rawBars.length > 0) {
+              rawBars[rawBars.length - 1].close = livePrice;
+              if (liveVol > 0) rawBars[rawBars.length - 1].volume = liveVol;
+            } else if (lastDataDate && lastDataDate < todayTaipei) {
+              rawBars.push({
+                date: todayTaipei,
+                open: liveOpen,
+                high: livePrice,
+                low: livePrice,
+                close: livePrice,
+                volume: liveVol,
+              });
             }
           }
 
-          if (closes.length >= 20) {
+          const sanitized = sanitizeAndAdjustKlines(rawBars, 'yahoo');
+          if (sanitized.closes.length >= 20) {
             return {
-              opens,
-              closes,
-              highs,
-              lows,
-              volumes,
-              lastDataDate,
+              dates: sanitized.dates,
+              opens: sanitized.opens,
+              closes: sanitized.closes,
+              highs: sanitized.highs,
+              lows: sanitized.lows,
+              volumes: sanitized.volumes,
+              lastDataDate: sanitized.lastDataDate,
+              source: 'yahoo',
+              hasCorporateActionAdjusted: sanitized.hasCorporateActionAdjusted,
               regularMarketPrice: livePrice,
               regularMarketVolume: liveVol,
             };
@@ -1671,27 +1690,47 @@ async function fetchYahooStockKlines(code: string): Promise<{
 async function getStockHistoricalKlines(
   code: string,
   todayTaipeiDate: string
-): Promise<{ opens?: number[]; closes: number[]; highs?: number[]; lows?: number[]; volumes: number[]; lastDataDate?: string } | null> {
+): Promise<{
+  dates?: string[];
+  opens?: number[];
+  closes: number[];
+  highs?: number[];
+  lows?: number[];
+  volumes: number[];
+  lastDataDate?: string;
+  source?: KlineSource;
+  hasCorporateActionAdjusted?: boolean;
+} | null> {
   loadKlineCache();
   const cached = memoryKlineCache.get(code);
   const isIntraday = getTaipeiMarketStatus().isIntradayTrading;
 
   // 核心修復 1：盤中時段快取最長 60 秒（嚴禁把早盤價格鎖死整天）；盤後時段當天有效
-  if (cached && cached.date === todayTaipeiDate && cached.closes && cached.closes.length >= 20 && Array.isArray(cached.opens)) {
+  if (
+    cached &&
+    cached.date === todayTaipeiDate &&
+    cached.closes &&
+    cached.closes.length >= 20 &&
+    Array.isArray(cached.opens) &&
+    cached.source
+  ) {
     const age = Date.now() - (cached.fetchedAt || 0);
     if (!isIntraday || age < 60000) {
       return {
+        dates: cached.dates,
         opens: cached.opens,
         closes: cached.closes,
         highs: cached.highs,
         lows: cached.lows,
         volumes: cached.volumes,
         lastDataDate: cached.lastDataDate,
+        source: cached.source,
+        hasCorporateActionAdjusted: Boolean(cached.hasCorporateActionAdjusted),
       };
     }
   }
 
-  // 1. 優先極速查詢 Yahoo Finance K 線 (0.2s 響應，支援上市 .TW 與上櫃 .TWO，帶最新撮合價)
+  // 1. 優先極速查詢 Yahoo Finance K 線 (0.2s 響應，支援上市 .TW 與上櫃 .TWO，帶最新撮合價，單一來源不混接)
   try {
     const yk = await fetchYahooStockKlines(code);
     if (yk && yk.closes.length >= 20) {
@@ -1699,11 +1738,14 @@ async function getStockHistoricalKlines(
         code,
         date: todayTaipeiDate,
         lastDataDate: yk.lastDataDate,
+        dates: yk.dates,
         opens: yk.opens,
         closes: yk.closes,
         highs: yk.highs,
         lows: yk.lows,
         volumes: yk.volumes,
+        source: 'yahoo',
+        hasCorporateActionAdjusted: yk.hasCorporateActionAdjusted,
         fetchedAt: Date.now(),
       };
       memoryKlineCache.set(code, entry);
@@ -1714,13 +1756,23 @@ async function getStockHistoricalKlines(
         fs.writeFileSync(STOCK_KLINE_CACHE_FILE, JSON.stringify(obj), 'utf-8');
       } catch (err) {}
 
-      return { opens: yk.opens, closes: yk.closes, highs: yk.highs, lows: yk.lows, volumes: yk.volumes, lastDataDate: yk.lastDataDate };
+      return {
+        dates: yk.dates,
+        opens: yk.opens,
+        closes: yk.closes,
+        highs: yk.highs,
+        lows: yk.lows,
+        volumes: yk.volumes,
+        lastDataDate: yk.lastDataDate,
+        source: 'yahoo',
+        hasCorporateActionAdjusted: yk.hasCorporateActionAdjusted,
+      };
     }
   } catch (err: any) {
     console.warn(`Yahoo historical klines failed for ${code}, falling back to FinMind:`, err?.message || err);
   }
 
-  // 2. 備援嘗試 FinMind 歷史日K
+  // 2. 備援嘗試 FinMind 歷史日K（單一來源，經 sanitizeAndAdjustKlines 做除權息／分割向後連續還原）
   try {
     const d90 = new Date();
     d90.setDate(d90.getDate() - 90);
@@ -1731,33 +1783,50 @@ async function getStockHistoricalKlines(
       const kJson = await safeParseJsonResponse(kRes, `FinMind-Klines-${code}`);
       const rows = Array.isArray(kJson?.data) ? kJson.data : [];
       if (rows.length >= 20) {
-        const lastRow = rows[rows.length - 1];
-        const lastDataDate = lastRow?.date || '';
-        const opens = rows.map((r: any) => Number(r.open || r.close));
-        const closes = rows.map((r: any) => Number(r.close));
-        const highs = rows.map((r: any) => Number(r.max || r.close));
-        const lows = rows.map((r: any) => Number(r.min || r.close));
-        const volumes = rows.map((r: any) => Math.round(Number(r.Trading_Volume || 0) / 1000));
-        const entry: CachedStockKline = {
-          code,
-          date: todayTaipeiDate,
-          lastDataDate,
-          opens,
-          closes,
-          highs,
-          lows,
-          volumes,
-          fetchedAt: Date.now(),
-        };
-        memoryKlineCache.set(code, entry);
+        const rawBars: RawKlineBar[] = rows.map((r: any) => ({
+          date: String(r?.date || ''),
+          open: Number(r?.open),
+          high: Number(r?.max),
+          low: Number(r?.min),
+          close: Number(r?.close),
+          volume: Math.round(Number(r?.Trading_Volume || 0) / 1000),
+        }));
+        const sanitized = sanitizeAndAdjustKlines(rawBars, 'finmind');
+        if (sanitized.closes.length >= 20) {
+          const entry: CachedStockKline = {
+            code,
+            date: todayTaipeiDate,
+            lastDataDate: sanitized.lastDataDate,
+            dates: sanitized.dates,
+            opens: sanitized.opens,
+            closes: sanitized.closes,
+            highs: sanitized.highs,
+            lows: sanitized.lows,
+            volumes: sanitized.volumes,
+            source: 'finmind',
+            hasCorporateActionAdjusted: sanitized.hasCorporateActionAdjusted,
+            fetchedAt: Date.now(),
+          };
+          memoryKlineCache.set(code, entry);
 
-        try {
-          const obj: Record<string, any> = {};
-          for (const [k, v] of memoryKlineCache.entries()) obj[k] = v;
-          fs.writeFileSync(STOCK_KLINE_CACHE_FILE, JSON.stringify(obj), 'utf-8');
-        } catch (err) {}
+          try {
+            const obj: Record<string, any> = {};
+            for (const [k, v] of memoryKlineCache.entries()) obj[k] = v;
+            fs.writeFileSync(STOCK_KLINE_CACHE_FILE, JSON.stringify(obj), 'utf-8');
+          } catch (err) {}
 
-        return { opens, closes, highs, lows, volumes, lastDataDate };
+          return {
+            dates: sanitized.dates,
+            opens: sanitized.opens,
+            closes: sanitized.closes,
+            highs: sanitized.highs,
+            lows: sanitized.lows,
+            volumes: sanitized.volumes,
+            lastDataDate: sanitized.lastDataDate,
+            source: 'finmind',
+            hasCorporateActionAdjusted: sanitized.hasCorporateActionAdjusted,
+          };
+        }
       }
     }
   } catch (err: any) {
@@ -3172,14 +3241,18 @@ app.post('/api/user/watch-radar', async (req: Request, res: Response) => {
     if (!rawList) {
       return res.status(400).json({ error: 'watchRadarList must be an array' });
     }
-    // v4.8.0 寫入前強制防呆：嚴禁 stopLossPrice >= targetEntryPrice
+    // v5.2.0 寫入前強制防呆：統一呼叫 computeInitialStopLoss，嚴禁 stopLossPrice >= targetEntryPrice
     const guardedList = rawList.map((item: any) => {
       const targetEntry = Number(item?.targetEntryPrice || 0);
       const stopLoss = Number(item?.stopLossPrice || 0);
       if (targetEntry > 0 && (stopLoss <= 0 || stopLoss >= targetEntry)) {
+        const rawMa20 = Number(item?.ma20);
         return {
           ...item,
-          stopLossPrice: Number((targetEntry * 0.95).toFixed(1)),
+          stopLossPrice: computeInitialStopLoss({
+            price: targetEntry,
+            ma20: Number.isFinite(rawMa20) && rawMa20 > 0 ? rawMa20 : undefined,
+          }),
         };
       }
       return item;
@@ -3332,38 +3405,65 @@ app.get('/api/stocks/:symbol', async (req: Request, res: Response) => {
     const isIntraday = marketStatus.isIntradayTrading;
     const todayDate = marketStatus.dateString;
 
-    // v4.9.2：若 FinMind 日K不足 20 筆（例如逾時或空陣列），自動備援呼叫 getStockHistoricalKlines（內含 Yahoo Finance 備援）補齊 3 個月日K
-    let fallbackKlines: {
-      opens?: number[];
-      closes: number[];
-      highs?: number[];
-      lows?: number[];
-      volumes: number[];
-      lastDataDate?: string;
-    } | null = null;
-    if (prices.length < 20) {
-      fallbackKlines = await getStockHistoricalKlines(symbol, todayDate).catch(() => null);
-    }
+    // v5.2.0 單一來源日 K 清洗與異常跳空還原（禁止混源拼接）
+    // 若 FinMind 日K >= 20 筆，直接走 sanitizeAndAdjustKlines(..., 'finmind') 還原除權息／分割跳空；
+    // 若不足 20 筆，自動備援呼叫 getStockHistoricalKlines（內含 Yahoo 單一來源與 sanitizeAndAdjustKlines）。
+    let histCloses: number[] = [];
+    let histHighs: number[] = [];
+    let histLows: number[] = [];
+    let lastPriceDate = '';
+    let hasCorporateActionAdjusted = false;
+    let fallbackVolLots = 0;
 
-    const useFallbackKlines = Boolean(fallbackKlines && fallbackKlines.closes.length > prices.length);
-    const histCloses: number[] = useFallbackKlines
-      ? fallbackKlines!.closes
-      : prices.map((p: any) => Number(p.close));
-    const histHighs: number[] = useFallbackKlines
-      ? (fallbackKlines!.highs && fallbackKlines!.highs.length === fallbackKlines!.closes.length
-          ? fallbackKlines!.highs
-          : fallbackKlines!.closes)
-      : prices.map((p: any) => Number(p.max || p.close));
-    const histLows: number[] = useFallbackKlines
-      ? (fallbackKlines!.lows && fallbackKlines!.lows.length === fallbackKlines!.closes.length
-          ? fallbackKlines!.lows
-          : fallbackKlines!.closes)
-      : prices.map((p: any) => Number(p.min || p.close));
-    const lastPriceDate = useFallbackKlines
-      ? fallbackKlines!.lastDataDate || ''
-      : prices.length > 0
-      ? prices[prices.length - 1]?.date || ''
-      : '';
+    if (prices.length >= 20) {
+      const finmindBars: RawKlineBar[] = prices.map((p: any) => ({
+        date: String(p?.date || ''),
+        open: Number(p?.open),
+        high: Number(p?.max),
+        low: Number(p?.min),
+        close: Number(p?.close),
+        volume: Math.round(Number(p?.Trading_Volume || 0) / 1000),
+      }));
+      const sanitized = sanitizeAndAdjustKlines(finmindBars, 'finmind');
+      histCloses = sanitized.closes;
+      histHighs = sanitized.highs;
+      histLows = sanitized.lows;
+      lastPriceDate = sanitized.lastDataDate;
+      hasCorporateActionAdjusted = sanitized.hasCorporateActionAdjusted;
+    } else {
+      const fallbackKlines = await getStockHistoricalKlines(symbol, todayDate).catch(() => null);
+      if (fallbackKlines && fallbackKlines.closes.length > prices.length) {
+        histCloses = fallbackKlines.closes;
+        histHighs =
+          fallbackKlines.highs && fallbackKlines.highs.length === fallbackKlines.closes.length
+            ? fallbackKlines.highs
+            : fallbackKlines.closes;
+        histLows =
+          fallbackKlines.lows && fallbackKlines.lows.length === fallbackKlines.closes.length
+            ? fallbackKlines.lows
+            : fallbackKlines.closes;
+        lastPriceDate = fallbackKlines.lastDataDate || '';
+        hasCorporateActionAdjusted = Boolean(fallbackKlines.hasCorporateActionAdjusted);
+        if (fallbackKlines.volumes.length > 0) {
+          fallbackVolLots = fallbackKlines.volumes[fallbackKlines.volumes.length - 1] || 0;
+        }
+      } else if (prices.length > 0) {
+        const finmindBars: RawKlineBar[] = prices.map((p: any) => ({
+          date: String(p?.date || ''),
+          open: Number(p?.open),
+          high: Number(p?.max),
+          low: Number(p?.min),
+          close: Number(p?.close),
+          volume: Math.round(Number(p?.Trading_Volume || 0) / 1000),
+        }));
+        const sanitized = sanitizeAndAdjustKlines(finmindBars, 'finmind');
+        histCloses = sanitized.closes;
+        histHighs = sanitized.highs;
+        histLows = sanitized.lows;
+        lastPriceDate = sanitized.lastDataDate;
+        hasCorporateActionAdjusted = sanitized.hasCorporateActionAdjusted;
+      }
+    }
 
     let curPrice = misQuote?.price || 0;
     if (curPrice <= 0 && histCloses.length > 0) {
@@ -3376,7 +3476,7 @@ app.get('/api/stocks/:symbol', async (req: Request, res: Response) => {
     const changePercent = prevClose > 0 ? Number(((change / prevClose) * 100).toFixed(2)) : 0;
     const name = getStockName(symbol, misQuote?.name);
 
-    // 均線與量化技術指標
+    // 均線與量化技術指標（皆於 sanitizeAndAdjustKlines 後計算）
     let ma5 = curPrice;
     let ma10 = curPrice;
     let ma20 = curPrice;
@@ -3403,10 +3503,6 @@ app.get('/api/stocks/:symbol', async (req: Request, res: Response) => {
         volumeByDate.set(String(p.date), Math.round(Number(p.Trading_Volume) / 1000));
       }
     }
-    const fallbackVolLots =
-      useFallbackKlines && fallbackKlines!.volumes.length > 0
-        ? fallbackKlines!.volumes[fallbackKlines!.volumes.length - 1] || 0
-        : 0;
     const settledVolLots =
       prices.length > 0
         ? Math.round(Number(prices[prices.length - 1].Trading_Volume || 0) / 1000)
@@ -3430,17 +3526,8 @@ app.get('/api/stocks/:symbol', async (req: Request, res: Response) => {
         : `⚠️ 高當沖/隔日沖籌碼凌亂（${shortTermBrokersSelling.join('、')}淨賣超${dayTradingRatio !== null ? `・當沖率 ${dayTradingRatio.toFixed(1)}%` : ''}）`
       : undefined;
 
-    // v4.8.0 統一全站建議防守價公式：Math.min(ma20 * 0.97, price * 0.95)，最多不超過現價下方 -8%，嚴格小於 curPrice
-    const stopCandidates: number[] = [];
-    if (ma20 > 0) stopCandidates.push(ma20 * 0.97);
-    if (curPrice > 0) stopCandidates.push(curPrice * 0.95);
-    let unifiedStopLoss = stopCandidates.length > 0 ? Math.min(...stopCandidates) : curPrice * 0.95;
-    if (curPrice > 0) {
-      const floor8Pct = curPrice * 0.92;
-      if (unifiedStopLoss < floor8Pct) unifiedStopLoss = floor8Pct;
-      if (unifiedStopLoss >= curPrice) unifiedStopLoss = curPrice * 0.95;
-    }
-    const unifiedStopLossPrice = Number(unifiedStopLoss.toFixed(1));
+    // v5.2.0 全站唯一初始硬停損純函式
+    const unifiedStopLossPrice = computeInitialStopLoss({ price: curPrice, ma20 });
     const officialDisposition = dispositionMap.get(symbol) || null;
 
     const safeUpdateTime = resolveSafeStockUpdateTime(misQuote?.time);
@@ -3466,6 +3553,7 @@ app.get('/api/stocks/:symbol', async (req: Request, res: Response) => {
       stopLossPrice: unifiedStopLossPrice,
       atr20,
       atrPct,
+      hasCorporateActionAdjusted,
       dayTradingRatio,
       isHighDayTrading,
       dayTradingWarning,

@@ -55,6 +55,31 @@ export interface MarketRegime {
   suggestionText: string;
 }
 
+export type FeedSettlementStatus = 'INTRADAY' | 'SETTLING' | 'SETTLED';
+
+export interface SectorBreadthItem {
+  industry: string;
+  up: number;
+  down: number;
+  flat: number;
+  avgChangePct: number;
+}
+
+export interface MarketBreadthSummary {
+  asOfDate: string;
+  settlementStatus: FeedSettlementStatus;
+  up: number;
+  down: number;
+  flat: number;
+  total: number;
+  untraded: number;
+  upRatio: number;
+  topSectors: SectorBreadthItem[];
+  bottomSectors: SectorBreadthItem[];
+  divergenceAlert: string | null;
+  source: string;
+}
+
 export interface MarketOverviewResponse {
   taiex: MarketIndexItem | null;
   tpex: MarketIndexItem | null;
@@ -70,6 +95,7 @@ export interface MarketOverviewResponse {
   };
   morningReport: MorningReport | null;
   marketRegime?: MarketRegime;
+  marketBreadth?: MarketBreadthSummary | null;
   timestamp: string;
 }
 
@@ -328,6 +354,7 @@ export interface PortfolioStockItem {
   strategyType?: 'momentum' | 'turnaround';
   // Dynamic computed fields based on current market price
   currentPrice?: number;
+  highestPriceSinceEntry?: number;
   change?: number;
   changePercent?: number;
   updateTime?: string;
@@ -483,6 +510,7 @@ export interface StockDetailResponse {
   stopLossPrice?: number;
   atr20?: number;
   atrPct?: number;
+  hasCorporateActionAdjusted?: boolean;
   prices?: any[];
   chips?: any[];
   brokerTrading?: BrokerTradingSummary | null;

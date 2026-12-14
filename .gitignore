@@ -6,3 +6,6 @@ coverage/
 *.log
 .env*
 !.env.example
+.backtest_cache/
+scripts/backtest_report.json
+

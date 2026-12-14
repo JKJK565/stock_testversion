@@ -433,6 +433,16 @@ export function StockDetailModal({
               {/* --------------------------------------------------------------------- */}
               {/* 1. 技術面與風控指標橫幅 (MA5, MA10, MA20, 乖離率, 停損防守, ATR%)       */}
               {/* --------------------------------------------------------------------- */}
+              {data.hasCorporateActionAdjusted && (
+                <div className="flex items-center justify-end -mb-1.5">
+                  <span
+                    className="inline-flex items-center gap-1.5 text-[11px] font-semibold px-2.5 py-0.5 rounded-lg bg-slate-800/90 border border-sky-500/40 text-sky-300"
+                    title="偵測到除權息或面額分割異常跳空，均線與 ATR% 已自動前復權還原"
+                  >
+                    已還原除權息／分割跳空
+                  </span>
+                </div>
+              )}
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
                 <div className="p-3.5 rounded-2xl bg-slate-950/80 border border-slate-800">
                   <span className="text-[11px] text-slate-500 block mb-0.5">5MA / 10MA / 20MA</span>

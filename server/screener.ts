@@ -9,6 +9,12 @@ import {
   getMarketRegime,
   type MarketRegime,
 } from './marketData';
+import { computeInitialStopLoss } from './exits';
+import {
+  sanitizeAndAdjustKlines,
+  type KlineSource,
+  type RawKlineBar,
+} from './klineGuard';
 
 // FinMind API Configuration: prioritized from environment variable
 const FINMIND_TOKEN = process.env.FINMIND_TOKEN || '';
@@ -102,12 +108,15 @@ export interface ScreenerDeps {
     code: string,
     todayTaipeiDate: string
   ) => Promise<{
+    dates?: string[];
     opens?: number[];
     closes: number[];
     highs?: number[];
     lows?: number[];
     volumes: number[];
     lastDataDate?: string;
+    source?: KlineSource;
+    hasCorporateActionAdjusted?: boolean;
   } | null>;
   fetchStockDayTradingRatio: (
     symbol: string,
@@ -420,6 +429,7 @@ export interface TurnaroundStockHistory {
   revenueYoY: number;
   latestRevMonth: number;
   sumEps: number | null;
+  sanitizedV52?: boolean;
 }
 
 // In-Memory Caches
@@ -923,11 +933,8 @@ export function calculateEntryTactic(params: {
     entryActionNote = `均線區間整理蓄勢中，建議於 20MA ($${ma20.toFixed(1)}) 附近支撐位階分批佈局。`;
   }
 
-  // v4.9.2 全站初始硬停損公式完全統一：Math.min(ma20 * 0.97, price * 0.95)，並加上 -8% 地板保護與嚴格小於現價
-  const rawStop = ma20 > 0 ? Math.min(ma20 * 0.97, price * 0.95) : price * 0.95;
-  const floor8Pct = price * 0.92;
-  const boundedStop = Math.max(rawStop, floor8Pct);
-  const stopLossPrice = Number((boundedStop >= price ? price * 0.95 : boundedStop).toFixed(1));
+  // v5.2.0 全站唯一初始硬停損純函式（computeInitialStopLoss）
+  const stopLossPrice = computeInitialStopLoss({ price, ma20 });
   let targetPrice: number;
 
   if (entryTactic === 'EARLY_REBOUND') {
@@ -1011,8 +1018,35 @@ export async function scanAllMarketTrustBuys(marketRegime?: MarketRegime): Promi
   for (const c of validCandidates) {
     try {
       const misQuote = realQuotes.get(c.code);
-      const klines = await getStockHistoricalKlines(c.code, todayTaipeiDate);
-      if (!klines || klines.closes.length < 20) continue;
+      const rawKlines = await getStockHistoricalKlines(c.code, todayTaipeiDate);
+      if (!rawKlines || rawKlines.closes.length < 20) continue;
+
+      // v5.2.0 計算 MA / ATR 前統一經 sanitizeAndAdjustKlines 防呆清洗
+      const klines =
+        rawKlines.dates && rawKlines.dates.length === rawKlines.closes.length
+          ? (() => {
+              const sanitized = sanitizeAndAdjustKlines(
+                rawKlines.dates.map((date, idx) => ({
+                  date,
+                  open: rawKlines.opens?.[idx],
+                  high: rawKlines.highs?.[idx],
+                  low: rawKlines.lows?.[idx],
+                  close: rawKlines.closes[idx],
+                  volume: rawKlines.volumes[idx],
+                })),
+                rawKlines.source || 'other'
+              );
+              return {
+                opens: sanitized.opens,
+                closes: sanitized.closes,
+                highs: sanitized.highs,
+                lows: sanitized.lows,
+                volumes: sanitized.volumes,
+                lastDataDate: sanitized.lastDataDate || rawKlines.lastDataDate,
+              };
+            })()
+          : rawKlines;
+      if (klines.closes.length < 20) continue;
 
       const histCloses = klines.closes;
       const histVolumes = klines.volumes;
@@ -1818,8 +1852,7 @@ export function classifyTurnaroundTier(params: {
   if (coreFundamentalsPass && curPrice >= ma20 && isMa20FlatOrRising5d) {
     // v4.2.0 乖離過熱防呆鐵律：凡 20MA 正乖離 > 10.0%，嚴禁標示為 RIGHT_BUY，強制降級為 WATCH_POOL
     if (bias20ma > 10.0) {
-      const cands = [ma20 * 0.97, curPrice * 0.92].filter((v) => v > 0 && v < curPrice);
-      const hardStop = cands.length > 0 ? Number(Math.max(...cands).toFixed(1)) : Number((curPrice * 0.92).toFixed(1));
+      const hardStop = computeInitialStopLoss({ price: curPrice, ma20 });
       return {
         turnaroundTier: 'WATCH_POOL',
         turnaroundTierLabel: '⚠️ 正乖離過大・嚴禁追高 (觀察池)',
@@ -1833,8 +1866,7 @@ export function classifyTurnaroundTier(params: {
     }
 
     // 第一級：🟢 右側正式買點
-    const cands = [ma20 * 0.97, curPrice * 0.92].filter((v) => v > 0 && v < curPrice);
-    const hardStop = cands.length > 0 ? Number(Math.max(...cands).toFixed(1)) : Number((curPrice * 0.92).toFixed(1));
+    const hardStop = computeInitialStopLoss({ price: curPrice, ma20 });
     return {
       turnaroundTier: 'RIGHT_BUY',
       turnaroundTierLabel: '🟢 右側正式買點',
@@ -1868,8 +1900,7 @@ export function classifyTurnaroundTier(params: {
 
   // 第三級：⏳ 基本面觀察池
   if (ma20 > 0 && curPrice >= ma20) {
-    const cands = [ma20 * 0.97, curPrice * 0.92].filter((v) => v > 0 && v < curPrice);
-    const hardStop = cands.length > 0 ? Number(Math.max(...cands).toFixed(1)) : Number((curPrice * 0.92).toFixed(1));
+    const hardStop = computeInitialStopLoss({ price: curPrice, ma20 });
     return {
       turnaroundTier: 'WATCH_POOL',
       turnaroundTierLabel: '⏳ 短線回檔測試中 (觀察池)',
@@ -2032,11 +2063,8 @@ export async function scanTurnaroundFallback(todayTaipeiDate: string, isIntraday
             const adjcloseArr = result?.indicators?.adjclose?.[0]?.adjclose;
             if (!quote || !quote.close) continue;
 
-            const opens: number[] = [];
-            const closes: number[] = [];
-            const highs: number[] = [];
-            const lows: number[] = [];
-            const volumes: number[] = [];
+            const timestamps: number[] = result?.timestamp || [];
+            const rawBars: RawKlineBar[] = [];
 
             for (let i = 0; i < quote.close.length; i++) {
               const c = quote.close[i];
@@ -2045,15 +2073,28 @@ export async function scanTurnaroundFallback(todayTaipeiDate: string, isIntraday
                   adjcloseArr && typeof adjcloseArr[i] === 'number' && !isNaN(adjcloseArr[i]) && adjcloseArr[i] > 0
                     ? adjcloseArr[i]
                     : null;
-                opens.push(typeof quote.open?.[i] === 'number' && quote.open[i] > 0 ? quote.open[i] : c);
-                closes.push(adj !== null ? adj : c);
-                highs.push(typeof quote.high?.[i] === 'number' ? quote.high[i] : c);
-                lows.push(typeof quote.low?.[i] === 'number' ? quote.low[i] : c);
-                volumes.push(
-                  typeof quote.volume?.[i] === 'number' ? Math.round(quote.volume[i] / 1000) : 0
-                );
+                const dateStr = timestamps[i]
+                  ? new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Taipei' }).format(
+                      new Date(timestamps[i] * 1000)
+                    )
+                  : `idx-${String(i).padStart(4, '0')}`;
+                rawBars.push({
+                  date: dateStr,
+                  open: typeof quote.open?.[i] === 'number' && quote.open[i] > 0 ? quote.open[i] : c,
+                  high: typeof quote.high?.[i] === 'number' ? quote.high[i] : c,
+                  low: typeof quote.low?.[i] === 'number' ? quote.low[i] : c,
+                  close: adj !== null ? adj : c,
+                  volume: typeof quote.volume?.[i] === 'number' ? Math.round(quote.volume[i] / 1000) : 0,
+                });
               }
             }
+
+            const sanitized1Y = sanitizeAndAdjustKlines(rawBars, 'yahoo');
+            const opens = sanitized1Y.opens;
+            const closes = sanitized1Y.closes;
+            const highs = sanitized1Y.highs;
+            const lows = sanitized1Y.lows;
+            const volumes = sanitized1Y.volumes;
 
             if (closes.length < 50) continue;
 
@@ -2535,7 +2576,7 @@ export async function scanTurnaroundStocks(): Promise<TurnaroundStockItem[]> {
   for (const item of qualifiedCandidates) {
     try {
       let cached = turnaroundHistCache.get(item.code);
-      if (!cached || cached.date !== todayTaipeiDate || cached.closes.length < 50) {
+      if (!cached || cached.date !== todayTaipeiDate || cached.closes.length < 50 || !cached.sanitizedV52) {
         try {
           const pUrl = `https://api.finmindtrade.com/api/v4/data?dataset=TaiwanStockPrice&data_id=${item.code}&start_date=${start365}&token=${FINMIND_TOKEN}`;
           const pRes = await fetchWithTimeout(pUrl, {}, 7000);
@@ -2543,40 +2584,51 @@ export async function scanTurnaroundStocks(): Promise<TurnaroundStockItem[]> {
           const rows = Array.isArray(pJson?.data) ? pJson.data : [];
 
           if (rows.length >= 50) {
-            const lastRow = rows[rows.length - 1];
-            const lastDataDate = lastRow?.date || '';
-            const closes = rows.map((r: any) => Number(r.close));
-            const highs = rows.map((r: any) => Number(r.max || r.close));
-            const lows = rows.map((r: any) => Number(r.min || r.close));
-            const volumes = rows.map((r: any) => Math.round(Number(r.Trading_Volume || r.volume || 0) / 1000));
+            const rawBars: RawKlineBar[] = rows.map((r: any) => ({
+              date: String(r?.date || ''),
+              open: Number(r?.open),
+              high: Number(r?.max),
+              low: Number(r?.min),
+              close: Number(r?.close),
+              volume: Math.round(Number(r?.Trading_Volume || r?.volume || 0) / 1000),
+            }));
+            const sanitized = sanitizeAndAdjustKlines(rawBars, 'finmind');
+            if (sanitized.closes.length >= 50) {
+              const lastDataDate = sanitized.lastDataDate;
+              const closes = sanitized.closes;
+              const highs = sanitized.highs;
+              const lows = sanitized.lows;
+              const volumes = sanitized.volumes;
 
-            let sumEps: number | null = null;
-            try {
-              const finStart = `${new Date().getFullYear() - 1}-01-01`;
-              const eUrl = `https://api.finmindtrade.com/api/v4/data?dataset=TaiwanStockFinancialStatements&data_id=${item.code}&start_date=${finStart}&token=${FINMIND_TOKEN}`;
-              const eRes = await fetchWithTimeout(eUrl, {}, 5000);
-              const eJson = await safeParseJsonResponse(eRes, `FinMind-EPS365-${item.code}`);
-              const epsRows = (eJson?.data || []).filter((r: any) => r.type === 'EPS');
-              if (epsRows.length > 0) {
-                sumEps = epsRows.slice(-4).reduce((acc: number, r: any) => acc + Number(r.value || 0), 0);
-              }
-            } catch {}
+              let sumEps: number | null = null;
+              try {
+                const finStart = `${new Date().getFullYear() - 1}-01-01`;
+                const eUrl = `https://api.finmindtrade.com/api/v4/data?dataset=TaiwanStockFinancialStatements&data_id=${item.code}&start_date=${finStart}&token=${FINMIND_TOKEN}`;
+                const eRes = await fetchWithTimeout(eUrl, {}, 5000);
+                const eJson = await safeParseJsonResponse(eRes, `FinMind-EPS365-${item.code}`);
+                const epsRows = (eJson?.data || []).filter((r: any) => r.type === 'EPS');
+                if (epsRows.length > 0) {
+                  sumEps = epsRows.slice(-4).reduce((acc: number, r: any) => acc + Number(r.value || 0), 0);
+                }
+              } catch {}
 
-            cached = {
-              code: item.code,
-              name: item.name,
-              date: todayTaipeiDate,
-              lastDataDate,
-              closes,
-              highs,
-              lows,
-              volumes,
-              revenueYoY: item.revenueYoY,
-              latestRevMonth: item.revenueMonth,
-              sumEps,
-            };
-            turnaroundHistCache.set(item.code, cached);
-            saveTurnaroundHistCache();
+              cached = {
+                code: item.code,
+                name: item.name,
+                date: todayTaipeiDate,
+                lastDataDate,
+                closes,
+                highs,
+                lows,
+                volumes,
+                revenueYoY: item.revenueYoY,
+                latestRevMonth: item.revenueMonth,
+                sumEps,
+                sanitizedV52: true,
+              };
+              turnaroundHistCache.set(item.code, cached);
+              saveTurnaroundHistCache();
+            }
           }
         } catch (err) {
           console.warn(`[Turnaround] FinMind K-line fetch error for ${item.code}:`, err);
