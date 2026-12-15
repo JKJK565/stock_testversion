@@ -4551,10 +4551,18 @@ async function startServer() {
 
   // Defer cron schedulers, stock dictionary refresh, and Supabase check until after listen is invoked
   setImmediate(() => {
-    try {
-      setupQuantCronSchedulers();
-    } catch (err) {
-      console.warn('[Cron] Scheduler registration warning:', err);
+    const shouldEnableCron =
+      process.env.ENABLE_CRON_SCHEDULER === 'true' ||
+      (process.env.RENDER === 'true' && process.env.ENABLE_CRON_SCHEDULER !== 'false');
+
+    if (shouldEnableCron) {
+      try {
+        setupQuantCronSchedulers();
+      } catch (err) {
+        console.warn('[Cron] Scheduler registration warning:', err);
+      }
+    } else {
+      console.log('[Cron] Skipped scheduler in non-production / preview environment');
     }
 
     initTaiwanStockInfo().catch((e) => console.error('[StockInfo] Init error:', e));

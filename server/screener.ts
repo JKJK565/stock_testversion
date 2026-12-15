@@ -444,19 +444,46 @@ export interface TurnaroundStockHistory {
   sanitizedV52?: boolean;
 }
 
-// In-Memory Caches
+// In-Memory Caches & True Singleflight In-Flight Locks (prevents cold-start duplicate scans / 512MB OOM)
 export let screenerCache: { data: ScreenerResponse; cachedAt: number; expireAt: number } | null = null;
 export const SCREENER_CACHE_TTL_MS = 30 * 60 * 1000; // 30 minutes cache for screener
 let isScreenerRunning = false;
+let screenerInFlight: Promise<ScreenerResponse> | null = null;
 export let lastScreenerRunTime = 0;
 
 export let turnaroundCache: { data: TurnaroundScreenerResponse; cachedAt: number; expireAt: number } | null = null;
 export const TURNAROUND_CACHE_TTL_MS = 30 * 60 * 1000; // 30 minutes cache
 let isTurnaroundRunning = false;
+let turnaroundInFlight: Promise<TurnaroundScreenerResponse> | null = null;
 export let lastTurnaroundRunTime = 0;
 
 let allMarketRevenueCache: { data: MarketRevenueSnapshot[]; expireAt: number } | null = null;
+let allMarketRevenueInFlight: Promise<MarketRevenueSnapshot[]> | null = null;
 const ALL_MARKET_REVENUE_TTL_MS = 30 * 60 * 1000; // 30 minutes
+
+let scanTrustBuysInFlight: Promise<ScanAllResult> | null = null;
+
+/**
+ * 分批並行執行器：限制同時飛行中的網路請求與 JSON 解析數量，壓低 512MB 容器記憶體峰值
+ * 批次間以 setImmediate 短暫讓出 event loop（協助 GC 與維持 /api/health 秒回）
+ */
+async function runInBatches<T, R>(
+  items: T[],
+  batchSize: number,
+  worker: (item: T) => Promise<R>
+): Promise<R[]> {
+  const safeBatch = Math.max(1, batchSize);
+  const results: R[] = [];
+  for (let i = 0; i < items.length; i += safeBatch) {
+    const batch = items.slice(i, i + safeBatch);
+    const batchResults = await Promise.all(batch.map(worker));
+    results.push(...batchResults);
+    if (i + safeBatch < items.length) {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    }
+  }
+  return results;
+}
 
 export const turnaroundHistCache: Map<string, TurnaroundStockHistory> = new Map();
 const TURNAROUND_HIST_CACHE_FILE = path.join(process.cwd(), '.cached_turnaround_hist.json');
@@ -1065,6 +1092,16 @@ export function calculateEntryTactic(params: {
 // =========================================================================
 
 export async function scanAllMarketTrustBuys(marketRegime?: MarketRegime): Promise<ScanAllResult> {
+  if (scanTrustBuysInFlight) {
+    return scanTrustBuysInFlight;
+  }
+  scanTrustBuysInFlight = executeScanAllMarketTrustBuys(marketRegime).finally(() => {
+    scanTrustBuysInFlight = null;
+  });
+  return scanTrustBuysInFlight;
+}
+
+async function executeScanAllMarketTrustBuys(marketRegime?: MarketRegime): Promise<ScanAllResult> {
   const {
     getTaipeiMarketStatus,
     getCachedOrFreshTrustBuys,
@@ -1647,12 +1684,21 @@ export async function scanAllMarketTrustBuys(marketRegime?: MarketRegime): Promi
  * 若失敗才降級呼叫 FinMind TaiwanStockMonthRevenue。
  */
 export async function fetchAllMarketLatestRevenue(): Promise<MarketRevenueSnapshot[]> {
-  const { fetchWithTimeout, safeParseJsonResponse, getStockName } = getDeps();
-
   const now = Date.now();
   if (allMarketRevenueCache && now < allMarketRevenueCache.expireAt && allMarketRevenueCache.data.length > 0) {
     return allMarketRevenueCache.data;
   }
+  if (allMarketRevenueInFlight) {
+    return allMarketRevenueInFlight;
+  }
+  allMarketRevenueInFlight = executeFetchAllMarketLatestRevenue(now).finally(() => {
+    allMarketRevenueInFlight = null;
+  });
+  return allMarketRevenueInFlight;
+}
+
+async function executeFetchAllMarketLatestRevenue(now: number): Promise<MarketRevenueSnapshot[]> {
+  const { fetchWithTimeout, safeParseJsonResponse, getStockName } = getDeps();
 
   // 1. 證交所 (TWSE) 官方 OpenAPI 直連 (含「去年同月增減(%)」，不耗 FinMind 額度)
   try {
@@ -1863,34 +1909,32 @@ export async function fetchStock5dInstMap(
     const d12 = new Date();
     d12.setDate(d12.getDate() - 12);
     const start12 = d12.toISOString().split('T')[0];
-    await Promise.all(
-      missing.map(async (code) => {
-        try {
-          const url = `https://api.finmindtrade.com/api/v4/data?dataset=TaiwanStockInstitutionalInvestorsBuySell&data_id=${code}&start_date=${start12}&token=${FINMIND_TOKEN}`;
-          const res = await fetchWithTimeout(url, {}, 3500);
-          if (res.ok) {
-            const json = await safeParseJsonResponse(res, `FinMind-Inst5d-${code}`);
-            const rows = Array.isArray(json?.data) ? json.data : [];
-            if (rows.length > 0) {
-              const dateSet = Array.from(new Set<string>(rows.map((r: any) => String(r.date || ''))))
-                .filter(Boolean)
-                .sort()
-                .slice(-5);
-              const keep = new Set(dateSet);
-              let f5 = 0;
-              let t5 = 0;
-              for (const r of rows) {
-                if (!keep.has(String(r.date || ''))) continue;
-                const netLots = Math.round((Number(r.buy || 0) - Number(r.sell || 0)) / 1000);
-                if (r.name === 'Investment_Trust') t5 += netLots;
-                else if (r.name === 'Foreign_Investor' || r.name === 'Foreign_Dealer_Self') f5 += netLots;
-              }
-              result.set(code, { foreignNet5d: f5, trustNet5d: t5 });
+    await runInBatches(missing, 6, async (code) => {
+      try {
+        const url = `https://api.finmindtrade.com/api/v4/data?dataset=TaiwanStockInstitutionalInvestorsBuySell&data_id=${code}&start_date=${start12}&token=${FINMIND_TOKEN}`;
+        const res = await fetchWithTimeout(url, {}, 3500);
+        if (res.ok) {
+          const json = await safeParseJsonResponse(res, `FinMind-Inst5d-${code}`);
+          const rows = Array.isArray(json?.data) ? json.data : [];
+          if (rows.length > 0) {
+            const dateSet = Array.from(new Set<string>(rows.map((r: any) => String(r.date || ''))))
+              .filter(Boolean)
+              .sort()
+              .slice(-5);
+            const keep = new Set(dateSet);
+            let f5 = 0;
+            let t5 = 0;
+            for (const r of rows) {
+              if (!keep.has(String(r.date || ''))) continue;
+              const netLots = Math.round((Number(r.buy || 0) - Number(r.sell || 0)) / 1000);
+              if (r.name === 'Investment_Trust') t5 += netLots;
+              else if (r.name === 'Foreign_Investor' || r.name === 'Foreign_Dealer_Self') f5 += netLots;
             }
+            result.set(code, { foreignNet5d: f5, trustNet5d: t5 });
           }
-        } catch {}
-      })
-    );
+        }
+      } catch {}
+    });
   }
 
   return result;
@@ -2169,15 +2213,15 @@ export async function scanTurnaroundFallback(todayTaipeiDate: string, isIntraday
     fetchDispositionStockMap,
   } = getDeps();
 
-  console.log('[Turnaround Scanner] 啟動海外機房備援快篩 (Yahoo 1Y K線並行過濾 + FinMind 個股真實營收/財報)...');
+  console.log('[Turnaround Scanner] 啟動海外機房備援快篩 (Yahoo 1Y K線分批限流過濾 [batch=6] + FinMind 個股真實營收/財報)...');
   const [taiexChangePercent, taiex1YCloses, dispositionMap] = await Promise.all([
     getTaiexChangePercent(),
     getTaiex1YHistoricalCloses(),
     fetchDispositionStockMap().catch(() => new Map<string, { symbol: string; period: string; reason: string }>()),
   ]);
 
-  const parsedCandidates = await Promise.all(
-    TURNAROUND_FALLBACK_CANDIDATE_CODES.filter((code) => !dispositionMap.has(code)).map(async (code) => {
+  const fallbackCodesToScan = TURNAROUND_FALLBACK_CANDIDATE_CODES.filter((code) => !dispositionMap.has(code));
+  const parsedCandidates = await runInBatches(fallbackCodesToScan, 6, async (code) => {
       const exts = ['.TW', '.TWO'];
       for (const ext of exts) {
         try {
@@ -2278,7 +2322,7 @@ export async function scanTurnaroundFallback(todayTaipeiDate: string, isIntraday
         } catch {}
       }
       return null;
-    })
+    }
   );
 
   const validStocks = parsedCandidates.filter(Boolean) as Array<NonNullable<(typeof parsedCandidates)[0]>>;
@@ -2301,8 +2345,7 @@ export async function scanTurnaroundFallback(todayTaipeiDate: string, isIntraday
   d24m.setMonth(d24m.getMonth() - 24);
   const start24m = d24m.toISOString().split('T')[0];
 
-  const rawResults = await Promise.all(
-    targetCandidates.map(async (item) => {
+  const rawResults = await runInBatches(targetCandidates, 6, async (item) => {
       let revenueYoY = 0;
       let cumulativeRevenueYoY: number | null = null;
       let latestRevMonth = 9;
@@ -2590,7 +2633,7 @@ export async function scanTurnaroundFallback(todayTaipeiDate: string, isIntraday
         isKdGoldenCrossLow: kd9.isKdGoldenCrossLow,
         marketStructure,
       };
-    })
+    }
   );
 
   const results = rawResults.filter((s): s is NonNullable<typeof s> => s !== null) as TurnaroundStockItem[];
@@ -3141,52 +3184,54 @@ export async function getScreenerData(force = false): Promise<ScreenerResponse> 
     };
   }
 
-  if (isScreenerRunning && screenerCache) {
-    const remainingSec = Math.max(0, Math.round((screenerCache.expireAt - now) / 1000));
-    return {
-      ...screenerCache.data,
-      cacheExpiresInSeconds: remainingSec,
-    };
+  // True Singleflight Lock：無論 cache 是否為 null，只要已有掃描進行中就直接共用同一 Promise
+  if (screenerInFlight) {
+    return screenerInFlight;
   }
 
   isScreenerRunning = true;
   lastScreenerRunTime = now;
 
-  try {
-    const rtIndices = await fetchRealtimeTWSEIndices().catch(() => ({ taiex: null, tpex: null, isPreOpen: false }));
-    const liveTaiex = rtIndices.taiex ?? marketCache?.data?.taiex ?? null;
-    const marketRegime = await getMarketRegime(liveTaiex).catch(() => undefined);
-    const scanResult = await scanAllMarketTrustBuys(marketRegime);
+  screenerInFlight = (async () => {
+    try {
+      const rtIndices = await fetchRealtimeTWSEIndices().catch(() => ({ taiex: null, tpex: null, isPreOpen: false }));
+      const liveTaiex = rtIndices.taiex ?? marketCache?.data?.taiex ?? null;
+      const marketRegime = await getMarketRegime(liveTaiex).catch(() => undefined);
+      const scanResult = await scanAllMarketTrustBuys(marketRegime);
 
-    const responseData: ScreenerResponse = {
-      cachedAt: new Date().toISOString(),
-      cacheExpiresInSeconds: Math.round(cacheTTL / 1000),
-      totalScanned: scanResult.allStocks.length,
-      totalMatched: scanResult.matchedList.length,
-      screenerList: scanResult.matchedList,
-      allStocks: scanResult.allStocks,
-      hotSectors: scanResult.hotSectors,
-      hotSectorsSource: scanResult.hotSectorsSource,
-      mode: scanResult.mode,
-      modeLabel: scanResult.modeLabel,
-      isMarketOpen: scanResult.isMarketOpen,
-      marketStatusText: scanResult.marketStatusText,
-      marketRegime,
-      isBearMarketBrake: scanResult.isBearMarketBrake,
-      bearBrakeMessage: scanResult.bearBrakeMessage,
-      lastUpdated: new Date().toLocaleTimeString('zh-TW', { timeZone: 'Asia/Taipei' }),
-    };
+      const responseData: ScreenerResponse = {
+        cachedAt: new Date().toISOString(),
+        cacheExpiresInSeconds: Math.round(cacheTTL / 1000),
+        totalScanned: scanResult.allStocks.length,
+        totalMatched: scanResult.matchedList.length,
+        screenerList: scanResult.matchedList,
+        allStocks: scanResult.allStocks,
+        hotSectors: scanResult.hotSectors,
+        hotSectorsSource: scanResult.hotSectorsSource,
+        mode: scanResult.mode,
+        modeLabel: scanResult.modeLabel,
+        isMarketOpen: scanResult.isMarketOpen,
+        marketStatusText: scanResult.marketStatusText,
+        marketRegime,
+        isBearMarketBrake: scanResult.isBearMarketBrake,
+        bearBrakeMessage: scanResult.bearBrakeMessage,
+        lastUpdated: new Date().toLocaleTimeString('zh-TW', { timeZone: 'Asia/Taipei' }),
+      };
 
-    screenerCache = {
-      data: responseData,
-      cachedAt: now,
-      expireAt: now + cacheTTL,
-    };
+      screenerCache = {
+        data: responseData,
+        cachedAt: now,
+        expireAt: now + cacheTTL,
+      };
 
-    return responseData;
-  } finally {
-    isScreenerRunning = false;
-  }
+      return responseData;
+    } finally {
+      isScreenerRunning = false;
+      screenerInFlight = null;
+    }
+  })();
+
+  return screenerInFlight;
 }
 
 export async function getTurnaroundData(force = false): Promise<TurnaroundScreenerResponse> {
@@ -3204,79 +3249,81 @@ export async function getTurnaroundData(force = false): Promise<TurnaroundScreen
     };
   }
 
-  if (isTurnaroundRunning && turnaroundCache) {
-    const remainingSec = Math.max(0, Math.round((turnaroundCache.expireAt - now) / 1000));
-    return {
-      ...turnaroundCache.data,
-      cacheExpiresInSeconds: remainingSec,
-    };
+  // True Singleflight Lock：冷啟動 turnaroundCache === null 時也絕不開啟第二條並行掃描
+  if (turnaroundInFlight) {
+    return turnaroundInFlight;
   }
 
   isTurnaroundRunning = true;
   lastTurnaroundRunTime = now;
 
-  try {
-    const [rawStocks, rtIndices] = await Promise.all([
-      scanTurnaroundStocks(),
-      fetchRealtimeTWSEIndices().catch(() => ({ taiex: null, tpex: null, isPreOpen: false })),
-    ]);
-    const liveTaiex = rtIndices.taiex ?? marketCache?.data?.taiex ?? null;
-    const marketRegime = await getMarketRegime(liveTaiex).catch(() => undefined);
-    const allStocks = rawStocks.filter((s) => {
-      if (!passesLiquidityFilter(s.price, s.volumeAvg5d ?? 0)) return false;
-      const score = s.buyRatingScore ?? 0;
-      const chip = s.buyRatingBreakdown?.chip ?? 0;
-      if (s.turnaroundTier === 'RIGHT_BUY' || s.turnaroundTier === 'LEFT_PROBE') {
-        return score >= 50;
-      }
-      if (s.turnaroundTier === 'WATCH_POOL') {
-        return score >= 40 && chip >= 20;
-      }
-      return false;
-    });
-    // v3.7.0：若大盤尚未出量止跌，不硬選推薦低基期買點標的（主清單歸零，下方觀察池仍保留追蹤）
-    const matchedList = marketRegime?.isMarketNotStabilized
-      ? []
-      : allStocks.filter(
-          (s) =>
-            (s.turnaroundTier === 'RIGHT_BUY' || s.turnaroundTier === 'LEFT_PROBE') &&
-            (s.buyRatingScore ?? 0) >= 50
-        );
+  turnaroundInFlight = (async () => {
+    try {
+      const [rawStocks, rtIndices] = await Promise.all([
+        scanTurnaroundStocks(),
+        fetchRealtimeTWSEIndices().catch(() => ({ taiex: null, tpex: null, isPreOpen: false })),
+      ]);
+      const liveTaiex = rtIndices.taiex ?? marketCache?.data?.taiex ?? null;
+      const marketRegime = await getMarketRegime(liveTaiex).catch(() => undefined);
+      const allStocks = rawStocks.filter((s) => {
+        if (!passesLiquidityFilter(s.price, s.volumeAvg5d ?? 0)) return false;
+        const score = s.buyRatingScore ?? 0;
+        const chip = s.buyRatingBreakdown?.chip ?? 0;
+        if (s.turnaroundTier === 'RIGHT_BUY' || s.turnaroundTier === 'LEFT_PROBE') {
+          return score >= 50;
+        }
+        if (s.turnaroundTier === 'WATCH_POOL') {
+          return score >= 40 && chip >= 20;
+        }
+        return false;
+      });
+      // v3.7.0：若大盤尚未出量止跌，不硬選推薦低基期買點標的（主清單歸零，下方觀察池仍保留追蹤）
+      const matchedList = marketRegime?.isMarketNotStabilized
+        ? []
+        : allStocks.filter(
+            (s) =>
+              (s.turnaroundTier === 'RIGHT_BUY' || s.turnaroundTier === 'LEFT_PROBE') &&
+              (s.buyRatingScore ?? 0) >= 50
+          );
 
-    const mode: ScreenerMode = status.isIntradayTrading ? 'intraday' : 'after_hours';
-    const modeLabel = status.isIntradayTrading
-      ? '🟢 盤中即時雷達監控中（臺灣證交所官方直連撮合）'
-      : '🔵 盤後官方籌碼正式結算完成';
-    const marketStatusText = status.isIntradayTrading
-      ? `盤中直連撮合 (09:00~13:30)・開盤經過 ${status.elapsed} 分鐘・臺灣證交所 MIS 即時報價`
-      : `盤後官方結算完成 (15:30 後)・低基期價值轉型分級買點量化定調`;
+      const mode: ScreenerMode = status.isIntradayTrading ? 'intraday' : 'after_hours';
+      const modeLabel = status.isIntradayTrading
+        ? '🟢 盤中即時雷達監控中（臺灣證交所官方直連撮合）'
+        : '🔵 盤後官方籌碼正式結算完成';
+      const marketStatusText = status.isIntradayTrading
+        ? `盤中直連撮合 (09:00~13:30)・開盤經過 ${status.elapsed} 分鐘・臺灣證交所 MIS 即時報價`
+        : `盤後官方結算完成 (15:30 後)・低基期價值轉型分級買點量化定調`;
 
-    const responseData: TurnaroundScreenerResponse = {
-      cachedAt: new Date().toISOString(),
-      cacheExpiresInSeconds: Math.round(cacheTTL / 1000),
-      totalScanned: allStocks.length,
-      totalMatched: matchedList.length,
-      screenerList: matchedList,
-      allStocks,
-      lastUpdated: new Date().toLocaleTimeString('zh-TW', { timeZone: 'Asia/Taipei' }),
-      isRealtime: status.isIntradayTrading,
-      mode,
-      modeLabel,
-      isMarketOpen: status.isIntradayTrading,
-      marketStatusText,
-      marketRegime,
-    };
-
-    if (allStocks.length > 0) {
-      turnaroundCache = {
-        data: responseData,
-        cachedAt: now,
-        expireAt: now + cacheTTL,
+      const responseData: TurnaroundScreenerResponse = {
+        cachedAt: new Date().toISOString(),
+        cacheExpiresInSeconds: Math.round(cacheTTL / 1000),
+        totalScanned: allStocks.length,
+        totalMatched: matchedList.length,
+        screenerList: matchedList,
+        allStocks,
+        lastUpdated: new Date().toLocaleTimeString('zh-TW', { timeZone: 'Asia/Taipei' }),
+        isRealtime: status.isIntradayTrading,
+        mode,
+        modeLabel,
+        isMarketOpen: status.isIntradayTrading,
+        marketStatusText,
+        marketRegime,
       };
-    }
 
-    return responseData;
-  } finally {
-    isTurnaroundRunning = false;
-  }
+      if (allStocks.length > 0) {
+        turnaroundCache = {
+          data: responseData,
+          cachedAt: now,
+          expireAt: now + cacheTTL,
+        };
+      }
+
+      return responseData;
+    } finally {
+      isTurnaroundRunning = false;
+      turnaroundInFlight = null;
+    }
+  })();
+
+  return turnaroundInFlight;
 }
