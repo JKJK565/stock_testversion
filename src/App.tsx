@@ -15,6 +15,7 @@ import {
   BuyRatingBreakdown,
   StrategyAuditResponse,
   WatchRadarItem,
+  MarketStructureResult,
 } from './types/stock';
 import {
   fetchMarketOverview,
@@ -74,6 +75,49 @@ import {
 
 const formatPriceCompact = (v?: number) =>
   v !== undefined && !isNaN(v) ? Number(v.toFixed(2)).toString() : '—';
+
+const renderMarketStructureTags = (ms?: MarketStructureResult | null) => {
+  if (!ms) return null;
+  const stateCls =
+    ms.state === 'UPTREND'
+      ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+      : ms.state === 'REVERSAL'
+      ? 'bg-amber-500/15 border-amber-500/40 text-amber-300'
+      : ms.state === 'BREAKDOWN' || ms.state === 'DOWNTREND'
+      ? 'bg-rose-500/20 border-rose-500/50 text-rose-300'
+      : 'bg-slate-800 border-slate-700 text-slate-300';
+  const weeklyCls =
+    ms.weeklyStatus === 'BROKEN_OUT'
+      ? 'bg-rose-500/15 border-rose-500/40 text-rose-300'
+      : ms.weeklyStatus === 'NEAR_HIGH'
+      ? 'bg-cyan-500/15 border-cyan-500/40 text-cyan-300'
+      : 'bg-slate-800/80 border-rose-500/30 text-rose-300/90';
+  const tooltip = [
+    ms.stateLabel,
+    ms.structureSupport !== null ? `結構防守 L2: $${ms.structureSupport}` : null,
+    ms.prevWeekHigh !== null && ms.distToPrevWeekHighPct !== null
+      ? `上週高點: $${ms.prevWeekHigh} (距 ${ms.distToPrevWeekHighPct >= 0 ? '+' : ''}${ms.distToPrevWeekHighPct}%)`
+      : null,
+  ]
+    .filter(Boolean)
+    .join('｜');
+
+  return (
+    <div className="flex flex-wrap items-center gap-1.5" title={tooltip}>
+      <span className={`px-2 py-0.5 rounded-lg border text-[10px] font-bold ${stateCls}`}>
+        {ms.shortTag}
+      </span>
+      {ms.weeklyShortTag && (
+        <span className={`px-2 py-0.5 rounded-lg border text-[10px] font-bold ${weeklyCls}`}>
+          {ms.weeklyShortTag}
+          {ms.distToPrevWeekHighPct !== null
+            ? ` (${ms.distToPrevWeekHighPct >= 0 ? '+' : ''}${ms.distToPrevWeekHighPct}%)`
+            : ''}
+        </span>
+      )}
+    </div>
+  );
+};
 
 interface PendingPortfolioDraft {
   symbol: string;
@@ -616,7 +660,7 @@ export default function App() {
   // 備份匯出 (JSON 下載)
   const handleExportBackup = useCallback(() => {
     const backupData = {
-      version: '5.4.0',
+      version: '5.5.0',
       exportedAt: new Date().toISOString(),
       initialCapital,
       portfolio,
@@ -1771,6 +1815,7 @@ export default function App() {
   const enrichedPortfolio = useMemo(() => {
     const stockPriceMap = new Map<string, number>();
     const stockMaMap = new Map<string, { ma5: number; ma10: number; ma20: number; trustDays: number }>();
+    const stockStructureMap = new Map<string, MarketStructureResult>();
 
     if (screenerData?.allStocks) {
       for (const s of screenerData.allStocks) {
@@ -1781,11 +1826,17 @@ export default function App() {
           ma20: s.ma20,
           trustDays: s.consecutiveTrustDays,
         });
+        if (s.marketStructure) {
+          stockStructureMap.set(s.symbol, s.marketStructure);
+        }
       }
     }
     if (turnaroundData?.allStocks) {
       for (const s of turnaroundData.allStocks) {
         stockPriceMap.set(s.symbol, s.price);
+        if (s.marketStructure && !stockStructureMap.has(s.symbol)) {
+          stockStructureMap.set(s.symbol, s.marketStructure);
+        }
       }
     }
 
@@ -1962,6 +2013,7 @@ export default function App() {
         revenueYoY: diag?.revenueYoY,
         negativeNewsHits: diag?.negativeNewsHits,
         officialDisposition: liveQuote?.officialDisposition ?? null,
+        marketStructure: stockStructureMap.get(item.symbol) ?? item.marketStructure ?? null,
         healthAlerts,
       };
     });
@@ -2061,6 +2113,7 @@ export default function App() {
           {/* Block 2: Buy Rating Badge Full Row */}
           <div className="mt-3 w-full space-y-1.5">
             {renderBuyRatingBadge(stock.buyRatingScore, stock.buyRatingStars, stock.buyRatingBreakdown)}
+            {renderMarketStructureTags(stock.marketStructure)}
             {stock.isHighDayTrading && (
               <div className="flex items-center gap-2">
                 <span className="px-2.5 py-1 rounded-xl bg-gradient-to-r from-orange-500/25 to-rose-500/20 border border-orange-500/60 text-orange-300 text-xs font-black flex items-center gap-1.5 shadow-sm">
@@ -3740,6 +3793,7 @@ export default function App() {
                             {/* Block 2: Buy Rating Badge Full Row */}
                             <div className="mt-3 w-full space-y-1.5">
                               {renderBuyRatingBadge(stock.buyRatingScore, stock.buyRatingStars, stock.buyRatingBreakdown)}
+                              {renderMarketStructureTags(stock.marketStructure)}
                               {stock.isHighDayTrading && (
                                 <div className="flex items-center gap-2">
                                   <span className="px-2.5 py-1 rounded-xl bg-gradient-to-r from-orange-500/25 to-rose-500/20 border border-orange-500/60 text-orange-300 text-xs font-black flex items-center gap-1.5 shadow-sm">
@@ -4492,6 +4546,11 @@ export default function App() {
                                   <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-500/20 border border-amber-500/50 text-amber-300">
                                     ⚡ 出量起漲訊號
                                   </span>
+                                )}
+                                {renderMarketStructureTags(
+                                  fromMomentum?.marketStructure ??
+                                    fromTurnaround?.marketStructure ??
+                                    item.marketStructure
                                 )}
                               </div>
                               {item.note && (

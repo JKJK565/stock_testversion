@@ -180,6 +180,37 @@ export interface ScreenerStockItem {
   kdK?: number;
   kdD?: number;
   isKdGoldenCrossLow?: boolean;
+  // v5.5.0 客觀量化市場結構與週線距上週高點距離
+  marketStructure?: MarketStructureResult | null;
+}
+
+export type MarketStructureState =
+  | 'UPTREND'
+  | 'REVERSAL'
+  | 'CONSOLIDATION'
+  | 'BREAKDOWN'
+  | 'DOWNTREND';
+
+export type WeeklyStatus = 'BROKEN_OUT' | 'NEAR_HIGH' | 'MID_RANGE' | 'FAR_BELOW';
+
+export interface MarketStructureResult {
+  state: MarketStructureState;
+  stateLabel: string;
+  shortTag: string;
+  structureSupport: number | null;
+  lastSwingHigh: number | null;
+  prevSwingLow: number | null;
+  prevSwingHigh: number | null;
+  swingHighCount: number;
+  swingLowCount: number;
+  latestClose: number;
+  prevWeekHigh: number | null;
+  prevWeekLow: number | null;
+  prevWeekKey: string | null;
+  distToPrevWeekHighPct: number | null;
+  weeklyStatus: WeeklyStatus | null;
+  weeklyLabel: string;
+  weeklyShortTag: string | null;
 }
 
 export interface HotSectorItem {
@@ -300,6 +331,8 @@ export interface TurnaroundStockItem {
   kdK?: number;
   kdD?: number;
   isKdGoldenCrossLow?: boolean;
+  // v5.5.0 客觀量化市場結構與週線距上週高點距離
+  marketStructure?: MarketStructureResult | null;
 }
 
 export interface TurnaroundScreenerResponse {
@@ -386,6 +419,7 @@ export interface PortfolioStockItem {
   revenueYoY?: number | null;
   negativeNewsHits?: string[];
   officialDisposition?: OfficialDispositionInfo | null;
+  marketStructure?: MarketStructureResult | null;
 }
 
 export interface WatchRadarItem {
@@ -398,6 +432,7 @@ export interface WatchRadarItem {
   note?: string;
   targetPrice?: number;
   volumeAvg5d?: number;
+  marketStructure?: MarketStructureResult | null;
 }
 
 export interface WatchlistAlertDetail {
@@ -511,6 +546,7 @@ export interface StockDetailResponse {
   atr20?: number;
   atrPct?: number;
   hasCorporateActionAdjusted?: boolean;
+  marketStructure?: MarketStructureResult | null;
   prices?: any[];
   chips?: any[];
   brokerTrading?: BrokerTradingSummary | null;

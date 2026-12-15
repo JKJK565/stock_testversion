@@ -933,6 +933,47 @@ export function WatchlistView({
                               📈 移動停利 {exitEval.effectiveStopPrice}
                             </span>
                           )}
+                          {item.marketStructure && (
+                            <>
+                              <span
+                                className={`text-[10px] px-2 py-0.5 rounded-full border font-bold ${
+                                  item.marketStructure.state === 'UPTREND'
+                                    ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+                                    : item.marketStructure.state === 'REVERSAL'
+                                    ? 'bg-amber-500/15 border-amber-500/40 text-amber-300'
+                                    : item.marketStructure.state === 'BREAKDOWN' ||
+                                      item.marketStructure.state === 'DOWNTREND'
+                                    ? 'bg-rose-500/20 border-rose-500/50 text-rose-300'
+                                    : 'bg-slate-800 border-slate-700 text-slate-300'
+                                }`}
+                                title={
+                                  item.marketStructure.structureSupport !== null
+                                    ? `${item.marketStructure.stateLabel}｜結構防守價 L2: $${item.marketStructure.structureSupport}`
+                                    : item.marketStructure.stateLabel
+                                }
+                              >
+                                {item.marketStructure.shortTag}
+                              </span>
+                              {item.marketStructure.weeklyShortTag && (
+                                <span
+                                  className={`text-[10px] px-2 py-0.5 rounded-full border font-bold ${
+                                    item.marketStructure.weeklyStatus === 'BROKEN_OUT'
+                                      ? 'bg-rose-500/15 border-rose-500/40 text-rose-300'
+                                      : item.marketStructure.weeklyStatus === 'NEAR_HIGH'
+                                      ? 'bg-cyan-500/15 border-cyan-500/40 text-cyan-300'
+                                      : 'bg-slate-800/80 border-rose-500/30 text-rose-300/90'
+                                  }`}
+                                  title={
+                                    item.marketStructure.prevWeekHigh !== null
+                                      ? `上週高點 $${item.marketStructure.prevWeekHigh} (距 ${item.marketStructure.distToPrevWeekHighPct}%)`
+                                      : item.marketStructure.weeklyLabel
+                                  }
+                                >
+                                  {item.marketStructure.weeklyShortTag}
+                                </span>
+                              )}
+                            </>
+                          )}
                           {item.officialDisposition && (
                             <span
                               className="text-[10px] px-2 py-0.5 rounded-full border font-bold bg-rose-600/25 border-rose-500/60 text-rose-300"

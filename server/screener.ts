@@ -14,7 +14,13 @@ import {
   sanitizeAndAdjustKlines,
   type KlineSource,
   type RawKlineBar,
+  type SanitizedKlineBar,
 } from './klineGuard';
+import {
+  analyzeMarketStructure,
+  type MarketStructureResult,
+  type StructureKlineBar,
+} from './marketStructure';
 
 // FinMind API Configuration: prioritized from environment variable
 const FINMIND_TOKEN = process.env.FINMIND_TOKEN || '';
@@ -243,6 +249,8 @@ export interface ScreenerStockItem {
   kdK?: number;
   kdD?: number;
   isKdGoldenCrossLow?: boolean;
+  // v5.5.0 客觀量化市場結構 (HH/HL、結構破壞) 與週線距上週高點距離
+  marketStructure?: MarketStructureResult;
 }
 
 export interface HotSectorItem {
@@ -368,6 +376,8 @@ export interface TurnaroundStockItem {
   kdK?: number;
   kdD?: number;
   isKdGoldenCrossLow?: boolean;
+  // v5.5.0 客觀量化市場結構 (HH/HL、結構破壞) 與週線距上週高點距離
+  marketStructure?: MarketStructureResult;
 }
 
 export interface TurnaroundScreenerResponse {
@@ -422,6 +432,8 @@ export interface TurnaroundStockHistory {
   name?: string;
   date: string;
   lastDataDate?: string;
+  dates?: string[];
+  opens?: number[];
   closes: number[];
   highs: number[];
   lows: number[];
@@ -843,6 +855,96 @@ export function calculateBuyRatingScore(params: {
 }
 
 /**
+ * v5.5.0 依客觀市場結構 (HH/HL、結構破壞) 與週線距上週高點位置調整評分（總分維持 clamp 在 0~100）
+ */
+function applyMarketStructureScoreAdjustment(
+  buyRating: BuyRatingResult,
+  ms: MarketStructureResult,
+  changePercent: number
+): BuyRatingResult {
+  const isBearishStructure = ms.state === 'DOWNTREND' || ms.state === 'BREAKDOWN';
+  let delta = 0;
+
+  if (ms.state === 'UPTREND' || ms.state === 'REVERSAL') {
+    delta += 8;
+  }
+
+  // 當日未漲停鎖死 (< 9.5%) 時，守上週高點或突破上週高點加 +6 分；離上週高點過遠 (<-8%) 扣 -8 分
+  const isLimitUpLocked = changePercent >= 9.5;
+  if (!isLimitUpLocked && (ms.weeklyStatus === 'BROKEN_OUT' || ms.weeklyStatus === 'NEAR_HIGH')) {
+    delta += 6;
+  } else if (ms.weeklyStatus === 'FAR_BELOW') {
+    delta -= 8;
+  }
+
+  if (isBearishStructure) {
+    const penalized = Math.min(35, Math.max(0, buyRating.score - 25 + Math.min(0, delta)));
+    return {
+      ...buyRating,
+      score: penalized,
+      level: 'HOLD_WATCH',
+      label: ms.state === 'BREAKDOWN' ? '🔴 結構破壞・嚴禁接刀' : '🔴 空頭結構・嚴禁接刀',
+      stars: '☆',
+    };
+  }
+
+  const adjustedScore = Math.min(100, Math.max(0, buyRating.score + delta));
+  let level = buyRating.level;
+  let label = buyRating.label;
+  let stars = buyRating.stars;
+
+  if (buyRating.level !== 'HOLD_WATCH' || adjustedScore >= 70) {
+    if (adjustedScore >= 90) {
+      level = 'STRONG_BUY';
+      label = '🏆 強烈建議買入 (Strong Buy)';
+      stars = '⭐⭐⭐';
+    } else if (adjustedScore >= 80) {
+      level = 'BUY';
+      label = '🟢 建議買入 (Buy)';
+      stars = '⭐⭐';
+    } else if (adjustedScore >= 70) {
+      level = 'ACCUMULATE';
+      label = '🟡 審慎買入 (Accumulate)';
+      stars = '⭐';
+    }
+  }
+
+  return {
+    ...buyRating,
+    score: adjustedScore,
+    level,
+    label,
+    stars,
+  };
+}
+
+function buildStructureBarsWithLiveQuote(
+  bars: StructureKlineBar[],
+  todayDate: string,
+  curClose: number,
+  dayOpen?: number,
+  dayHigh?: number,
+  dayLow?: number
+): StructureKlineBar[] {
+  if (bars.length === 0) return [];
+  const copy = bars.map((b) => ({ ...b }));
+  if (curClose > 0 && todayDate) {
+    const last = copy[copy.length - 1];
+    const open = dayOpen && dayOpen > 0 ? dayOpen : curClose;
+    const high = Math.max(dayHigh && dayHigh > 0 ? dayHigh : curClose, open, curClose);
+    const low = Math.min(dayLow && dayLow > 0 ? dayLow : curClose, open, curClose);
+    if (last.date === todayDate) {
+      last.close = curClose;
+      last.high = Math.max(last.high, high);
+      last.low = Math.min(last.low, low);
+    } else if (last.date < todayDate) {
+      copy.push({ date: todayDate, open, high, low, close: curClose });
+    }
+  }
+  return copy;
+}
+
+/**
  * 徹底重構即時進場點演算法：依據技術結構與均線扣抵計算出「真正安全的進場點與戰術類型」
  * 嚴防均線反壓誤判為低接支撐、嚴禁停損價大於或等於現價
  */
@@ -1022,6 +1124,7 @@ export async function scanAllMarketTrustBuys(marketRegime?: MarketRegime): Promi
       if (!rawKlines || rawKlines.closes.length < 20) continue;
 
       // v5.2.0 計算 MA / ATR 前統一經 sanitizeAndAdjustKlines 防呆清洗
+      let sanitizedBars: SanitizedKlineBar[] = [];
       const klines =
         rawKlines.dates && rawKlines.dates.length === rawKlines.closes.length
           ? (() => {
@@ -1036,6 +1139,7 @@ export async function scanAllMarketTrustBuys(marketRegime?: MarketRegime): Promi
                 })),
                 rawKlines.source || 'other'
               );
+              sanitizedBars = sanitized.bars;
               return {
                 opens: sanitized.opens,
                 closes: sanitized.closes,
@@ -1084,6 +1188,23 @@ export async function scanAllMarketTrustBuys(marketRegime?: MarketRegime): Promi
       // 【核心過濾 4：客觀量化波動度濾網】：計算過去 20 日之「平均真實波動度百分比 (ATR%)」
       const { atr20, atrPct } = calculateATR20Pct(histCloses, klines.highs, klines.lows, curClose);
       if (atrPct < 2.5) continue;
+
+      // v5.5.0 客觀量化市場結構 (HH/HL、結構破壞) 與週線距上週高點距離（重用已清洗日 K，零額外 API 額度）
+      const structureBars = buildStructureBarsWithLiveQuote(
+        sanitizedBars,
+        todayTaipeiDate,
+        curClose,
+        dayOpen > 0 ? dayOpen : openPrice,
+        dayHigh > 0 ? dayHigh : curClose,
+        misQuote?.low && misQuote.low > 0 ? misQuote.low : curClose
+      );
+      const marketStructure = analyzeMarketStructure(structureBars, atr20);
+      const isBearishStructureBlocked =
+        marketStructure.state === 'DOWNTREND' || marketStructure.state === 'BREAKDOWN';
+      // 空頭接刀硬性攔截：結構破壞或空頭結構直接排除出多頭突破／強勢進場推薦清單
+      if (isBearishStructureBlocked) {
+        continue;
+      }
 
       // 產業主題與白名單判定
       const { industryTheme, isPriorityWhiteList } = getStockIndustryTheme(c.code, c.name);
@@ -1278,6 +1399,9 @@ export async function scanAllMarketTrustBuys(marketRegime?: MarketRegime): Promi
         isKdGoldenCrossLow: kd9.isKdGoldenCrossLow,
       });
 
+      // v5.5.0 市場結構 (+8) 與週線距上週高點 (+6 / -8) 加減分（維持 0~100）
+      const finalBuyRating = applyMarketStructureScoreAdjustment(buyRating, marketStructure, changePercent);
+
       const riskRewardRatio = 2.0;
 
       const item: ScreenerStockItem = {
@@ -1332,11 +1456,11 @@ export async function scanAllMarketTrustBuys(marketRegime?: MarketRegime): Promi
         foreignNet5d: c.foreignNet5d,
         instNet5d: c.instNet5d,
         consecutiveForeignDays: c.consecutiveForeignDays,
-        buyRatingScore: buyRating.score,
-        buyRatingLevel: buyRating.level,
-        buyRatingLabel: buyRating.label,
-        buyRatingStars: buyRating.stars,
-        buyRatingBreakdown: buyRating.breakdown,
+        buyRatingScore: finalBuyRating.score,
+        buyRatingLevel: finalBuyRating.level,
+        buyRatingLabel: finalBuyRating.label,
+        buyRatingStars: finalBuyRating.stars,
+        buyRatingBreakdown: finalBuyRating.breakdown,
         entryTactic: entryInfo.entryTactic,
         entryTacticLabel: entryInfo.entryTacticLabel,
         entryActionNote: entryInfo.entryActionNote,
@@ -1353,6 +1477,7 @@ export async function scanAllMarketTrustBuys(marketRegime?: MarketRegime): Promi
         kdK: kd9.k,
         kdD: kd9.d,
         isKdGoldenCrossLow: kd9.isKdGoldenCrossLow,
+        marketStructure,
       };
 
       results.push(item);
@@ -1361,9 +1486,11 @@ export async function scanAllMarketTrustBuys(marketRegime?: MarketRegime): Promi
     }
   }
 
-  // 核心安全過濾：剔除跌破 20MA (BEARISH_BROKEN) 與評分低於 50 分的弱勢標的（保留 EARLY_REBOUND 早期反彈觀察標的）
+  // 核心安全過濾：剔除跌破 20MA (BEARISH_BROKEN)、空頭/結構破壞與評分低於 50 分的弱勢標的（保留 EARLY_REBOUND 早期反彈觀察標的）
   const qualifiedList = results.filter(
     (s) =>
+      s.marketStructure?.state !== 'DOWNTREND' &&
+      s.marketStructure?.state !== 'BREAKDOWN' &&
       (s.entryTactic === 'EARLY_REBOUND' || (s.entryTactic !== 'BEARISH_BROKEN' && s.price >= s.ma20)) &&
       (s.buyRatingScore ?? 0) >= 50
   );
@@ -2145,7 +2272,7 @@ export async function scanTurnaroundFallback(todayTaipeiDate: string, isIntraday
               isAboveMa20,
               isMa20FlatOrRising,
               isSafeBottom,
-              klines: { closes, highs, lows, volumes },
+              klines: { closes, highs, lows, volumes, bars: sanitized1Y.bars },
             };
           }
         } catch {}
@@ -2349,6 +2476,13 @@ export async function scanTurnaroundFallback(todayTaipeiDate: string, isIntraday
         isKdGoldenCrossLow: kd9.isKdGoldenCrossLow,
       });
 
+      // v5.5.0 客觀市場結構分析與空頭接刀硬性攔截
+      const marketStructure = analyzeMarketStructure(item.klines.bars || [], item.atr20);
+      const isBearishStructure =
+        marketStructure.state === 'DOWNTREND' || marketStructure.state === 'BREAKDOWN';
+      const finalBuyRating = applyMarketStructureScoreAdjustment(buyRating, marketStructure, changePercent);
+      const effectiveTier: TurnaroundTier = isBearishStructure ? 'WATCH_POOL' : tierInfo.turnaroundTier;
+
       const stopLossPrice = tactic.stopLossPrice;
       const targetPrice = tactic.targetPrice;
       const suggestedEntryPrice = tactic.suggestedEntryPrice;
@@ -2366,16 +2500,17 @@ export async function scanTurnaroundFallback(todayTaipeiDate: string, isIntraday
 
       const cumStr = cumulativeRevenueYoY !== null ? `・累計營收 YoY ${cumulativeRevenueYoY >= 0 ? '+' : ''}${cumulativeRevenueYoY}%` : '';
       const dynamicCatalyst = `${industryTheme}，最新單月營收 YoY ${revenueYoY >= 0 ? '+' : ''}${revenueYoY}%${cumStr}，${posStatus}，${maStatus}。`;
-      const actionNote =
-        tierInfo.turnaroundTier === 'RIGHT_BUY'
-          ? `🟢 右側正式買點 [${tierInfo.holdingPeriodLabel}]：位階 ${item.positionPct}%、單月營收 +${revenueYoY}%${cumStr}、站穩 20MA 翻揚，嚴守 ${tierInfo.trailingStopLabel}`
-          : tierInfo.turnaroundTier === 'LEFT_PROBE'
-          ? `🟡 左側試單點 [${tierInfo.positionSizingHint} / ${tierInfo.holdingPeriodLabel}]：雖處 20MA 下方，但今日已止跌且法人近5日逆勢承接 (外資 ${inst5d.foreignNet5d >= 0 ? '+' : ''}${inst5d.foreignNet5d} / 投信 ${inst5d.trustNet5d >= 0 ? '+' : ''}${inst5d.trustNet5d}張)，嚴守 ${tierInfo.trailingStopLabel}`
-          : bias20ma > 10.0
-          ? `⚠️ 基本面觀察池（正乖離 +${bias20ma.toFixed(1)}%）：正乖離過大，嚴禁追高，待回測 5MA ($${ma5.toFixed(1)}) / 10MA ($${ma10.toFixed(1)}) 再評估`
-          : item.isAboveMa20
-          ? `⏳ 基本面觀察池（短線回檔測試中）：位階 ${item.positionPct}%、單月營收 +${revenueYoY}%${cumStr}，現價仍守於 20MA (${item.ma20}元) 之上，觀察月線下檔支撐與止穩訊號`
-          : `⏳ 基本面觀察池：位階 ${item.positionPct}%、單月營收 +${revenueYoY}%${cumStr}，尚未止跌，嚴禁接刀，等待止跌或站上 20MA 再進場`;
+      const actionNote = isBearishStructure
+        ? `🔴 ${marketStructure.stateLabel}：跌破結構防守或空頭結構，嚴禁接刀買進，待重新站穩結構轉折再評估`
+        : effectiveTier === 'RIGHT_BUY'
+        ? `🟢 右側正式買點 [${tierInfo.holdingPeriodLabel}]：位階 ${item.positionPct}%、單月營收 +${revenueYoY}%${cumStr}、站穩 20MA 翻揚，嚴守 ${tierInfo.trailingStopLabel}`
+        : effectiveTier === 'LEFT_PROBE'
+        ? `🟡 左側試單點 [${tierInfo.positionSizingHint} / ${tierInfo.holdingPeriodLabel}]：雖處 20MA 下方，但今日已止跌且法人近5日逆勢承接 (外資 ${inst5d.foreignNet5d >= 0 ? '+' : ''}${inst5d.foreignNet5d} / 投信 ${inst5d.trustNet5d >= 0 ? '+' : ''}${inst5d.trustNet5d}張)，嚴守 ${tierInfo.trailingStopLabel}`
+        : bias20ma > 10.0
+        ? `⚠️ 基本面觀察池（正乖離 +${bias20ma.toFixed(1)}%）：正乖離過大，嚴禁追高，待回測 5MA ($${ma5.toFixed(1)}) / 10MA ($${ma10.toFixed(1)}) 再評估`
+        : item.isAboveMa20
+        ? `⏳ 基本面觀察池（短線回檔測試中）：位階 ${item.positionPct}%、單月營收 +${revenueYoY}%${cumStr}，現價仍守於 20MA (${item.ma20}元) 之上，觀察月線下檔支撐與止穩訊號`
+        : `⏳ 基本面觀察池：位階 ${item.positionPct}%、單月營收 +${revenueYoY}%${cumStr}，尚未止跌，嚴禁接刀，等待止跌或站上 20MA 再進場`;
 
       const fallbackVolRatio = item.volumeAvg5d > 0 ? Number((latestVol / item.volumeAvg5d).toFixed(2)) : 1.0;
 
@@ -2405,12 +2540,13 @@ export async function scanTurnaroundFallback(todayTaipeiDate: string, isIntraday
         isProfitable,
         isRevGrowing,
         isLowBase,
-        isSafeBottom: tierInfo.isSafeBottom,
+        isSafeBottom: tierInfo.isSafeBottom && !isBearishStructure,
         isTurnaroundMatched:
-          (tierInfo.turnaroundTier === 'RIGHT_BUY' || tierInfo.turnaroundTier === 'LEFT_PROBE') &&
-          buyRating.score >= 50,
-        turnaroundTier: tierInfo.turnaroundTier,
-        turnaroundTierLabel: tierInfo.turnaroundTierLabel,
+          !isBearishStructure &&
+          (effectiveTier === 'RIGHT_BUY' || effectiveTier === 'LEFT_PROBE') &&
+          finalBuyRating.score >= 50,
+        turnaroundTier: effectiveTier,
+        turnaroundTierLabel: isBearishStructure ? '🔴 結構破壞／空頭觀察（禁接刀）' : tierInfo.turnaroundTierLabel,
         holdingPeriodLabel: tierInfo.holdingPeriodLabel,
         trailingStopLabel: tierInfo.trailingStopLabel,
         trailingStopPrice: tierInfo.trailingStopPrice,
@@ -2423,14 +2559,14 @@ export async function scanTurnaroundFallback(todayTaipeiDate: string, isIntraday
         stopLossPrice,
         targetPrice,
         suggestedEntryPrice,
-        entryTactic: tactic.entryTactic,
-        entryTacticLabel: tactic.entryTacticLabel,
+        entryTactic: isBearishStructure ? 'BEARISH_BROKEN' : tactic.entryTactic,
+        entryTacticLabel: isBearishStructure ? '🔴 結構破壞／空頭（嚴禁接刀）' : tactic.entryTacticLabel,
         entryActionNote: tactic.entryActionNote,
-        buyRatingScore: buyRating.score,
-        buyRatingLevel: buyRating.level,
-        buyRatingLabel: buyRating.label,
-        buyRatingStars: buyRating.stars,
-        buyRatingBreakdown: buyRating.breakdown,
+        buyRatingScore: finalBuyRating.score,
+        buyRatingLevel: finalBuyRating.level,
+        buyRatingLabel: finalBuyRating.label,
+        buyRatingStars: finalBuyRating.stars,
+        buyRatingBreakdown: finalBuyRating.breakdown,
         actionNote,
         atr20: item.atr20,
         atrPct: item.atrPct,
@@ -2452,6 +2588,7 @@ export async function scanTurnaroundFallback(todayTaipeiDate: string, isIntraday
         kdK: kd9.k,
         kdD: kd9.d,
         isKdGoldenCrossLow: kd9.isKdGoldenCrossLow,
+        marketStructure,
       };
     })
   );
@@ -2617,6 +2754,8 @@ export async function scanTurnaroundStocks(): Promise<TurnaroundStockItem[]> {
                 name: item.name,
                 date: todayTaipeiDate,
                 lastDataDate,
+                dates: sanitized.dates,
+                opens: sanitized.opens,
                 closes,
                 highs,
                 lows,
@@ -2790,6 +2929,41 @@ export async function scanTurnaroundStocks(): Promise<TurnaroundStockItem[]> {
         isKdGoldenCrossLow: kd9.isKdGoldenCrossLow,
       });
 
+      // v5.5.0 客觀市場結構分析與空頭接刀硬性攔截（直接重用已清洗日 K）
+      const turnaroundBars: StructureKlineBar[] =
+        cached.dates && cached.dates.length === cached.closes.length
+          ? cached.dates.map((date, idx) => ({
+              date,
+              open: cached.opens?.[idx] ?? cached.closes[idx],
+              high: cached.highs[idx] ?? cached.closes[idx],
+              low: cached.lows[idx] ?? cached.closes[idx],
+              close: cached.closes[idx],
+              volume: cached.volumes?.[idx] ?? 0,
+            }))
+          : cached.closes.map((close, idx) => ({
+              date: `2000-01-${String((idx % 28) + 1).padStart(2, '0')}`,
+              open: close,
+              high: cached.highs[idx] ?? close,
+              low: cached.lows[idx] ?? close,
+              close,
+            }));
+      const liveTurnaroundBars =
+        cached.dates && cached.dates.length === cached.closes.length
+          ? buildStructureBarsWithLiveQuote(
+              turnaroundBars,
+              todayTaipeiDate,
+              curPrice,
+              item.open && item.open > 0 ? item.open : prevClose,
+              Math.max(curPrice, item.open && item.open > 0 ? item.open : curPrice),
+              item.low && item.low > 0 ? item.low : curPrice
+            )
+          : turnaroundBars;
+      const marketStructure = analyzeMarketStructure(liveTurnaroundBars, atr20);
+      const isBearishStructure =
+        marketStructure.state === 'DOWNTREND' || marketStructure.state === 'BREAKDOWN';
+      const finalBuyRating = applyMarketStructureScoreAdjustment(buyRating, marketStructure, changePercent);
+      const effectiveTier: TurnaroundTier = isBearishStructure ? 'WATCH_POOL' : tierInfo.turnaroundTier;
+
       const { industryTheme, isPriorityWhiteList } = getStockIndustryTheme(item.code, item.name);
 
       const maStatus = !isAboveMa20
@@ -2809,9 +2983,11 @@ export async function scanTurnaroundStocks(): Promise<TurnaroundStockItem[]> {
       const catalyst = `${industryTheme}，最新單月營收 YoY +${cached.revenueYoY}%${cumStr}，${posStatus}，${maStatus}。`;
 
       let actionNote = '';
-      if (tierInfo.turnaroundTier === 'RIGHT_BUY') {
+      if (isBearishStructure) {
+        actionNote = `🔴 ${marketStructure.stateLabel}：跌破結構防守或空頭結構，嚴禁接刀買進，待重新站穩結構轉折再評估 [ATR% ${atrPct}%]`;
+      } else if (effectiveTier === 'RIGHT_BUY') {
         actionNote = `🟢 右側正式買點 [${tierInfo.holdingPeriodLabel}]：位階 ${positionPct}%、單月營收 +${cached.revenueYoY}%${cumStr}、站穩 20MA(${ma20}元) 翻揚，嚴守 ${tierInfo.trailingStopLabel} [ATR% ${atrPct}%]`;
-      } else if (tierInfo.turnaroundTier === 'LEFT_PROBE') {
+      } else if (effectiveTier === 'LEFT_PROBE') {
         actionNote = `🟡 左側試單點 [${tierInfo.positionSizingHint} / ${tierInfo.holdingPeriodLabel}]：雖處 20MA 下方，但今日已止跌且法人近5日逆勢承接 (外資 ${inst5d.foreignNet5d >= 0 ? '+' : ''}${inst5d.foreignNet5d} / 投信 ${inst5d.trustNet5d >= 0 ? '+' : ''}${inst5d.trustNet5d}張)，嚴守 ${tierInfo.trailingStopLabel} [ATR% ${atrPct}%]`;
       } else if (bias20ma > 10.0) {
         actionNote = `⚠️ 基本面觀察池（20MA 正乖離 +${bias20ma.toFixed(1)}%）：正乖離過大，嚴禁追高，待回測 5MA ($${ma5.toFixed(1)}) / 10MA ($${ma10.toFixed(1)}) 再評估 [ATR% ${atrPct}%]`;
@@ -2863,12 +3039,13 @@ export async function scanTurnaroundStocks(): Promise<TurnaroundStockItem[]> {
         isProfitable,
         isRevGrowing,
         isLowBase,
-        isSafeBottom: tierInfo.isSafeBottom,
+        isSafeBottom: tierInfo.isSafeBottom && !isBearishStructure,
         isTurnaroundMatched:
-          (tierInfo.turnaroundTier === 'RIGHT_BUY' || tierInfo.turnaroundTier === 'LEFT_PROBE') &&
-          buyRating.score >= 50,
-        turnaroundTier: tierInfo.turnaroundTier,
-        turnaroundTierLabel: tierInfo.turnaroundTierLabel,
+          !isBearishStructure &&
+          (effectiveTier === 'RIGHT_BUY' || effectiveTier === 'LEFT_PROBE') &&
+          finalBuyRating.score >= 50,
+        turnaroundTier: effectiveTier,
+        turnaroundTierLabel: isBearishStructure ? '🔴 結構破壞／空頭觀察（禁接刀）' : tierInfo.turnaroundTierLabel,
         holdingPeriodLabel: tierInfo.holdingPeriodLabel,
         trailingStopLabel: tierInfo.trailingStopLabel,
         trailingStopPrice: tierInfo.trailingStopPrice,
@@ -2881,14 +3058,14 @@ export async function scanTurnaroundStocks(): Promise<TurnaroundStockItem[]> {
         stopLossPrice: tactic.stopLossPrice,
         targetPrice,
         suggestedEntryPrice,
-        entryTactic: tactic.entryTactic,
-        entryTacticLabel: tactic.entryTacticLabel,
+        entryTactic: isBearishStructure ? 'BEARISH_BROKEN' : tactic.entryTactic,
+        entryTacticLabel: isBearishStructure ? '🔴 結構破壞／空頭（嚴禁接刀）' : tactic.entryTacticLabel,
         entryActionNote: tactic.entryActionNote,
-        buyRatingScore: buyRating.score,
-        buyRatingLevel: buyRating.level,
-        buyRatingLabel: buyRating.label,
-        buyRatingStars: buyRating.stars,
-        buyRatingBreakdown: buyRating.breakdown,
+        buyRatingScore: finalBuyRating.score,
+        buyRatingLevel: finalBuyRating.level,
+        buyRatingLabel: finalBuyRating.label,
+        buyRatingStars: finalBuyRating.stars,
+        buyRatingBreakdown: finalBuyRating.breakdown,
         actionNote,
         alphaToday,
         rsi14,
@@ -2903,6 +3080,7 @@ export async function scanTurnaroundStocks(): Promise<TurnaroundStockItem[]> {
         kdK: kd9.k,
         kdD: kd9.d,
         isKdGoldenCrossLow: kd9.isKdGoldenCrossLow,
+        marketStructure,
       };
 
       results.push(turnaroundItem);

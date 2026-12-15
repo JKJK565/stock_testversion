@@ -519,6 +519,78 @@ export function StockDetailModal({
                 </div>
               </div>
 
+              {/* 1.5 v5.5.0 市場結構與週線強弱資訊條 */}
+              {data.marketStructure && (
+                <div className="px-3.5 py-2.5 rounded-2xl bg-slate-950/85 border border-slate-800 flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-[11px] text-slate-500 font-semibold">市場結構與週線強弱</span>
+                    <span
+                      className={`px-2 py-0.5 rounded-lg border font-bold text-[11px] ${
+                        data.marketStructure.state === 'UPTREND'
+                          ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+                          : data.marketStructure.state === 'REVERSAL'
+                          ? 'bg-amber-500/15 border-amber-500/40 text-amber-300'
+                          : data.marketStructure.state === 'BREAKDOWN' || data.marketStructure.state === 'DOWNTREND'
+                          ? 'bg-rose-500/15 border-rose-500/45 text-rose-300'
+                          : 'bg-slate-800/80 border-slate-700 text-slate-300'
+                      }`}
+                    >
+                      {data.marketStructure.stateLabel}
+                    </span>
+                    {data.marketStructure.weeklyStatus && (
+                      <span
+                        className={`px-2 py-0.5 rounded-lg border font-semibold text-[11px] ${
+                          data.marketStructure.weeklyStatus === 'BROKEN_OUT'
+                            ? 'bg-rose-500/15 border-rose-500/40 text-rose-300'
+                            : data.marketStructure.weeklyStatus === 'NEAR_HIGH'
+                            ? 'bg-cyan-500/15 border-cyan-500/40 text-cyan-300'
+                            : data.marketStructure.weeklyStatus === 'FAR_BELOW'
+                            ? 'bg-slate-800/80 border-rose-500/30 text-rose-300/90'
+                            : 'bg-slate-800/80 border-slate-700 text-slate-300'
+                        }`}
+                      >
+                        {data.marketStructure.weeklyShortTag || data.marketStructure.weeklyLabel}
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-x-4 gap-y-1 font-mono text-[11px] text-slate-300">
+                    <span>
+                      結構防守價 L2:{' '}
+                      <strong className="text-amber-300">
+                        {data.marketStructure.structureSupport !== null
+                          ? `$${data.marketStructure.structureSupport.toFixed(2)}`
+                          : '—'}
+                      </strong>
+                    </span>
+                    <span>
+                      上週高點:{' '}
+                      <strong className="text-white">
+                        {data.marketStructure.prevWeekHigh !== null
+                          ? `$${data.marketStructure.prevWeekHigh.toFixed(2)}`
+                          : '—'}
+                      </strong>
+                      {data.marketStructure.distToPrevWeekHighPct !== null && (
+                        <span
+                          className={`ml-1 font-bold ${
+                            data.marketStructure.distToPrevWeekHighPct >= 0
+                              ? 'text-rose-400'
+                              : data.marketStructure.distToPrevWeekHighPct >= -3.5
+                              ? 'text-cyan-300'
+                              : data.marketStructure.distToPrevWeekHighPct < -8
+                              ? 'text-emerald-400'
+                              : 'text-slate-400'
+                          }`}
+                        >
+                          (距 {data.marketStructure.distToPrevWeekHighPct >= 0 ? '+' : ''}
+                          {data.marketStructure.distToPrevWeekHighPct.toFixed(2)}%)
+                        </span>
+                      )}
+                    </span>
+                  </div>
+                </div>
+              )}
+
               {/* --------------------------------------------------------------------- */}
               {/* 2. 🌟 核心重點：【主力分點籌碼統計 (最近 5 日)】                       */}
               {/* --------------------------------------------------------------------- */}

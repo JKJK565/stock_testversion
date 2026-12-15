@@ -63,7 +63,9 @@ import {
   sanitizeAndAdjustKlines,
   type KlineSource,
   type RawKlineBar,
+  type SanitizedKlineBar,
 } from './server/klineGuard';
+import { analyzeMarketStructure } from './server/marketStructure';
 
 import {
   registerBriefingDeps,
@@ -1600,7 +1602,7 @@ async function fetchYahooStockKlines(code: string): Promise<{
   const suffixes = ['.TW', '.TWO'];
   for (const suf of suffixes) {
     try {
-      const url = `https://query1.finance.yahoo.com/v8/finance/chart/${code}${suf}?range=3mo&interval=1d`;
+      const url = `https://query1.finance.yahoo.com/v8/finance/chart/${code}${suf}?range=6mo&interval=1d`;
       const res = await fetchWithTimeout(url, { headers: { 'User-Agent': 'Mozilla/5.0' } }, 3500);
       if (res.ok) {
         const d = await safeParseJsonResponse(res, `Yahoo-Klines-${code}${suf}`);
@@ -3371,9 +3373,9 @@ app.get('/api/stocks/:symbol', async (req: Request, res: Response) => {
 
   const symbol = resolveStockSymbol(rawSymbol) || rawSymbol;
 
-  const d90 = new Date();
-  d90.setDate(d90.getDate() - 90);
-  const start90 = d90.toISOString().split('T')[0];
+  const d180 = new Date();
+  d180.setDate(d180.getDate() - 180);
+  const start180 = d180.toISOString().split('T')[0];
 
   const d30 = new Date();
   d30.setDate(d30.getDate() - 30);
@@ -3382,7 +3384,7 @@ app.get('/api/stocks/:symbol', async (req: Request, res: Response) => {
   try {
     const [priceRes, chipsRes, quoteMap] = await Promise.all([
       fetchWithTimeout(
-        `https://api.finmindtrade.com/api/v4/data?dataset=TaiwanStockPrice&data_id=${symbol}&start_date=${start90}&token=${FINMIND_TOKEN}`,
+        `https://api.finmindtrade.com/api/v4/data?dataset=TaiwanStockPrice&data_id=${symbol}&start_date=${start180}&token=${FINMIND_TOKEN}`,
         {},
         8000
       )
@@ -3411,6 +3413,7 @@ app.get('/api/stocks/:symbol', async (req: Request, res: Response) => {
     let histCloses: number[] = [];
     let histHighs: number[] = [];
     let histLows: number[] = [];
+    let sanitizedBars: SanitizedKlineBar[] = [];
     let lastPriceDate = '';
     let hasCorporateActionAdjusted = false;
     let fallbackVolLots = 0;
@@ -3425,6 +3428,7 @@ app.get('/api/stocks/:symbol', async (req: Request, res: Response) => {
         volume: Math.round(Number(p?.Trading_Volume || 0) / 1000),
       }));
       const sanitized = sanitizeAndAdjustKlines(finmindBars, 'finmind');
+      sanitizedBars = sanitized.bars;
       histCloses = sanitized.closes;
       histHighs = sanitized.highs;
       histLows = sanitized.lows;
@@ -3442,6 +3446,16 @@ app.get('/api/stocks/:symbol', async (req: Request, res: Response) => {
           fallbackKlines.lows && fallbackKlines.lows.length === fallbackKlines.closes.length
             ? fallbackKlines.lows
             : fallbackKlines.closes;
+        if (fallbackKlines.dates && fallbackKlines.dates.length === fallbackKlines.closes.length) {
+          sanitizedBars = fallbackKlines.dates.map((date, idx) => ({
+            date,
+            open: fallbackKlines.opens?.[idx] ?? histCloses[idx],
+            high: histHighs[idx],
+            low: histLows[idx],
+            close: histCloses[idx],
+            volume: fallbackKlines.volumes?.[idx] ?? 0,
+          }));
+        }
         lastPriceDate = fallbackKlines.lastDataDate || '';
         hasCorporateActionAdjusted = Boolean(fallbackKlines.hasCorporateActionAdjusted);
         if (fallbackKlines.volumes.length > 0) {
@@ -3457,6 +3471,7 @@ app.get('/api/stocks/:symbol', async (req: Request, res: Response) => {
           volume: Math.round(Number(p?.Trading_Volume || 0) / 1000),
         }));
         const sanitized = sanitizeAndAdjustKlines(finmindBars, 'finmind');
+        sanitizedBars = sanitized.bars;
         histCloses = sanitized.closes;
         histHighs = sanitized.highs;
         histLows = sanitized.lows;
@@ -3530,6 +3545,31 @@ app.get('/api/stocks/:symbol', async (req: Request, res: Response) => {
     const unifiedStopLossPrice = computeInitialStopLoss({ price: curPrice, ma20 });
     const officialDisposition = dispositionMap.get(symbol) || null;
 
+    // v5.5.0 客觀量化市場結構 (HH/HL、結構破壞) 與週線距上週高點距離（完全重用已清洗日 K，零額外額度）
+    const structureBars = sanitizedBars.map((b) => ({ ...b }));
+    if (curPrice > 0 && structureBars.length > 0) {
+      const lastBar = structureBars[structureBars.length - 1];
+      const liveOpen = misQuote?.open && misQuote.open > 0 ? misQuote.open : curPrice;
+      const liveHigh = Math.max(misQuote?.high && misQuote.high > 0 ? misQuote.high : curPrice, liveOpen, curPrice);
+      const liveLow = Math.min(misQuote?.low && misQuote.low > 0 ? misQuote.low : curPrice, liveOpen, curPrice);
+      if (lastBar.date === todayDate) {
+        lastBar.close = curPrice;
+        lastBar.high = Math.max(lastBar.high, liveHigh);
+        lastBar.low = Math.min(lastBar.low, liveLow);
+      } else if (lastBar.date < todayDate && isIntraday) {
+        structureBars.push({
+          date: todayDate,
+          open: liveOpen,
+          high: liveHigh,
+          low: liveLow,
+          close: curPrice,
+          volume: misQuote?.volumeLots || 0,
+        });
+      }
+    }
+    const marketStructure =
+      structureBars.length > 0 ? analyzeMarketStructure(structureBars, atr20) : null;
+
     const safeUpdateTime = resolveSafeStockUpdateTime(misQuote?.time);
 
     return res.json({
@@ -3554,6 +3594,7 @@ app.get('/api/stocks/:symbol', async (req: Request, res: Response) => {
       atr20,
       atrPct,
       hasCorporateActionAdjusted,
+      marketStructure,
       dayTradingRatio,
       isHighDayTrading,
       dayTradingWarning,
@@ -4160,7 +4201,7 @@ app.get('/api/line/test-taiex-levels', async (req: Request, res: Response) => {
 app.get('/api/health', (_req: Request, res: Response) => {
   res.json({
     status: 'ok',
-    version: '5.4.0',
+    version: '5.5.0',
     uptime: process.uptime(),
     timestamp: new Date().toISOString(),
   });
