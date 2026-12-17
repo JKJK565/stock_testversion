@@ -81,8 +81,10 @@ export let dailyLockedTaiexLevels: {
   resistance1: number;
   resistance2: number;
   support1: number;
+  ma5: number;
   ma20: number;
 } | null = null;
+let taiexAvg5dTurnoverCache: { date: string; avg5dBillion: number } | null = null;
 
 export type NotificationChannel = 'telegram' | 'line' | 'none';
 
@@ -580,8 +582,13 @@ export async function checkPortfolioAlertsAndNotify(): Promise<number> {
       }
     }
 
-    // 2. 觸及停利：targetPrice > 0 && currentPrice >= targetPrice
-    if (targetPrice > 0 && currentPrice >= targetPrice) {
+    // 2. v5.6.0 觸及停利防呆：僅當目標價高於成本價且現價高於成本價（未實現損益 > 0%）時，才允許觸發停利通知，避免目標價誤設低於成本時在虧損狀態誤報停利
+    if (
+      entryPrice > 0 &&
+      targetPrice > entryPrice &&
+      currentPrice > entryPrice &&
+      currentPrice >= targetPrice
+    ) {
       const key = `${todayTaipeiDate}:${symbol}:TAKE_PROFIT`;
       if (!lineAlertedToday.has(key) && !seenKeysThisRun.has(key)) {
         seenKeysThisRun.add(key);
@@ -1436,8 +1443,118 @@ export async function checkWatchRadarAlertsAndNotify(options?: { force?: boolean
 }
 
 /**
- * v3.8.0：大盤關鍵點位（突破壓力 / 測壓失敗 / 跌破支撐）盤中 LINE 即時警報 (09:15 ~ 13:25 每 5 分鐘)
- * 讀取 Fugle IX0001 即時 price / high / low 對照當日鎖定 R1 / R2 / Pivot / S1 / 20MA（每事件單日最多推播 1 次）
+ * v5.6.0：大盤盤中預估全天量（億元）推算（09:00 ~ 13:30 共 270 分鐘，開盤前 30/60 分鐘套用早盤 U 型權重係數避免過度高估）
+ */
+function estimateTaiexFullDayTurnoverBillion(
+  cumTurnoverBillion: number,
+  elapsedMinutes: number,
+  isIntradayTrading: boolean
+): number {
+  if (!isIntradayTrading || elapsedMinutes >= 270) {
+    return Number(cumTurnoverBillion.toFixed(1));
+  }
+  const elapsed = Math.max(1, Math.min(270, elapsedMinutes));
+  const rawEst = (cumTurnoverBillion / elapsed) * 270;
+  let adjusted = rawEst;
+  if (elapsed <= 15) {
+    adjusted = rawEst / 2.2;
+  } else if (elapsed <= 30) {
+    adjusted = rawEst / 1.65;
+  } else if (elapsed <= 60) {
+    adjusted = rawEst / 1.3;
+  }
+  return Number(Math.max(cumTurnoverBillion, adjusted).toFixed(1));
+}
+
+/**
+ * v5.6.0：取得上市大盤近 5 個已結算交易日平均成交金額（億元）
+ * 優先沿用 liveLevels 的 TWD 成交金額（若 >= 500 億），否則抓取證交所免費官方 FMTQIK 每日市場成交資訊並按日快取（零 FinMind 額度消耗）。
+ */
+async function resolveTaiexAvg5dTurnoverBillion(
+  todayTaipeiDate: string,
+  liveLevels: any
+): Promise<number | null> {
+  if (
+    taiexAvg5dTurnoverCache &&
+    taiexAvg5dTurnoverCache.date === todayTaipeiDate &&
+    taiexAvg5dTurnoverCache.avg5dBillion > 0
+  ) {
+    return taiexAvg5dTurnoverCache.avg5dBillion;
+  }
+
+  if (
+    liveLevels &&
+    typeof liveLevels.avg5dVolume === 'number' &&
+    !isNaN(liveLevels.avg5dVolume) &&
+    liveLevels.avg5dVolume >= 5e10
+  ) {
+    const avg5dBillion = Number((liveLevels.avg5dVolume / 1e8).toFixed(1));
+    taiexAvg5dTurnoverCache = { date: todayTaipeiDate, avg5dBillion };
+    return avg5dBillion;
+  }
+
+  const { fetchWithTimeout, safeParseJsonResponse } = getDeps();
+  const [yStr, mStr] = todayTaipeiDate.split('-');
+  const year = parseInt(yStr, 10);
+  const month = parseInt(mStr, 10);
+  if (!year || !month) return null;
+
+  const parseMonthFmtqik = async (y: number, m: number): Promise<Array<{ isoDate: string; billion: number }>> => {
+    const dateParam = `${y}${String(m).padStart(2, '0')}01`;
+    const url = `https://www.twse.com.tw/rwd/zh/afterTrading/FMTQIK?date=${dateParam}&response=json`;
+    const res = await fetchWithTimeout(url, { headers: { 'User-Agent': 'Mozilla/5.0' } }, 8000);
+    if (!res.ok) return [];
+    const json = await safeParseJsonResponse(res, 'TWSE-FMTQIK');
+    const rows: any[] = Array.isArray(json?.data) ? json.data : [];
+    const parsed: Array<{ isoDate: string; billion: number }> = [];
+    for (const row of rows) {
+      if (!Array.isArray(row) || row.length < 3) continue;
+      const rocDate = String(row[0] || '').trim();
+      const parts = rocDate.split('/');
+      if (parts.length !== 3) continue;
+      const rocY = parseInt(parts[0], 10);
+      const mm = parts[1].padStart(2, '0');
+      const dd = parts[2].padStart(2, '0');
+      if (!rocY || isNaN(rocY)) continue;
+      const isoDate = `${rocY + 1911}-${mm}-${dd}`;
+      if (isoDate >= todayTaipeiDate) continue; // 僅取今日以前之已結算交易日
+      const rawTwd = Number(String(row[2] || '').replace(/,/g, ''));
+      if (!isNaN(rawTwd) && rawTwd > 0) {
+        parsed.push({ isoDate, billion: rawTwd / 1e8 });
+      }
+    }
+    return parsed;
+  };
+
+  try {
+    let entries = await parseMonthFmtqik(year, month);
+    if (entries.length < 5) {
+      const prevYear = month === 1 ? year - 1 : year;
+      const prevMonth = month === 1 ? 12 : month - 1;
+      const prevEntries = await parseMonthFmtqik(prevYear, prevMonth);
+      entries = [...prevEntries, ...entries];
+    }
+    entries.sort((a, b) => a.isoDate.localeCompare(b.isoDate));
+    const recent5 = entries.slice(-5);
+    if (recent5.length >= 3) {
+      const avg5dBillion = Number(
+        (recent5.reduce((sum, item) => sum + item.billion, 0) / recent5.length).toFixed(1)
+      );
+      if (avg5dBillion > 0) {
+        taiexAvg5dTurnoverCache = { date: todayTaipeiDate, avg5dBillion };
+        return avg5dBillion;
+      }
+    }
+  } catch (err: any) {
+    console.warn('[LINE TAIEX Levels] Failed to fetch TWSE FMTQIK 5d avg turnover:', err?.message || err);
+  }
+
+  return null;
+}
+
+/**
+ * v3.8.0 / v5.6.0：大盤關鍵點位（突破壓力 / 測壓失敗 / 跌破支撐）盤中 LINE/Telegram 即時警報 (09:15 ~ 13:25 每 5 分鐘)
+ * 讀取 Fugle IX0001 即時 price / high / low / tradeValue 對照當日鎖定 R1 / R2 / Pivot / S1 / 5MA / 20MA（每事件單日最多推播 1 次）
  */
 export async function checkTaiexKeyLevelsAndNotify(options?: { force?: boolean }): Promise<{
   pushed: boolean;
@@ -1450,12 +1567,14 @@ export async function checkTaiexKeyLevelsAndNotify(options?: { force?: boolean }
     resistance1: number;
     resistance2: number;
     support1: number;
+    ma5: number;
     ma20: number;
   } | null;
   preview: string;
 }> {
   const {
     getTaipeiDateString,
+    getTaipeiMarketStatus,
     fetchRealtimeTWSEIndices,
     fetchTaiexKeyLevels,
     fetchBatchTWSEMisQuotes,
@@ -1464,6 +1583,7 @@ export async function checkTaiexKeyLevelsAndNotify(options?: { force?: boolean }
 
   const force = Boolean(options?.force);
   const todayTaipeiDate = getTaipeiDateString();
+  const marketStatus = getTaipeiMarketStatus();
 
   if (lineTaiexLevelAlertLastDate && lineTaiexLevelAlertLastDate !== todayTaipeiDate) {
     lineTaiexLevelAlertedToday.clear();
@@ -1485,7 +1605,7 @@ export async function checkTaiexKeyLevelsAndNotify(options?: { force?: boolean }
     return { pushed: false, events: [], snapshot: null, preview: '' };
   }
 
-  // 每日鎖定一次 R1 / R2 / Pivot / S1 / 20MA，確保盤中判定基準一致不飄移；同時即時計算盤中預估量能比
+  // 每日鎖定一次 R1 / R2 / Pivot / S1 / 5MA / 20MA，確保盤中判定基準一致不飄移；同時即時計算盤中預估量能比
   const liveLevels = await fetchTaiexKeyLevels(taiex.price, taiex.tradeValue).catch(() => null);
   if (!dailyLockedTaiexLevels || dailyLockedTaiexLevels.date !== todayTaipeiDate) {
     if (liveLevels && liveLevels.pivotPoint > 0) {
@@ -1495,9 +1615,12 @@ export async function checkTaiexKeyLevelsAndNotify(options?: { force?: boolean }
         resistance1: liveLevels.resistance1,
         resistance2: liveLevels.resistance2,
         support1: liveLevels.support1,
+        ma5: typeof liveLevels.ma5 === 'number' && liveLevels.ma5 > 0 ? liveLevels.ma5 : 0,
         ma20: liveLevels.ma20,
       };
     }
+  } else if (liveLevels && typeof liveLevels.ma5 === 'number' && liveLevels.ma5 > 0) {
+    dailyLockedTaiexLevels.ma5 = liveLevels.ma5;
   }
 
   if (!dailyLockedTaiexLevels) {
@@ -1505,6 +1628,12 @@ export async function checkTaiexKeyLevelsAndNotify(options?: { force?: boolean }
   }
 
   const { pivotPoint, resistance1, resistance2, support1, ma20 } = dailyLockedTaiexLevels;
+  const ma5 = Number(
+    (liveLevels && typeof liveLevels.ma5 === 'number' && liveLevels.ma5 > 0
+      ? liveLevels.ma5
+      : dailyLockedTaiexLevels.ma5 || 0
+    ).toFixed(1)
+  );
   const price = Number(taiex.price.toFixed(1));
   const high = Number((taiex.high && taiex.high > 0 ? Math.max(taiex.high, price) : price).toFixed(1));
   const low = Number((taiex.low && taiex.low > 0 ? Math.min(taiex.low, price) : price).toFixed(1));
@@ -1519,7 +1648,7 @@ export async function checkTaiexKeyLevelsAndNotify(options?: { force?: boolean }
       ? liveLevels.volumeRatio5d
       : null;
 
-  const snapshot = { price, high, low, pivotPoint, resistance1, resistance2, support1, ma20 };
+  const snapshot = { price, high, low, pivotPoint, resistance1, resistance2, support1, ma5, ma20 };
 
   // 更新連續站上壓力計數 (每次 5 分鐘，連續 2 次 = 10 分鐘)
   if (resistance1 > 0 && price >= resistance1 * 1.002) {
@@ -1683,20 +1812,66 @@ export async function checkTaiexKeyLevelsAndNotify(options?: { force?: boolean }
     console.warn('[LINE TAIEX Levels] Failed to enrich portfolio status:', err?.message || err);
   }
 
+  // v5.6.0：依盤中已開盤分鐘數（09:00 ~ 13:30 共 270 分鐘，含早盤權重校正）推算預估全天量（億元）與五日均量倍數（volRatio5d）
+  const cumTurnoverBillion: number | null =
+    typeof taiex.tradeValue === 'number' && !isNaN(taiex.tradeValue) && taiex.tradeValue > 0
+      ? Number((taiex.tradeValue / 1e8).toFixed(1))
+      : typeof taiex.volume === 'number' && !isNaN(taiex.volume) && taiex.volume > 0
+      ? Number(Number(taiex.volume).toFixed(1))
+      : null;
+
+  const estFullDayTurnoverBillion: number | null =
+    cumTurnoverBillion !== null && cumTurnoverBillion > 0
+      ? estimateTaiexFullDayTurnoverBillion(
+          cumTurnoverBillion,
+          Number(marketStatus?.elapsed || 270),
+          Boolean(marketStatus?.isIntradayTrading)
+        )
+      : null;
+
+  const avg5dTurnoverBillion =
+    estFullDayTurnoverBillion !== null
+      ? await resolveTaiexAvg5dTurnoverBillion(todayTaipeiDate, liveLevels)
+      : null;
+
+  const volRatio5d: number | null =
+    estFullDayTurnoverBillion !== null && avg5dTurnoverBillion !== null && avg5dTurnoverBillion > 0
+      ? Number((estFullDayTurnoverBillion / avg5dTurnoverBillion).toFixed(2))
+      : liveVolRatio5d;
+
   const volumeStatusLine =
-    liveVolRatio5d !== null
-      ? `📈 盤中預估量能：約 ${liveVolRatio5d.toFixed(2)}x 五日均量`
-      : taiex.tradeValue && taiex.tradeValue > 0
-      ? `📈 盤中預估量能：累計成交金額約 ${(taiex.tradeValue / 1e8).toFixed(1)} 億元`
-      : taiex.volume && taiex.volume > 0
-      ? `📈 盤中預估量能：累計成交金額約 ${Number(taiex.volume).toFixed(1)} 億元`
+    cumTurnoverBillion !== null && estFullDayTurnoverBillion !== null
+      ? `📈 盤中量能快訊：累計成交約 ${cumTurnoverBillion.toLocaleString('en-US', { minimumFractionDigits: 1, maximumFractionDigits: 1 })} 億｜預估全天約 ${Math.round(estFullDayTurnoverBillion).toLocaleString('en-US')} 億${volRatio5d !== null ? `（約 ${volRatio5d.toFixed(2)}x 五日均量）` : ''}`
+      : volRatio5d !== null
+      ? `📈 盤中預估量能：約 ${volRatio5d.toFixed(2)}x 五日均量`
       : `📈 盤中預估量能：待交易所量能更新`;
+
+  const volThresholdBullet =
+    estFullDayTurnoverBillion !== null && volRatio5d !== null
+      ? `• 預估全天量約 ${Math.round(estFullDayTurnoverBillion).toLocaleString('en-US')} 億（約 ${volRatio5d.toFixed(2)}x 五日均量，${volRatio5d >= 1.2 ? '✅達' : '⏳未達'} 1.2x 出量門檻）`
+      : volRatio5d !== null
+      ? `• 預估量比約 ${volRatio5d.toFixed(2)}x 五日均量（${volRatio5d >= 1.2 ? '✅達' : '⏳未達'} 1.2x 出量門檻）`
+      : estFullDayTurnoverBillion !== null
+      ? `• 預估全天量約 ${Math.round(estFullDayTurnoverBillion).toLocaleString('en-US')} 億（五日均量資料更新中）`
+      : `• 預估全天量：待交易所量能更新`;
+
+  const ma5Display = ma5 > 0 ? ma5.toLocaleString('en-US', { minimumFractionDigits: 1, maximumFractionDigits: 1 }) : '—';
+  const ma5ThresholdBullet =
+    ma5 > 0
+      ? `• 均線狀態：${price >= ma5 ? '✅已站上' : '❌仍低於'} 5MA（${ma5Display}）`
+      : `• 均線狀態：5MA 資料更新中`;
+
+  const thresholdCheckSection =
+    `📊 轉折門檻檢核：\n` +
+    `${volThresholdBullet}\n` +
+    `${ma5ThresholdBullet}`;
 
   const message =
     `📡【大盤關鍵點位即時警報】(${todayTaipeiDate} ${taipeiTimeStr})\n\n` +
     `${triggeredAlerts.map((a) => a.text).join('\n\n')}\n\n` +
     `📊 今日點位基準：R2 ${resistance2}｜R1 ${resistance1}｜Pivot ${pivotPoint}｜S1 ${support1}\n` +
-    `${volumeStatusLine}` +
+    `${volumeStatusLine}\n` +
+    `${thresholdCheckSection}` +
     portfolioSection;
 
   const sent = await sendLinePushMessage(message);

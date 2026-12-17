@@ -283,11 +283,13 @@ function getSecondsUntilMidnightTaipei(): number {
 }
 
 // Helper: dynamically find upcoming TX (台指期) 3rd Wednesday settlement date
-function getUpcomingTxSettlementDate(taipeiDateStr: string): { dateStr: string; label: string } {
+function getUpcomingTxSettlementDate(taipeiDateStr: string): { dateStr: string; label: string; daysAway: number } {
   const [yearStr, monthStr, dayStr] = taipeiDateStr.split('-');
-  let year = parseInt(yearStr, 10);
-  let month = parseInt(monthStr, 10);
+  const origYear = parseInt(yearStr, 10);
+  const origMonth = parseInt(monthStr, 10);
   const currentDay = parseInt(dayStr, 10);
+  let year = origYear;
+  let month = origMonth;
 
   function find3rdWed(y: number, m: number): number {
     let count = 0;
@@ -314,9 +316,13 @@ function getUpcomingTxSettlementDate(taipeiDateStr: string): { dateStr: string; 
 
   const mStr = String(month).padStart(2, '0');
   const dStr = String(thirdWedDay).padStart(2, '0');
+  const todayUtcMs = Date.UTC(origYear, origMonth - 1, currentDay);
+  const settlementUtcMs = Date.UTC(year, month - 1, thirdWedDay);
+  const daysAway = Math.max(0, Math.round((settlementUtcMs - todayUtcMs) / (24 * 60 * 60 * 1000)));
   return {
     dateStr: `${year}-${mStr}-${dStr}`,
     label: `${mStr}/${dStr} (週三)`,
+    daysAway,
   };
 }
 
@@ -4201,7 +4207,7 @@ app.get('/api/line/test-taiex-levels', async (req: Request, res: Response) => {
 app.get('/api/health', (_req: Request, res: Response) => {
   res.json({
     status: 'ok',
-    version: '5.5.0',
+    version: '5.6.0',
     uptime: process.uptime(),
     timestamp: new Date().toISOString(),
   });
@@ -4213,7 +4219,7 @@ let morningBriefingRetryDate = '';
 let morningBriefingRetryCount = 0;
 const MAX_MORNING_BRIEFING_DAILY_RETRIES = 2;
 
-// v5.4.0 20:30 晚報防漏補跑狀態鎖（每日最多補跑重試 2 次）
+// v5.6.0 21:00 晚報防漏補跑狀態鎖（每日最多補跑重試 2 次）
 let eveningBriefingPushedDate = '';
 let isEveningBriefingRunning = false;
 let eveningBriefingRetryDate = '';
@@ -4365,10 +4371,10 @@ function setupQuantCronSchedulers() {
     cron.schedule('30 12 * * 1-5', () => runScheduledIntradayScreener('12:30'), { timezone: 'Asia/Taipei' });
   }
 
-  // 3. v5.4.0 台股盤後覆盤與明日預備晚報：20:30 主排程 + 20:31~21:15 每 5 分鐘防漏補跑保護（每日最多重試 2 次）
+  // 3. v5.6.0 台股盤後覆盤與明日預備晚報：21:00 主排程（確保抓齊證交所融資餘額）+ 21:01~21:45 每 5 分鐘防漏補跑保護（每日最多重試 2 次）
   const runEveningBriefingWithLockAndPush = async (triggerLabel: string) => {
     if (isEveningBriefingRunning) {
-      console.log(`[Cron Scheduler ${triggerLabel}] ⏳ 20:30 盤後覆盤晚報正在執行中，略過重複觸發。`);
+      console.log(`[Cron Scheduler ${triggerLabel}] ⏳ 21:00 盤後覆盤晚報正在執行中，略過重複觸發。`);
       return;
     }
     isEveningBriefingRunning = true;
@@ -4422,38 +4428,38 @@ function setupQuantCronSchedulers() {
       if (pushed) {
         eveningBriefingPushedDate = todayTaipeiDate;
         console.log(
-          `[Cron Scheduler ${triggerLabel}] 📲 已推播 20:30 台股盤後覆盤與明日預備晚報至 ${ch} (${briefingDate}｜持股 ${symbols.length} 檔｜觀察 ${ctx.tomorrowWatchTop3.length} 檔)`
+          `[Cron Scheduler ${triggerLabel}] 📲 已推播 21:00 台股盤後覆盤與明日預備晚報至 ${ch} (${briefingDate}｜持股 ${symbols.length} 檔｜觀察 ${ctx.tomorrowWatchTop3.length} 檔)`
         );
       } else {
-        console.error(`[Cron Scheduler ${triggerLabel}] ❌ 20:30 晚報推播至 ${ch} 失敗 (${briefingDate})`);
+        console.error(`[Cron Scheduler ${triggerLabel}] ❌ 21:00 晚報推播至 ${ch} 失敗 (${briefingDate})`);
       }
     } catch (err: any) {
-      console.error(`[Cron Scheduler ${triggerLabel}] ❌ 產出 20:30 盤後覆盤晚報失敗:`, err?.message || err);
+      console.error(`[Cron Scheduler ${triggerLabel}] ❌ 產出 21:00 盤後覆盤晚報失敗:`, err?.message || err);
     } finally {
       isEveningBriefingRunning = false;
     }
   };
 
   cron.schedule(
-    '30 20 * * 1-5',
+    '0 21 * * 1-5',
     async () => {
-      await runEveningBriefingWithLockAndPush('20:30');
+      await runEveningBriefingWithLockAndPush('21:00');
     },
     {
       timezone: 'Asia/Taipei',
     }
   );
 
-  // 3-1. v5.4.0 晚報防漏補跑檢查排程（每個交易日 20:31 ~ 21:15 每 5 分鐘檢查，每日最多自動補跑 2 次）
+  // 3-1. v5.6.0 晚報防漏補跑檢查排程（每個交易日 21:01 ~ 21:45 每 5 分鐘檢查，每日最多自動補跑 2 次）
   cron.schedule(
-    '*/5 20-21 * * 1-5',
+    '*/5 21 * * 1-5',
     async () => {
       try {
         const marketStatus = getTaipeiMarketStatus();
         const totalMins = marketStatus.hour * 60 + marketStatus.minute;
         const todayTaipeiDate = marketStatus.dateString;
 
-        if (totalMins >= 20 * 60 + 31 && totalMins <= 21 * 60 + 15) {
+        if (totalMins >= 21 * 60 + 1 && totalMins <= 21 * 60 + 45) {
           if (eveningBriefingRetryDate !== todayTaipeiDate) {
             eveningBriefingRetryDate = todayTaipeiDate;
             eveningBriefingRetryCount = 0;
@@ -4465,7 +4471,7 @@ function setupQuantCronSchedulers() {
           ) {
             eveningBriefingRetryCount += 1;
             console.warn(
-              `[Cron Scheduler 20:31~21:15 晚報補跑] ⚠️ 偵測到今日 (${todayTaipeiDate}) 晚報尚未成功推播，啟動第 ${eveningBriefingRetryCount}/${MAX_EVENING_BRIEFING_DAILY_RETRIES} 次自動補跑...`
+              `[Cron Scheduler 21:01~21:45 晚報補跑] ⚠️ 偵測到今日 (${todayTaipeiDate}) 晚報尚未成功推播，啟動第 ${eveningBriefingRetryCount}/${MAX_EVENING_BRIEFING_DAILY_RETRIES} 次自動補跑...`
             );
             await runEveningBriefingWithLockAndPush(`晚報自動補跑#${eveningBriefingRetryCount}`);
           }
@@ -4479,7 +4485,7 @@ function setupQuantCronSchedulers() {
     }
   );
 
-  console.log('[Cron] ✅ Quant scheduled jobs registered for 08:55 (Market 6-Module + Telegram/LINE, with 08:56-09:25 auto-retry max 2/day), */5 08:00-13:55 (08:56-09:25 Briefing Catch-up + 09:00-13:35 Portfolio/WatchRadar/TAIEX Levels), Intraday Screener, and 20:30 (Evening Review & Watchlist, with 20:31-21:15 auto-retry max 2/day) Asia/Taipei.');
+  console.log('[Cron] ✅ Quant scheduled jobs registered for 08:55 (Market 6-Module + Telegram/LINE, with 08:56-09:25 auto-retry max 2/day), */5 08:00-13:55 (08:56-09:25 Briefing Catch-up + 09:00-13:35 Portfolio/WatchRadar/TAIEX Levels), Intraday Screener, and 21:00 (Evening Review & Watchlist, with 21:01-21:45 auto-retry max 2/day) Asia/Taipei.');
 }
 
 // Start Server and Mount Vite

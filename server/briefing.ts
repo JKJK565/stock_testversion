@@ -36,7 +36,7 @@ export interface BriefingDeps {
     [key: string]: any;
   };
   getLatestSettledTradingDate: () => string;
-  getUpcomingTxSettlementDate: (taipeiDateStr: string) => { dateStr: string; label: string };
+  getUpcomingTxSettlementDate: (taipeiDateStr: string) => { dateStr: string; label: string; daysAway?: number };
   getSecondsUntilMidnightTaipei: () => number;
   getStockName: (code: string, fallback?: string) => string;
   isBlacklistedStock: (code: string, rawName?: string) => boolean;
@@ -364,7 +364,29 @@ export async function generateGeminiDeepMorningBriefing(force: boolean = false):
 
   const todayTaipeiDate = getTaipeiDateString();
   const todayWeekday = getTaipeiWeekday();
-  const txSettlement = getUpcomingTxSettlementDate(todayTaipeiDate);
+  const rawTxSettlement = getUpcomingTxSettlementDate(todayTaipeiDate);
+  const parseUtcDayMs = (isoDate: string): number => {
+    const [y, m, d] = String(isoDate || '').split('-').map((n) => parseInt(n, 10));
+    if (!y || !m || !d) return NaN;
+    return Date.UTC(y, m - 1, d);
+  };
+  const computedTxDaysAway = (() => {
+    if (typeof rawTxSettlement.daysAway === 'number' && !isNaN(rawTxSettlement.daysAway) && rawTxSettlement.daysAway >= 0) {
+      return rawTxSettlement.daysAway;
+    }
+    const todayMs = parseUtcDayMs(todayTaipeiDate);
+    const settleMs = parseUtcDayMs(rawTxSettlement.dateStr);
+    if (Number.isFinite(todayMs) && Number.isFinite(settleMs)) {
+      return Math.max(0, Math.round((settleMs - todayMs) / (24 * 60 * 60 * 1000)));
+    }
+    return 999;
+  })();
+  const txSettlement = {
+    ...rawTxSettlement,
+    daysAway: computedTxDaysAway,
+    mmdd: rawTxSettlement.dateStr ? rawTxSettlement.dateStr.slice(5).replace('-', '/') : rawTxSettlement.label,
+    isWithinNext7Days: computedTxDaysAway <= 7,
+  };
   const settledDate = getLatestSettledTradingDate();
 
   // Check cache first if not forced
@@ -583,7 +605,7 @@ ${topForeignStr}
    - 法人主流板塊：${focusThemesStr}
 
 4. 行事曆與近 24 小時重點新聞（真實來源）：
-   - 台指期月結算：${txSettlement.label}
+   - ${txSettlement.isWithinNext7Days ? `台指期月結算（距今 ${txSettlement.daysAway} 天，屬未來一週內事件）：${txSettlement.label}` : `下次台指期月結算為 ${txSettlement.mmdd}（${txSettlement.label}，距今 ${txSettlement.daysAway} 天，已超過 7 天，【禁止列入「未來一週關鍵事件」清單】，僅可作為一般備註或省略）`}
 ${industryNewsStr}
 
 ═════════════════════════════════════════════════════════════════
@@ -629,7 +651,7 @@ ${industryNewsStr}
 ### 6. 今日盤中作戰 SOP & 未來一週關鍵事件
 - **建議總倉位**：明確寫出單一明確區間（${isNotStabilized ? '大盤未出量止跌，請建議 0% 空手觀望或 <=10% 極輕倉防守' : '例如 40%~55%'}）。
 - **開盤前 30 分鐘作戰紀律**：明確分兩條寫清楚「什麼條件逢彈減碼／空手」與「什麼條件才可低接／進場」。
-- **未來一週關鍵事件（必列 2~3 個未來真實日期事件）**：格式 📅【MM/DD (週X)】事件：一句影響。必含台指期結算（${txSettlement.label}）與近期真實重要總經／重量級法說財報，嚴禁編造過去日期或臆測已過時資訊。
+- **未來一週關鍵事件（必列 2~3 個未來 7 天內真實日期事件）**：格式 📅【MM/DD (週X)】事件：一句影響。${txSettlement.isWithinNext7Days ? `必含台指期月結算（${txSettlement.label}，距今 ${txSettlement.daysAway} 天）與未來 7 天內真實重要總經／重量級法說財報` : `僅列未來 7 天內之真實重要總經／重量級法說財報；因下次台指期月結算為 ${txSettlement.mmdd}（距今 ${txSettlement.daysAway} 天，超過 7 天），**嚴禁將該結算日放進「未來一週關鍵事件」清單**（僅可於清單下方以一般備註「下次台指期月結算為 ${txSettlement.mmdd}」帶過或直接省略）`}，嚴禁編造過去日期、超過 7 天後的遠期日期或臆測已過時資訊。
 `;
 
   // v4.5.0 靜態備援新聞清洗與族群／龍頭對照輔助（移除媒體來源與冗詞，改為【利多/利空】格式）
@@ -713,9 +735,14 @@ ${industryNewsStr}
     `  * **逢彈減碼／空手條件**：${isNotStabilized ? '大盤尚未出量站回 5MA 前一律空手觀望，既有持股反彈無量即分批減碼降風險。' : `開高逼近壓力 R1 (${resistance1} 點) 或 R2 (${resistance2} 點) 且預估量低於 5 日均量時不追價，獲利股分批入袋。`}\n` +
     `  * **進場／試單條件**：${isNotStabilized ? '須等加權帶量翻紅止跌並守穩分水嶺，才重新評估低基期或強勢抗跌股。' : `回測 Pivot (${pivotPoint} 點) 或 5MA (${levels.ma5} 點) 呈量縮止跌時，分批承接投信連買且站穩均線標的；持股破 20MA 或停損線果斷出場。`}\n` +
     `- **未來一週關鍵事件**：\n` +
-    `  * 📅【台指期月結算】${txSettlement.label}：留意結算日前後外資期貨未平倉換倉波動。\n` +
+    (txSettlement.isWithinNext7Days
+      ? `  * 📅【台指期月結算】${txSettlement.label}：留意結算日前後外資期貨未平倉換倉波動。\n`
+      : '') +
     `  * 📅【美國總經與利率焦點】關注本週即將公布之美國通膨與就業數據（美東盤前／台灣時間晚間公布），牽動美元與費半走勢。\n` +
-    `  * 📅【權值與產業法說】追蹤 AI 伺服器、先進封裝與記憶體族群最新營收與法說展望。`;
+    `  * 📅【權值與產業法說】追蹤 AI 伺服器、先進封裝與記憶體族群最新營收與法說展望。` +
+    (txSettlement.isWithinNext7Days
+      ? ''
+      : `\n- **備註**：下次台指期月結算為 ${txSettlement.mmdd}（${txSettlement.label}，距今 ${txSettlement.daysAway} 天，非未來一週事件）。`);
 
   // Candidate models: Active Gemini models in priority order
   const candidateModels = [

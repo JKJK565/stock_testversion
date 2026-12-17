@@ -660,7 +660,7 @@ export default function App() {
   // 備份匯出 (JSON 下載)
   const handleExportBackup = useCallback(() => {
     const backupData = {
-      version: '5.5.0',
+      version: '5.6.0',
       exportedAt: new Date().toISOString(),
       initialCapital,
       portfolio,
@@ -884,33 +884,48 @@ export default function App() {
     return () => clearInterval(timer);
   }, [activeModule, strategyMode, watchRadarList.length, refreshWatchRadarQuotes]);
 
-  // Force Refresh Screener Handler
+  // Force Refresh Screener Handler (v5.6.0：同步更新強勢動能、低基期轉型與積極觀察三頁籤資料與更新時間)
   const handleForceRefresh = async () => {
     if (isRefreshing) return;
     setIsRefreshing(true);
     setErrorMessage(null);
 
-    if (strategyMode === 'watch_radar') {
-      await refreshWatchRadarQuotes();
-    } else if (strategyMode === 'momentum') {
-      const result = await refreshScreenerData();
-      if (result.success && result.data) {
-        setScreenerData(result.data);
-      } else {
-        setErrorMessage(result.message || '更新失敗，請稍候重試');
-        setTimeout(() => setErrorMessage(null), 6000);
-      }
-    } else {
-      const result = await refreshTurnaroundScreenerData();
-      if (result.success && result.data) {
-        setTurnaroundData(result.data);
-      } else {
-        setErrorMessage(result.message || '更新失敗，請稍候重試');
-        setTimeout(() => setErrorMessage(null), 6000);
-      }
-    }
+    try {
+      const [momentumRes, turnaroundRes] = await Promise.allSettled([
+        refreshScreenerData(),
+        refreshTurnaroundScreenerData(),
+        refreshWatchRadarQuotes(),
+      ]);
 
-    setIsRefreshing(false);
+      const errors: string[] = [];
+
+      if (momentumRes.status === 'fulfilled') {
+        if (momentumRes.value.success && momentumRes.value.data) {
+          setScreenerData(momentumRes.value.data);
+        } else {
+          errors.push(momentumRes.value.message || '強勢動能選股更新失敗');
+        }
+      } else {
+        errors.push('強勢動能選股更新異常');
+      }
+
+      if (turnaroundRes.status === 'fulfilled') {
+        if (turnaroundRes.value.success && turnaroundRes.value.data) {
+          setTurnaroundData(turnaroundRes.value.data);
+        } else {
+          errors.push(turnaroundRes.value.message || '低基期轉型選股更新失敗');
+        }
+      } else {
+        errors.push('低基期轉型選股更新異常');
+      }
+
+      if (errors.length > 0) {
+        setErrorMessage(errors.join('；'));
+        setTimeout(() => setErrorMessage(null), 6000);
+      }
+    } finally {
+      setIsRefreshing(false);
+    }
   };
 
   // 取得使用者預設手續費折數（優先沿用現有持股設定或 localStorage，預設 60 折）
