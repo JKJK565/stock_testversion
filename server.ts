@@ -59,6 +59,7 @@ export type {
 };
 
 import { computeInitialStopLoss } from './server/exits';
+import { evaluateMomentumSignal } from './server/momentumEngine';
 import {
   sanitizeAndAdjustKlines,
   type KlineSource,
@@ -205,6 +206,13 @@ registerLineNotifierDeps({
     if (fromScreener && fromScreener > 0) return fromScreener;
     const fromTurnaround = turnaroundCache?.data?.allStocks?.find((s: any) => s.symbol === symbol)?.volumeAvg5d;
     if (fromTurnaround && fromTurnaround > 0) return fromTurnaround;
+    return undefined;
+  },
+  getCachedStockMa20: (symbol: string) => {
+    const fromScreener = screenerCache?.data?.allStocks?.find((s: any) => s.symbol === symbol)?.ma20;
+    if (typeof fromScreener === 'number' && fromScreener > 0) return fromScreener;
+    const fromTurnaround = turnaroundCache?.data?.allStocks?.find((s: any) => s.symbol === symbol)?.ma20;
+    if (typeof fromTurnaround === 'number' && fromTurnaround > 0) return fromTurnaround;
     return undefined;
   },
   fetchWithTimeout,
@@ -3746,6 +3754,7 @@ app.get('/api/stocks/:symbol/strategy-audit', async (req: Request, res: Response
         if (yahooData && yahooData.closes.length >= 20) {
           prices = yahooData.closes.map((c: number, i: number) => ({
             date: yahooData.dates[i] || '',
+            open: c,
             close: c,
             max: yahooData.highs[i] || c,
             min: yahooData.lows[i] || c,
@@ -3795,12 +3804,30 @@ app.get('/api/stocks/:symbol/strategy-audit', async (req: Request, res: Response
     const bias20ma = ma20 > 0 ? Number((((curPrice - ma20) / ma20) * 100).toFixed(2)) : 0;
     const { atr20, atrPct } = calculateATR20Pct(histCloses, histHighs, histLows, curPrice);
 
-    // 成交量與均量
+    // 成交量與均量（盤中與選股頁同樣使用預估量比，確保健檢與主畫面 100% 一致）
     const volumeLots = misQuote?.volumeLots || (histVolumes.length > 0 ? histVolumes[histVolumes.length - 1] : 0);
     const volumeAvg5d = histVolumes.length >= 5
       ? Math.round(histVolumes.slice(-5).reduce((a: number, b: number) => a + b, 0) / 5)
       : volumeLots > 0 ? volumeLots : 1000;
-    const volumeRatio = volumeAvg5d > 0 ? Number((volumeLots / volumeAvg5d).toFixed(2)) : 1.0;
+    const effectiveVolumeLots =
+      isIntraday && volumeLots > 0
+        ? estimateIntradayVolume(volumeLots, marketStatus.elapsed)
+        : volumeLots;
+    const volumeRatio = volumeAvg5d > 0 ? Number((effectiveVolumeLots / volumeAvg5d).toFixed(2)) : 1.0;
+
+    const lastBar = prices.length > 0 ? prices[prices.length - 1] : null;
+    const openPrice =
+      misQuote?.open && misQuote.open > 0
+        ? misQuote.open
+        : (hasToday || !isIntraday) && lastBar && Number(lastBar.open || 0) > 0
+        ? Number(lastBar.open)
+        : prevClose;
+    const dayHigh =
+      misQuote?.high && misQuote.high > 0
+        ? Math.max(misQuote.high, curPrice)
+        : (hasToday || !isIntraday) && lastBar && Number(lastBar.max || 0) > 0
+        ? Math.max(Number(lastBar.max), curPrice)
+        : curPrice;
 
     // 一年高低點與位階（統一四捨五入至小數第 2 位避免浮點殘留）
     const yearHigh = Number((histHighs.length > 0 ? Math.max(...histHighs, curPrice) : curPrice).toFixed(2));
@@ -3812,6 +3839,7 @@ app.get('/api/stocks/:symbol/strategy-audit', async (req: Request, res: Response
     let trustNetLotsToday = 0;
     let foreignNetLotsToday = 0;
     let trustNetLots10d = 0;
+    let foreignNetLots5d = 0;
     const chipsRows = Array.isArray(chipsRes?.data) ? chipsRes.data : [];
 
     if (chipsRows.length > 0) {
@@ -3819,6 +3847,7 @@ app.get('/api/stocks/:symbol/strategy-audit', async (req: Request, res: Response
         .filter((d): d is string => Boolean(d))
         .sort();
       const last10Dates = distinctDates.slice(-10);
+      const last5Dates = distinctDates.slice(-5);
       const latestDate = distinctDates[distinctDates.length - 1];
 
       for (const r of chipsRows) {
@@ -3831,6 +3860,9 @@ app.get('/api/stocks/:symbol/strategy-audit', async (req: Request, res: Response
             trustNetLotsToday += netLots;
           }
         } else if (r.name === 'Foreign_Investor' || r.name === 'Foreign_Dealer_Self') {
+          if (last5Dates.includes(r.date)) {
+            foreignNetLots5d += netLots;
+          }
           if (r.date === latestDate) {
             foreignNetLotsToday += netLots;
           }
@@ -3891,6 +3923,7 @@ app.get('/api/stocks/:symbol/strategy-audit', async (req: Request, res: Response
           const prevYearRev = Number(prevYearRow?.revenue || 0);
           if (curRev > 0 && prevYearRev > 0) {
             revenueYoY = Number((((curRev - prevYearRev) / prevYearRev) * 100).toFixed(2));
+            hasMatchedRevenueYoY = true;
           }
         }
       } catch {}
@@ -3915,52 +3948,29 @@ app.get('/api/stocks/:symbol/strategy-audit', async (req: Request, res: Response
     const { industryTheme, isPriorityWhiteList } = getStockIndustryTheme(symbol, name);
 
     // -------------------------------------------------------------------------
-    // 1. 強勢動能突破策略審查
+    // 1. 強勢動能突破策略審查（v5.6.3 統一呼叫 server/momentumEngine.ts）
     // -------------------------------------------------------------------------
-    const isTrustPass = trustNetLots10d >= 100;
-    const isBullishMa = curPrice >= ma5 && ma5 > ma10 && ma10 > ma20;
-    const isVolumeExpanding = volumeRatio >= 1.3 || (volumeLots > 0 && volumeLots >= volumeAvg5d * 1.3);
-    const isBiasSafe = bias20ma <= 10.0;
-    const isMomentumMatched = isTrustPass && isBullishMa && isVolumeExpanding && isBiasSafe;
+    const momentumEval = evaluateMomentumSignal({
+      price: curPrice,
+      openPrice,
+      prevClose,
+      dayHigh,
+      changePercent,
+      ma5,
+      ma20,
+      bias20ma,
+      volRatio: volumeRatio,
+      trustNet10d: trustNetLots10d,
+      foreignNet5d: foreignNetLots5d,
+      revenueYoY: hasMatchedRevenueYoY ? revenueYoY : null,
+    });
 
-    const momentumChecks = [
-      {
-        name: '投信波段認養',
-        target: '近 10 日投信累計買超 >= 100 張',
-        actual: `近 10 日累計 ${trustNetLots10d >= 0 ? '+' : ''}${trustNetLots10d.toLocaleString()} 張 (今日 ${trustNetLotsToday >= 0 ? '+' : ''}${trustNetLotsToday.toLocaleString()} 張)`,
-        passed: isTrustPass,
-      },
-      {
-        name: '均線多頭排列',
-        target: '現價 >= 5MA 且 5MA > 10MA > 20MA',
-        actual: `現價 $${curPrice} / 5MA $${ma5} / 10MA $${ma10} / 20MA $${ma20}`,
-        passed: isBullishMa,
-      },
-      {
-        name: '出量攻擊突破',
-        target: '成交量 >= 1.3 倍 5日均量 (預估放大)',
-        actual: `成交量 ${volumeLots.toLocaleString()} 張 / 5日均量 ${volumeAvg5d.toLocaleString()} 張 (${volumeRatio}x)`,
-        passed: isVolumeExpanding,
-      },
-      {
-        name: '20MA 正乖離率防護',
-        target: '偏離 20MA 乖離率 <= 10% (避免過熱追高)',
-        actual: `目前正乖離率 ${bias20ma > 0 ? '+' : ''}${bias20ma}%`,
-        passed: isBiasSafe,
-      },
-    ];
-
-    let momentumVerdict = '';
-    if (isMomentumMatched) {
-      momentumVerdict = '✅ 完全符合動能發動突破：均線多頭排列、投信連續波段認養加碼，成交量明顯擴增！';
-    } else {
-      const fails: string[] = [];
-      if (!isTrustPass) fails.push(`投信10日買超 ${trustNetLots10d} 張 (未達 100 張門檻)`);
-      if (!isBullishMa) fails.push(`均線未呈多頭排列 (需現價>=5MA>10MA>20MA)`);
-      if (!isVolumeExpanding) fails.push(`量能尚未放大 (目前僅 ${volumeRatio} 倍均量)`);
-      if (!isBiasSafe) fails.push(`20MA乖離率高達 ${bias20ma}% (已過熱)`);
-      momentumVerdict = `❌ 未達動能選股標準：${fails.join('；')}`;
-    }
+    const isBullishMa = momentumEval.checks[0]?.passed ?? false;
+    const isVolumeExpanding = momentumEval.checks[1]?.passed ?? false;
+    const isBiasSafe = momentumEval.checks[4]?.passed ?? false;
+    const isMomentumMatched = momentumEval.isMatched;
+    const momentumChecks = momentumEval.checks;
+    const momentumVerdict = momentumEval.verdict;
 
     // -------------------------------------------------------------------------
     // 2. 低基期價值轉型策略審查
@@ -4055,10 +4065,12 @@ app.get('/api/stocks/:symbol/strategy-audit', async (req: Request, res: Response
       updateTime,
       officialDisposition: dispositionMap.get(symbol) || null,
       momentum: {
+        status: momentumEval.status,
         isMatched: isMomentumMatched,
         verdict: momentumVerdict,
         checks: momentumChecks,
         trustNetLots10d,
+        foreignNetLots5d,
         isBullishMa,
         isVolumeExpanding,
         isBiasSafe,
@@ -4221,7 +4233,7 @@ app.get('/api/line/test-taiex-levels', async (req: Request, res: Response) => {
 app.get('/api/health', (_req: Request, res: Response) => {
   res.json({
     status: 'ok',
-    version: '5.6.2',
+    version: '5.6.3',
     uptime: process.uptime(),
     timestamp: new Date().toISOString(),
   });

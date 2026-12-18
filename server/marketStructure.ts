@@ -398,8 +398,37 @@ export function analyzeMarketStructure(
     }
   }
 
-  const stateMeta = getStateMeta(state);
+  const stateMeta = { ...getStateMeta(state) };
   const weeklyMeta = getWeeklyMeta(weeklyStatus);
+
+  // v5.6.3 V 轉突破創高顯示標籤防呆修正：
+  // 當均線呈多頭排列（現價 >= 5MA 且 5MA > 10MA > 20MA），且處於 REVERSAL 或週線已突破並站穩前高 h2 上方 >= 5%，
+  // 顯示為「🚀 突破創高（多頭延伸）」，避免強勢創高股被誤標為「築底轉折」或「區間整理」。
+  const calcSimpleMa = (period: number): number => {
+    if (n < period) return 0;
+    let sum = 0;
+    for (let i = n - period; i < n; i++) {
+      sum += bars[i].close;
+    }
+    return sum / period;
+  };
+  const ma5 = calcSimpleMa(5);
+  const ma10 = calcSimpleMa(10);
+  const ma20 = calcSimpleMa(20);
+  const isBullishMaStack =
+    ma5 > 0 && ma10 > 0 && ma20 > 0 && latestClose >= ma5 && ma5 > ma10 && ma10 > ma20;
+  const isStrongBreakoutAboveH2 =
+    weeklyStatus === 'BROKEN_OUT' && h2 !== null && h2.price > 0 && latestClose >= h2.price * 1.05;
+
+  if (
+    state !== 'DOWNTREND' &&
+    state !== 'BREAKDOWN' &&
+    isBullishMaStack &&
+    (state === 'REVERSAL' || isStrongBreakoutAboveH2)
+  ) {
+    stateMeta.stateLabel = '🚀 突破創高（多頭延伸）';
+    stateMeta.shortTag = '🚀 突破創高';
+  }
 
   return {
     state,

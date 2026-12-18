@@ -184,6 +184,9 @@ export interface ScreenerStockItem {
   marketStructure?: MarketStructureResult | null;
   // v5.6.2 最新已公告單月營收年增率 YoY%
   revenueYoY?: number;
+  // v5.6.3 統一強勢動能引擎審查狀態與當日最高價
+  dayHigh?: number;
+  momentumStatus?: 'ACTIONABLE_BUY' | 'OVERHEATED_WAIT' | 'WATCH_ONLY';
 }
 
 export type MarketStructureState =
@@ -698,10 +701,12 @@ export interface StrategyAuditResponse {
   updateTime: string;
   // 1. 強勢動能突破策略
   momentum: {
+    status?: 'ACTIONABLE_BUY' | 'OVERHEATED_WAIT' | 'WATCH_ONLY';
     isMatched: boolean;
     verdict: string;
     checks: StrategyCheckItem[];
     trustNetLots10d: number;
+    foreignNetLots5d?: number;
     isBullishMa: boolean;
     isVolumeExpanding: boolean;
     isBiasSafe: boolean;

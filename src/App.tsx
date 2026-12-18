@@ -660,7 +660,7 @@ export default function App() {
   // 備份匯出 (JSON 下載)
   const handleExportBackup = useCallback(() => {
     const backupData = {
-      version: '5.6.2',
+      version: '5.6.3',
       exportedAt: new Date().toISOString(),
       initialCapital,
       portfolio,
@@ -2383,7 +2383,7 @@ export default function App() {
               ? '建議防守價 (近5日低/-7%)'
               : isWatchBroken
               ? '建議防守價 (當周低)'
-              : '建議防守價 (20MA-3%/-8%)';
+              : '建議防守價 (2×ATR20 / 上限 -8%)';
 
             const targetTitle = isLeftProbe
               ? '第一目標反壓 (20MA)'
@@ -4165,7 +4165,7 @@ export default function App() {
 
                                 <div className="p-2 rounded-xl bg-amber-950/40 border border-amber-900/60">
                                   <div className="text-[10px] text-amber-400 font-medium">
-                                    初始硬停損 (20MA-3% / -5%)
+                                    初始硬停損 (2×ATR20 / 上限 -8%)
                                   </div>
                                   <div className="font-extrabold text-base text-amber-300 mt-0.5">
                                     ${stock.stopLossPrice.toFixed(2)}

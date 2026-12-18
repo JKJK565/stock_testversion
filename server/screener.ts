@@ -21,6 +21,10 @@ import {
   type MarketStructureResult,
   type StructureKlineBar,
 } from './marketStructure';
+import {
+  evaluateMomentumSignal,
+  type MomentumSignalStatus,
+} from './momentumEngine';
 
 // FinMind API Configuration: prioritized from environment variable
 const FINMIND_TOKEN = process.env.FINMIND_TOKEN || '';
@@ -174,6 +178,7 @@ export interface ScreenerStockItem {
   market: '上市' | '上櫃';
   price: number;
   openPrice?: number;
+  dayHigh?: number;
   change: number;
   changePercent: number;
   prevClose: number;
@@ -253,6 +258,8 @@ export interface ScreenerStockItem {
   marketStructure?: MarketStructureResult;
   // v5.6.2 最新已公告單月營收年增率 YoY%（強勢動能選股必要硬門檻：> 0%）
   revenueYoY?: number;
+  // v5.6.3 統一強勢動能引擎審查狀態
+  momentumStatus?: MomentumSignalStatus;
 }
 
 export interface HotSectorItem {
@@ -1065,19 +1072,28 @@ export function calculateEntryTactic(params: {
     entryActionNote = `均線區間整理蓄勢中，建議於 20MA ($${ma20.toFixed(1)}) 附近支撐位階分批佈局。`;
   }
 
-  // v5.6.1 全站唯一初始硬停損純函式（computeInitialStopLoss，納入 atr20 動態空間）
-  const stopLossPrice = computeInitialStopLoss({ price, ma20, atr20: params.atr20 });
+  // v5.6.3 全站唯一初始硬停損純函式：一律以 suggestedEntryPrice 為基準計算，嚴格確保 stopLossPrice < suggestedEntryPrice
+  let stopLossPrice = computeInitialStopLoss({
+    price: suggestedEntryPrice,
+    ma20,
+    atr20: params.atr20,
+  });
+  if (stopLossPrice >= suggestedEntryPrice) {
+    stopLossPrice = Number(Math.max(0.1, Math.min(suggestedEntryPrice * 0.95, suggestedEntryPrice - 0.1)).toFixed(1));
+  }
+
   let targetPrice: number;
+  const minTargetFloor = Number((suggestedEntryPrice * 1.05).toFixed(1));
 
   if (entryTactic === 'EARLY_REBOUND') {
-    targetPrice = Number(ma20.toFixed(1));
+    targetPrice = Number(Math.max(ma20, minTargetFloor).toFixed(1));
   } else if (entryTactic === 'BEARISH_BROKEN') {
     // 反彈目標價：上方 20MA 沉重反壓，反彈即減碼解套
-    targetPrice = Number(Math.max(ma20, price * 1.05).toFixed(1));
+    targetPrice = Number(Math.max(ma20, price * 1.05, minTargetFloor).toFixed(1));
   } else {
-    // 1:2 盈虧比目標價
-    const risk = Math.max(1, suggestedEntryPrice - stopLossPrice);
-    targetPrice = Number((suggestedEntryPrice + risk * 2.0).toFixed(1));
+    // 1:2 盈虧比目標價（最小風險基數為建議進場價 3%，確保目標價 >= suggestedEntryPrice * 1.05）
+    const risk = Math.max(suggestedEntryPrice * 0.03, suggestedEntryPrice - stopLossPrice);
+    targetPrice = Number(Math.max(suggestedEntryPrice + risk * 2.0, minTargetFloor).toFixed(1));
   }
 
   return {
@@ -1330,7 +1346,7 @@ async function executeScanAllMarketTrustBuys(marketRegime?: MarketRegime): Promi
           : 'TRUST_ADOPTED';
       const isChipQualified = ((c.trustNet10d ?? 0) >= 300 || isForeignLocked) && (c.instNet5d ?? 0) > 0;
       const isAlphaResilient = alphaToday > 0;
-      const isOverheated = bias20ma > 10;
+      const isOverheated = bias20ma > 12.0;
 
       // v3.6.0 & v4.0.0 自動判定持有週期與出場線
       const isJointSwing =
@@ -1348,47 +1364,59 @@ async function executeScanAllMarketTrustBuys(marketRegime?: MarketRegime): Promi
           ? `外資連${c.consecutiveForeignDays}日買超/5日+${c.foreignNet5d}張`
           : `投信10日+${c.trustNet10d}張`;
 
+      const revSnap = revenueSnapshotMap.get(c.code);
+      const revenueYoY = revSnap && Number.isFinite(revSnap.revenueYoY) ? revSnap.revenueYoY : undefined;
+
       let estVolume = curVolumeLots;
       let estVolumeRatio = 1.0;
-      let isVolumeExpanding = false;
-      let isIntradaySignal = false;
-      let isMatched = false;
-      let actionNote = '';
-
       if (isIntraday) {
         const elapsed = marketStatus.elapsed;
         estVolume = estimateIntradayVolume(curVolumeLots, elapsed);
         estVolumeRatio = volumeAvg5d > 0 ? Number((estVolume / volumeAvg5d).toFixed(2)) : 1.0;
-        isVolumeExpanding = estVolumeRatio >= 1.3 && isRedCandlePositive;
-        isIntradaySignal = isBullishMa && isVolumeExpanding && isChipQualified && isAlphaResilient;
-        isMatched = isIntradaySignal;
-
-        if (isOverheated) {
-          actionNote = `🚨短線過熱・切勿追高 (偏離20MA +${bias20ma}%)，預估全日量能 ${estVolume.toLocaleString()} 張 (${estVolumeRatio}x)，建議拉回 ${holdingPeriodLabel === '🌊 波段 2~4 週' ? `10MA (${ma10.toFixed(1)})` : `5MA (${ma5.toFixed(1)})`} 再介入`;
-        } else if (estVolumeRatio >= 1.3 && !isRedCandlePositive) {
-          actionNote = `⚠️爆量黑K防雷警戒：預估量比 ${estVolumeRatio}x 但未收紅K或漲幅未正，已自動過濾不列為突破買點`;
-        } else if (isIntradaySignal) {
-          actionNote = `🟢 盤中強勢突破 [${holdingPeriodLabel}]：站穩20MA紅K出量 ${estVolumeRatio}x、${chipSummaryText}、5日法人+${c.instNet5d}張、Alpha +${alphaToday}%！防守 ${trailingStopLabel}`;
-        } else if (isBullishMa && isChipQualified) {
-          actionNote = `⏳均線多頭且籌碼達標 (${chipSummaryText})，靜待紅K量比 ≥1.3x 且強於大盤啟動 [${holdingPeriodLabel}]`;
-        } else {
-          actionNote = `法人觀察名單（${chipSourceTag === 'FOREIGN_LOCKED' ? `外資5日 ${c.foreignNet5d >= 0 ? '+' : ''}${c.foreignNet5d}張` : `投信10日 ${c.trustNet10d >= 0 ? '+' : ''}${c.trustNet10d}張`} / 5日法人 ${c.instNet5d >= 0 ? '+' : ''}${c.instNet5d}張），持續追蹤 [ATR% ${atrPct}%]`;
-        }
       } else {
         estVolume = curVolumeLots;
         estVolumeRatio = volumeAvg5d > 0 ? Number((curVolumeLots / volumeAvg5d).toFixed(2)) : 1.0;
-        isVolumeExpanding = estVolumeRatio >= 1.3 && isRedCandlePositive;
-        isMatched = isBullishMa && isVolumeExpanding && isChipQualified && isAlphaResilient;
+      }
 
-        if (estVolumeRatio >= 1.3 && !isRedCandlePositive) {
-          actionNote = `⚠️盤後爆量黑K過濾：量比 ${estVolumeRatio}x 但收黑K/未漲，嚴防主力出貨，不列追價精選`;
-        } else if (isMatched) {
-          actionNote = `🔵 盤後精選 [${holdingPeriodLabel}]：紅K出量 ${estVolumeRatio}x、${chipSummaryText}、5日法人+${c.instNet5d}張、Alpha +${alphaToday}%！防守 ${trailingStopLabel}`;
-        } else if (isBullishMa && isChipQualified) {
-          actionNote = `法人籌碼達標（${chipSummaryText}），等待紅K放量突破 ≥1.3x 確認攻擊 [${holdingPeriodLabel}]`;
-        } else {
-          actionNote = `法人觀察名單（${chipSourceTag === 'FOREIGN_LOCKED' ? `外資5日 ${c.foreignNet5d >= 0 ? '+' : ''}${c.foreignNet5d}張` : `投信10日 ${c.trustNet10d >= 0 ? '+' : ''}${c.trustNet10d}張`} / 5日法人 ${c.instNet5d >= 0 ? '+' : ''}${c.instNet5d}張），列入明日盤後持續觀察池 [ATR% ${atrPct}%]`;
-        }
+      const volRatioVal = isIntraday ? estVolumeRatio : Number((curVolumeLots / volumeAvg5d).toFixed(2));
+      const isVolumeExpanding = volRatioVal >= 1.3 && isRedCandlePositive;
+
+      // v5.6.3 統一強勢動能策略引擎審查（與個股健檢、Telegram 推播 100% 同源）
+      const momentumEval = evaluateMomentumSignal({
+        price: curClose,
+        openPrice,
+        prevClose,
+        dayHigh: dayHigh > 0 ? dayHigh : curClose,
+        changePercent,
+        ma5,
+        ma20,
+        bias20ma,
+        volRatio: volRatioVal,
+        trustNet10d: c.trustNet10d ?? 0,
+        foreignNet5d: c.foreignNet5d ?? 0,
+        revenueYoY: revenueYoY ?? null,
+      });
+
+      const isMatched = momentumEval.status === 'ACTIONABLE_BUY';
+      const isIntradaySignal = isIntraday && momentumEval.status === 'ACTIONABLE_BUY';
+
+      let actionNote = '';
+      if (momentumEval.status === 'OVERHEATED_WAIT') {
+        actionNote = `⚠️強勢過熱・切勿追高 (偏離20MA +${bias20ma}%)，預估/當日量比 ${volRatioVal}x，建議拉回 ${holdingPeriodLabel === '🌊 波段 2~4 週' ? `10MA (${ma10.toFixed(1)})` : `5MA (${ma5.toFixed(1)})`} 再介入`;
+      } else if (momentumEval.isClimaxSellWarning) {
+        actionNote = `🚨盤中爆量出貨警戒：最高漲 +${momentumEval.dayHighGainPct.toFixed(1)}% 後自高點回落 -${momentumEval.dropFromHighPct.toFixed(1)}%，已降級觀望`;
+      } else if (volRatioVal >= 1.3 && !isRedCandlePositive) {
+        actionNote = isIntraday
+          ? `⚠️爆量黑K防雷警戒：預估量比 ${volRatioVal}x 但未收紅K或漲幅未正，已自動過濾不列為突破買點`
+          : `⚠️盤後爆量黑K過濾：量比 ${volRatioVal}x 但收黑K/未漲，嚴防主力出貨，不列追價精選`;
+      } else if (isMatched) {
+        actionNote = isIntraday
+          ? `🟢 盤中強勢突破 [${holdingPeriodLabel}]：站穩20MA紅K出量 ${volRatioVal}x、${chipSummaryText}、月營收YoY +${(revenueYoY ?? 0).toFixed(1)}%、Alpha +${alphaToday}%！防守 ${trailingStopLabel}`
+          : `🔵 盤後精選 [${holdingPeriodLabel}]：紅K出量 ${volRatioVal}x、${chipSummaryText}、月營收YoY +${(revenueYoY ?? 0).toFixed(1)}%、Alpha +${alphaToday}%！防守 ${trailingStopLabel}`;
+      } else if (isBullishMa && isChipQualified) {
+        actionNote = `⏳均線多頭且籌碼達標 (${chipSummaryText})，靜待紅K量比 ≥1.3x 確認攻擊 [${holdingPeriodLabel}]`;
+      } else {
+        actionNote = `法人觀察名單（${chipSourceTag === 'FOREIGN_LOCKED' ? `外資5日 ${c.foreignNet5d >= 0 ? '+' : ''}${c.foreignNet5d}張` : `投信10日 ${c.trustNet10d >= 0 ? '+' : ''}${c.trustNet10d}張`} / 5日法人 ${c.instNet5d >= 0 ? '+' : ''}${c.instNet5d}張），持續追蹤 [ATR% ${atrPct}%]`;
       }
 
       // 新增量化指標：RSI(14)、ADX(14) (+DI / -DI)、1 年 Beta
@@ -1397,7 +1425,6 @@ async function executeScanAllMarketTrustBuys(marketRegime?: MarketRegime): Promi
       const kd9 = calculateKD9(klines.highs, klines.lows, histCloses, curClose);
       const beta1Y = calculateBeta1Y(histCloses, taiex1YCloses);
       if (beta1Y !== undefined && beta1Y < 0.5) continue;
-      const volRatioVal = isIntraday ? estVolumeRatio : Number((curVolumeLots / volumeAvg5d).toFixed(2));
       const isGoldenBreakout =
         rsi14 >= 45 &&
         rsi14 <= 65 &&
@@ -1406,9 +1433,6 @@ async function executeScanAllMarketTrustBuys(marketRegime?: MarketRegime): Promi
         plusDI > minusDI &&
         curClose >= ma20 &&
         (isVolumeExpanding || (volRatioVal >= 1.5 && isRedCandlePositive));
-
-      const revSnap = revenueSnapshotMap.get(c.code);
-      const revenueYoY = revSnap && Number.isFinite(revSnap.revenueYoY) ? revSnap.revenueYoY : undefined;
 
       const entryInfo = calculateEntryTactic({
         price: curClose,
@@ -1465,7 +1489,48 @@ async function executeScanAllMarketTrustBuys(marketRegime?: MarketRegime): Promi
       });
 
       // v5.5.0 市場結構 (+8) 與週線距上週高點 (+6 / -8) 加減分（維持 0~100）
-      const finalBuyRating = applyMarketStructureScoreAdjustment(buyRating, marketStructure, changePercent);
+      let finalBuyRating = applyMarketStructureScoreAdjustment(buyRating, marketStructure, changePercent);
+
+      // v5.6.3 過熱封頂規則：OVERHEATED_WAIT（20MA 乖離 > 12%）評分封頂 69 分，嚴禁給出高分買進評級
+      if (momentumEval.status === 'OVERHEATED_WAIT' && finalBuyRating.score > 69) {
+        const cappedScore = 69;
+        const b = { ...finalBuyRating.breakdown };
+        let excess = Math.max(0, b.chip + b.tech + b.safety + b.momentum - cappedScore);
+        if (excess > 0) {
+          const cut = Math.min(b.safety, excess);
+          b.safety -= cut;
+          excess -= cut;
+        }
+        if (excess > 0) {
+          const cut = Math.min(b.momentum, excess);
+          b.momentum -= cut;
+          excess -= cut;
+        }
+        if (excess > 0) {
+          const cut = Math.min(b.tech, excess);
+          b.tech -= cut;
+          excess -= cut;
+        }
+        if (excess > 0) {
+          const cut = Math.min(b.chip, excess);
+          b.chip -= cut;
+        }
+        finalBuyRating = {
+          ...finalBuyRating,
+          score: cappedScore,
+          level: 'HOLD_WATCH',
+          label: '⚠️ 強勢過熱・等待拉回',
+          stars: '☆',
+          breakdown: b,
+        };
+      } else if (momentumEval.status === 'OVERHEATED_WAIT') {
+        finalBuyRating = {
+          ...finalBuyRating,
+          level: 'HOLD_WATCH',
+          label: '⚠️ 強勢過熱・等待拉回',
+          stars: '☆',
+        };
+      }
 
       const riskRewardRatio = 2.0;
 
@@ -1476,6 +1541,7 @@ async function executeScanAllMarketTrustBuys(marketRegime?: MarketRegime): Promi
         market: c.market,
         price: curClose,
         openPrice,
+        dayHigh: dayHigh > 0 ? dayHigh : curClose,
         change,
         changePercent,
         prevClose,
@@ -1544,6 +1610,7 @@ async function executeScanAllMarketTrustBuys(marketRegime?: MarketRegime): Promi
         isKdGoldenCrossLow: kd9.isKdGoldenCrossLow,
         marketStructure,
         revenueYoY,
+        momentumStatus: momentumEval.status,
       };
 
       results.push(item);
@@ -2177,12 +2244,13 @@ export function calculateTurnaroundEntryTactic(params: {
   if (params.turnaroundTier === 'RIGHT_BUY') {
     const safeTactic: EntryTactic =
       baseTactic.entryTactic === 'BEARISH_BROKEN' ? 'PULLBACK_BUY' : baseTactic.entryTactic;
+    const safeStop = Math.min(params.trailingStopPrice, baseTactic.stopLossPrice);
     return {
       entryTactic: safeTactic,
       entryTacticLabel: '🟢 右側正式買點',
       suggestedEntryPrice: baseTactic.suggestedEntryPrice,
       entryActionNote: `現價 ($${params.price.toFixed(1)}) 站穩 20MA ($${params.ma20.toFixed(1)}) 且均線走平翻揚，可依安全買點區間分批佈局，嚴守 ${params.trailingStopLabel}。`,
-      stopLossPrice: params.trailingStopPrice,
+      stopLossPrice: safeStop,
       targetPrice: baseTactic.targetPrice,
     };
   }
@@ -2195,7 +2263,7 @@ export function calculateTurnaroundEntryTactic(params: {
       entryActionNote: '雖處 20MA 下方，但今日已止跌且有法人逆勢承接，可 1/3 倉位試單並嚴守近低停損。',
       stopLossPrice: params.trailingStopPrice,
       // v3.7.2：第一目標反壓 (20MA) 統一直接採用即時 ma20，與卡片上方 20MA 100% 一致
-      targetPrice: Number(params.ma20.toFixed(1)),
+      targetPrice: Number(Math.max(params.ma20, params.price * 1.05).toFixed(1)),
     };
   }
 
@@ -2204,9 +2272,9 @@ export function calculateTurnaroundEntryTactic(params: {
     return {
       entryTactic: 'WAIT_PULLBACK',
       entryTacticLabel: '⚠️ 正乖離過大・嚴禁追高',
-      suggestedEntryPrice: Number(params.ma5.toFixed(1)),
+      suggestedEntryPrice: baseTactic.suggestedEntryPrice,
       entryActionNote: `⚠️ 目前 20MA 正乖離達 +${params.bias20ma.toFixed(1)}%（>10%），正乖離過大，嚴禁追高，待回測 5MA ($${params.ma5.toFixed(1)}) / 10MA ($${params.ma10.toFixed(1)}) 再評估分批進場。`,
-      stopLossPrice: params.trailingStopPrice,
+      stopLossPrice: baseTactic.stopLossPrice,
       targetPrice: baseTactic.targetPrice,
     };
   }

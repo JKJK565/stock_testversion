@@ -1,6 +1,7 @@
 import 'dotenv/config';
 import { getUserData, type WatchlistStockDiagnostic } from './storage';
 import type { EveningBriefingContext } from './briefing';
+import { evaluateMomentumSignal } from './momentumEngine';
 
 // -------------------------------------------------------------------------
 // 依賴注入介面 (避免與 server.ts 產生循環引用)
@@ -34,6 +35,7 @@ export interface LineNotifierDeps {
   getScreenerData: (force?: boolean) => Promise<any>;
   getTurnaroundData: (force?: boolean) => Promise<any>;
   getCachedAvg5dVolume: (symbol: string) => number | undefined;
+  getCachedStockMa20?: (symbol: string) => number | undefined;
   fetchWithTimeout: (
     url: string,
     options?: RequestInit,
@@ -943,7 +945,7 @@ export async function checkIntradayScreenerAndNotify(options?: { force?: boolean
     };
   };
 
-  // 1. 掃描強勢動能／波段認養池
+  // 1. 掃描強勢動能／波段認養池（v5.6.3 統一採用 evaluateMomentumSignal，僅推播 ACTIONABLE_BUY）
   for (const s of screenerData.allStocks || []) {
     const symbol = String(s.symbol || '').trim();
     if (!symbol) continue;
@@ -951,38 +953,43 @@ export async function checkIntradayScreenerAndNotify(options?: { force?: boolean
     const alpha = s.alphaToday ?? 0;
     if (isBearMarketBrake && alpha <= 1.5) continue;
 
-    const volRatio = s.estVolumeRatio ?? s.volumeRatio ?? 0;
-    const instNet5d =
-      s.instNet5d ??
-      ((s.foreignNet5d ?? s.foreignNetLots ?? 0) + (s.trustNetLots ?? 0));
-    const trustNet10d = s.trustNet10d ?? s.trustNetLots ?? 0;
+    if (!passesLiquidityFilter(s.price, s.volumeAvg5d ?? 0)) continue;
 
-    const evalRes = evaluateAttackQualification({
+    const volRatio = s.estVolumeRatio ?? s.volumeRatio ?? 0;
+    const trustNet10d = s.trustNet10d ?? s.trustNetLots ?? 0;
+    const foreignNet5d = s.foreignNet5d ?? s.foreignNetLots ?? 0;
+
+    const momentumEval = evaluateMomentumSignal({
       price: s.price,
       openPrice: s.openPrice,
-      volumeAvg5d: s.volumeAvg5d ?? 0,
-      instNet5d,
-      trustNet10d,
-      ma5: s.ma5 ?? 0,
-      ma10: s.ma10 ?? 0,
-      ma20: s.ma20 ?? 0,
-      bias20ma: s.bias20ma ?? 99,
+      prevClose: s.prevClose,
+      dayHigh: s.dayHigh ?? s.price,
       changePercent: s.changePercent,
-      estVolumeRatio: volRatio,
+      ma5: s.ma5 ?? 0,
+      ma20: s.ma20 ?? 0,
+      bias20ma: s.bias20ma,
+      volRatio,
+      trustNet10d,
+      foreignNet5d,
+      revenueYoY: typeof s.revenueYoY === 'number' ? s.revenueYoY : null,
     });
-    if (!evalRes.passed) continue;
+
+    if (momentumEval.status !== 'ACTIONABLE_BUY') continue;
+
+    const isBreakoutSignal = (s.ma10 ?? 0) > 0 && (s.ma5 ?? 0) > (s.ma10 ?? 0) && (s.ma10 ?? 0) > (s.ma20 ?? 0);
+    const isLaunchSignal = volRatio >= 1.3 && s.changePercent >= 1.5 && s.changePercent <= 5.0;
 
     const score = s.buyRatingScore ?? 0;
-    const signalTags: string[] = [];
-    if (evalRes.isBreakoutSignal) signalTags.push('🟢 正式突破達標');
-    if (evalRes.isLaunchSignal) signalTags.push('⚡ 帶量剛翻多起漲');
+    const signalTags: string[] = ['🟢 強勢動能買點'];
+    if (isLaunchSignal) signalTags.push('⚡ 帶量起漲');
     if (isBearMarketBrake) signalTags.push(`🛡️ 逆勢抗跌 Alpha +${alpha.toFixed(1)}%`);
 
     const entryCenter = s.suggestedEntryPrice && s.suggestedEntryPrice > 0 ? s.suggestedEntryPrice : s.price;
     const entryLow = Number((entryCenter * 0.99).toFixed(1));
     const entryHigh = Number((entryCenter * 1.015).toFixed(1));
     const entryRangeText = `$${entryLow} ~ $${entryHigh}`;
-    const stopLoss = Number((s.trailingStopPrice && s.trailingStopPrice > 0 ? s.trailingStopPrice : s.stopLossPrice).toFixed(1));
+    const rawStopLoss = Number((s.stopLossPrice && s.stopLossPrice > 0 ? s.stopLossPrice : s.trailingStopPrice || entryCenter * 0.95).toFixed(1));
+    const stopLoss = rawStopLoss < entryCenter ? rawStopLoss : Number((entryCenter * 0.95).toFixed(1));
     const displayName = (s.name || '').trim() || getStockName(symbol);
 
     candidateMap.set(symbol, {
@@ -993,8 +1000,8 @@ export async function checkIntradayScreenerAndNotify(options?: { force?: boolean
       score,
       alphaToday: alpha,
       volRatio,
-      isBreakoutSignal: evalRes.isBreakoutSignal,
-      isLaunchSignal: evalRes.isLaunchSignal,
+      isBreakoutSignal,
+      isLaunchSignal,
       strategyTag: signalTags.join('｜'),
       entryRangeText,
       stopLossPrice: stopLoss,
@@ -1317,6 +1324,18 @@ export async function checkWatchRadarAlertsAndNotify(options?: { force?: boolean
     const changePercent = Number((((price - prevClose) / prevClose) * 100).toFixed(2));
     const hasValidOpen = Boolean(q.open && q.open > 0);
     const openPrice = hasValidOpen ? q.open : prevClose;
+
+    // v5.6.3 過熱追高防呆：若 20MA 正乖離率超過 +12.0%，強制略過進場提醒
+    const cachedMa20 =
+      typeof (item as any).ma20 === 'number' && (item as any).ma20 > 0
+        ? Number((item as any).ma20)
+        : getDeps().getCachedStockMa20?.(symbol);
+    if (typeof cachedMa20 === 'number' && cachedMa20 > 0) {
+      const bias20ma = Number((((price - cachedMa20) / cachedMa20) * 100).toFixed(2));
+      if (bias20ma > 12.0) {
+        continue;
+      }
+    }
 
     const avg5dLots = await resolveAvg5dVolumeLots(symbol, item.volumeAvg5d);
     let estVolumeRatio = 0;
@@ -1662,31 +1681,11 @@ export async function checkTaiexKeyLevelsAndNotify(options?: { force?: boolean }
     taiexBreakoutStreak.r2Count = 0;
   }
 
-  const triggeredAlerts: Array<{ key: string; code: string; text: string }> = [];
+  const triggeredAlerts: Array<{ key: string; code: string; text: string; extraKeys?: string[] }> = [];
 
-  // 1) 🟢 突破壓力確認：現價站上 R1 / R2 超過 +0.2% 且連續 2 次巡檢（10 分鐘）維持在壓力之上
-  const r2Key = `${todayTaipeiDate}:BREAKOUT_R2`;
-  const r1Key = `${todayTaipeiDate}:BREAKOUT_R1`;
-  if (resistance2 > 0 && (taiexBreakoutStreak.r2Count >= 2 || (force && price >= resistance2 * 1.002))) {
-    if (force || !lineTaiexLevelAlertedToday.has(r2Key)) {
-      triggeredAlerts.push({
-        key: r2Key,
-        code: 'BREAKOUT_R2',
-        text: `🟢【大盤突破壓力】加權站穩第二重壓 R2 (${resistance2} 點，${taiexNowText}，已連續站穩 10 分鐘)，多單可續抱觀察`,
-      });
-    }
-  } else if (resistance1 > 0 && (taiexBreakoutStreak.r1Count >= 2 || (force && price >= resistance1 * 1.002))) {
-    if (force || !lineTaiexLevelAlertedToday.has(r1Key)) {
-      triggeredAlerts.push({
-        key: r1Key,
-        code: 'BREAKOUT_R1',
-        text: `🟢【大盤突破壓力】加權站穩第一壓力 R1 (${resistance1} 點，${taiexNowText}，已連續站穩 10 分鐘)，多單可續抱觀察`,
-      });
-    }
-  }
-
-  // 2) ⚠️ 測壓失敗警報：盤中高點曾觸及或突破 R1 / R2 / 20MA，但現價自高點拉回 > 0.5% (或 > 150 點) 且跌回壓力之下
+  // v5.6.3 先行計算自高點回落比例與測壓失敗條件（完全移除固定 150 點門檻，純採 pullbackPct >= 1.2% 比例門檻）
   const rejectKey = `${todayTaipeiDate}:REJECT_RESISTANCE`;
+  const rejectHigherThanR1Key = `${todayTaipeiDate}:REJECT_HIGHER_THAN_R1`;
   const resistanceCandidates = [
     { label: 'R2 重壓', level: resistance2 },
     { label: 'R1 壓力', level: resistance1 },
@@ -1695,13 +1694,55 @@ export async function checkTaiexKeyLevelsAndNotify(options?: { force?: boolean }
   const rejectedTarget = resistanceCandidates.find((r) => high >= r.level && price < r.level);
   const pullbackPts = Number((high - price).toFixed(1));
   const pullbackPct = high > 0 ? Number((((high - price) / high) * 100).toFixed(2)) : 0;
-  if (rejectedTarget && (pullbackPct >= 0.5 || pullbackPts >= 150)) {
+  const isPullbackWarning = pullbackPct >= 1.2;
+  const isRejectionTriggered = Boolean(rejectedTarget && isPullbackWarning);
+
+  // 1) ⚠️ 測壓失敗警報優先判定：盤中高點曾觸及或突破 R2 / R1 / 20MA，且自高點拉回 >= 1.2% 並跌回壓力之下
+  if (isRejectionTriggered && rejectedTarget) {
     if (force || !lineTaiexLevelAlertedToday.has(rejectKey)) {
+      const extraKeys: string[] = [];
+      if (resistance1 > 0 && rejectedTarget.level > resistance1) {
+        extraKeys.push(rejectHigherThanR1Key);
+      }
       triggeredAlerts.push({
         key: rejectKey,
         code: 'REJECT_RESISTANCE',
         text: `⚠️【大盤測壓失敗】高點 ${high} 遇壓（${rejectedTarget.label} ${rejectedTarget.level}）拉回，${taiexNowText}（自高點回落 ${Math.round(pullbackPts)} 點 / -${pullbackPct}%，留長上影線），建議獲利持股分批減碼`,
+        extraKeys,
       });
+    }
+  }
+
+  // 2) 🟢 突破壓力確認：互斥防護
+  //    - 同一輪若已觸發測壓失敗，或自高點回落 >= 1.2%，一律禁止觸發突破壓力警報
+  //    - 若當日已發過更高位階（例如 R2）測壓失敗警報，禁止後續再發低位階 R1 突破警報
+  const r2Key = `${todayTaipeiDate}:BREAKOUT_R2`;
+  const r1Key = `${todayTaipeiDate}:BREAKOUT_R1`;
+  const hasRejectedHigherThanR1Today =
+    lineTaiexLevelAlertedToday.has(rejectHigherThanR1Key) ||
+    Boolean(isRejectionTriggered && rejectedTarget && resistance1 > 0 && rejectedTarget.level > resistance1);
+
+  if (!isRejectionTriggered && !isPullbackWarning) {
+    if (resistance2 > 0 && (taiexBreakoutStreak.r2Count >= 2 || (force && price >= resistance2 * 1.002))) {
+      if (force || !lineTaiexLevelAlertedToday.has(r2Key)) {
+        triggeredAlerts.push({
+          key: r2Key,
+          code: 'BREAKOUT_R2',
+          text: `🟢【大盤突破壓力】加權站穩第二重壓 R2 (${resistance2} 點，${taiexNowText}，已連續站穩 10 分鐘)，多單可續抱觀察`,
+        });
+      }
+    } else if (
+      !hasRejectedHigherThanR1Today &&
+      resistance1 > 0 &&
+      (taiexBreakoutStreak.r1Count >= 2 || (force && price >= resistance1 * 1.002))
+    ) {
+      if (force || !lineTaiexLevelAlertedToday.has(r1Key)) {
+        triggeredAlerts.push({
+          key: r1Key,
+          code: 'BREAKOUT_R1',
+          text: `🟢【大盤突破壓力】加權站穩第一壓力 R1 (${resistance1} 點，${taiexNowText}，已連續站穩 10 分鐘)，多單可續抱觀察`,
+        });
+      }
     }
   }
 
@@ -1878,6 +1919,11 @@ export async function checkTaiexKeyLevelsAndNotify(options?: { force?: boolean }
   if (sent && !force) {
     for (const a of triggeredAlerts) {
       lineTaiexLevelAlertedToday.add(a.key);
+      if (a.extraKeys) {
+        for (const ek of a.extraKeys) {
+          lineTaiexLevelAlertedToday.add(ek);
+        }
+      }
       if (a.code === 'BREAKOUT_R2') {
         lineTaiexLevelAlertedToday.add(r1Key);
       }
