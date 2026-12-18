@@ -8,7 +8,6 @@ import {
   registerStockNameResolver,
   watchlistBriefingDiskCache,
   saveWatchlistBriefingDiskCache,
-  saveMarketBriefingToSupabase,
   getMarketBriefingFromSupabase,
   saveWatchlistBriefingToSupabaseAndCache,
   getWatchlistBriefingFromSupabase,
@@ -28,19 +27,9 @@ export type { WatchlistStockDiagnostic, WatchRadarItem, PortfolioItem, TradeReco
 
 import {
   registerMarketDataDeps,
-  marketCache,
-  fetchYahooTaiwanIndex,
-  fetchFugleTaiwanIndex,
   fetchRealtimeTWSEIndices,
-  parseYahooQuoteNumber,
-  fetchYahooTaiwanIndexFutures,
-  fetchUSMarketData,
-  fetchTWSEInstitutionalSummary,
   getMarketOverview,
   fetchTaiexKeyLevels,
-  getMarketRegime,
-  fetchTwdExchangeRate,
-  fetchMarketMarginOverview,
   type MarketIndexItem,
   type USMarketItem,
   type MorningReport,
@@ -70,13 +59,9 @@ import { analyzeMarketStructure } from './server/marketStructure';
 
 import {
   registerBriefingDeps,
-  getAiClient,
   getCachedMorningBriefing,
   setDailyMorningBriefingCache,
-  fetchTopInstitutionalPicks,
-  fetchLatestIndustryNews,
   generateGeminiDeepMorningBriefing,
-  fetchStockNegativeNews7d,
   getWatchlistStockDiagnostics,
   generateWatchlistBriefing,
   collectEveningReviewContext,
@@ -128,7 +113,6 @@ import {
   sendLinePushMessage,
   sendNotificationMessage,
   formatMorningBriefingForLine,
-  formatWatchlistBriefingForLine,
   formatEveningBriefingForLine,
   checkPortfolioAlertsAndNotify,
   checkIntradayScreenerAndNotify,
@@ -1407,17 +1391,6 @@ async function fetchDayInstitutional(dateStr: string): Promise<Map<string, DayIn
     dayInstCache.set(dateStr, map);
   }
 
-  return map;
-}
-
-async function fetchDayTrustBuys(dateStr: string): Promise<Map<string, number>> {
-  const instMap = await fetchDayInstitutional(dateStr);
-  const map = new Map<string, number>();
-  for (const [code, data] of instMap.entries()) {
-    if (data.trustNetLots > 0) {
-      map.set(code, data.trustNetLots);
-    }
-  }
   return map;
 }
 

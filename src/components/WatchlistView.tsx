@@ -1,18 +1,11 @@
 import React, { useState, useMemo, useRef } from 'react';
 import {
   Briefcase,
-  AlertTriangle,
   ShieldAlert,
   Sparkles,
-  TrendingUp,
-  TrendingDown,
   Trash2,
-  CheckCircle2,
-  ArrowUpRight,
-  ArrowDownRight,
   PlusCircle,
   RefreshCw,
-  Clock,
   Building2,
   ChevronDown,
   ChevronUp,
@@ -24,7 +17,6 @@ import {
   Download,
   Upload,
   Database,
-  Calendar,
   X,
   Target,
   FileSpreadsheet,
@@ -870,7 +862,6 @@ export function WatchlistView({
                 const feeCostTotal = item.feeCostTotal ?? (buyFee + sellFee + sellTax);
                 const grossPL = item.unrealizedPL ?? (valTotal - costTotal);
                 const netPL = item.netPL ?? (grossPL - feeCostTotal);
-                const grossReturnPct = costTotal > 0 ? Number(((grossPL / costTotal) * 100).toFixed(2)) : 0;
                 const netReturnPct = costTotal > 0 ? Number(((netPL / costTotal) * 100).toFixed(2)) : 0;
 
                 // v5.6.2 時間停損提醒：持有滿 15 個交易日且未實現報酬率介於 -2% ~ +2%（僅紀律提示，不觸發自動賣出）

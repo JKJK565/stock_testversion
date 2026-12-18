@@ -113,7 +113,7 @@ export function evaluateMomentumSignal(params: MomentumEvaluationParams): Moment
   // 5. 20MA 正乖離安全：bias20ma <= 12.0
   const passBiasSafe = ma20 > 0 && bias20ma <= 12.0;
 
-  // 6. 無爆量出貨警戒：未觸發「盤中最高漲幅 >= 4% 且自高點回落 > 3%」
+  // 6. 無爆量出貨警戒：未觸發「盤中最高漲幅 >= 4% 且自高點回落 >= 3%」
   const dayHighGainPct =
     prevClose > 0 && dayHigh > 0
       ? Number((((dayHigh - prevClose) / prevClose) * 100).toFixed(2))
@@ -122,7 +122,7 @@ export function evaluateMomentumSignal(params: MomentumEvaluationParams): Moment
     dayHigh > 0 && price > 0
       ? Number((((dayHigh - price) / dayHigh) * 100).toFixed(2))
       : 0;
-  const isClimaxSellWarning = dayHighGainPct >= 4.0 && dropFromHighPct > 3.0;
+  const isClimaxSellWarning = dayHighGainPct >= 4.0 && dropFromHighPct >= 3.0;
   const passNoClimaxSell = !isClimaxSellWarning;
 
   const checks: MomentumCheckItem[] = [
@@ -164,7 +164,7 @@ export function evaluateMomentumSignal(params: MomentumEvaluationParams): Moment
     },
     {
       name: '無爆量出貨警戒',
-      target: '未觸發盤中最高 ≥ +4% 且自高回落 > 3%',
+      target: '未觸發盤中最高 ≥ +4% 且自高回落 ≥ 3%',
       actual: isClimaxSellWarning
         ? `⚠️ 盤中最高 +${dayHighGainPct.toFixed(1)}% 後自高點回落 -${dropFromHighPct.toFixed(1)}%`
         : dayHighGainPct > 0

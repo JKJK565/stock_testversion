@@ -675,8 +675,6 @@ export async function saveUserPortfolio(portfolio: any[], initialCapital?: numbe
   }
 }
 
-export const saveUserData = saveUserPortfolio;
-
 export function formatTradePayload(trade: any) {
   const id = String(trade.id || `trade_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`);
   return {
@@ -779,8 +777,6 @@ export async function saveTradeRecord(trade: any) {
   }
   return tradeItem;
 }
-
-export const addTradeRecord = saveTradeRecord;
 
 export async function syncTradeHistory(rawTrades: any[]): Promise<{
   success: boolean;

@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
+import { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import {
   MarketOverviewResponse,
   ScreenerResponse,
@@ -11,7 +11,6 @@ import {
   WatchlistAlertDetail,
   WatchlistBriefingResponse,
   WatchlistStockDiagnostic,
-  EntryTactic,
   BuyRatingBreakdown,
   StrategyAuditResponse,
   WatchRadarItem,
@@ -34,36 +33,27 @@ import { WatchlistView } from './components/WatchlistView';
 import { StockDetailModal } from './components/StockDetailModal';
 import { StockStrategyAuditModal } from './components/StockStrategyAuditModal';
 import {
-  TrendingUp,
-  TrendingDown,
   ShieldAlert,
   Sparkles,
   RefreshCw,
   Clock,
   Building2,
-
   ArrowUpRight,
   ArrowDownRight,
   Target,
   Briefcase,
-  Search,
   Plus,
   Trash2,
-  CheckCircle2,
   AlertTriangle,
-  BarChart3,
   Activity,
-  FileText,
   SunMedium,
   Check,
-  Percent,
   SlidersHorizontal,
   Flame,
   Layers,
   Compass,
   Cpu,
   Globe2,
-  Info,
   ChevronDown,
   ChevronUp,
   Zap,

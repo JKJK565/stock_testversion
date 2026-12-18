@@ -9,12 +9,10 @@ import {
   Building2,
   PlusCircle,
   Sparkles,
-  ShieldAlert,
   Flame,
   Activity,
   Layers,
   Check,
-  RefreshCw,
   Compass,
   Eye,
 } from 'lucide-react';
@@ -373,7 +371,7 @@ export function StockStrategyAuditModal({
                   </div>
                   <div className="p-3 rounded-xl bg-slate-900/90 border border-slate-800">
                     <div className="text-slate-400 text-[11px]">20MA 乖離率</div>
-                    <div className={`font-bold mt-1 ${data.bias20ma > 10 ? 'text-rose-400' : 'text-slate-200'}`}>
+                    <div className={`font-bold mt-1 ${data.bias20ma > 12 ? 'text-rose-400' : 'text-slate-200'}`}>
                       {data.bias20ma > 0 ? '+' : ''}{data.bias20ma}%
                     </div>
                   </div>

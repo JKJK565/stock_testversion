@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import { useState, useEffect, useMemo } from 'react';
 import {
   X,
   Sparkles,
@@ -6,25 +6,18 @@ import {
   TrendingDown,
   ShieldAlert,
   BarChart3,
-  DollarSign,
   Activity,
-  Layers,
   Building2,
-  Calendar,
   AlertTriangle,
-  CheckCircle2,
   Check,
   Plus,
   RefreshCw,
   Clock,
-  Briefcase,
-  PieChart,
   ArrowUpRight,
   ArrowDownRight,
-  ShieldCheck,
   Eye,
 } from 'lucide-react';
-import { StockDetailResponse, BrokerTradeItem } from '../types/stock';
+import { StockDetailResponse } from '../types/stock';
 import { fetchStockDetail } from '../services/stockApi';
 
 interface StockDetailModalProps {
@@ -62,17 +55,6 @@ export function StockDetailModal({
   const [error, setError] = useState<string | null>(null);
   const [watchRadarNotice, setWatchRadarNotice] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<'topVolume' | 'topBuy' | 'topSell' | 'institutional' | 'prices'>('topVolume');
-
-  // Helper to translate institutional names to Chinese
-  const getInstitutionalNameZh = (name: string): string => {
-    if (/Foreign_Investor|外資/i.test(name)) return '外資';
-    if (/Foreign_Dealer_Self|外資自營商/i.test(name)) return '外資自營商';
-    if (/Investment_Trust|Trust|投信/i.test(name)) return '投信';
-    if (/Dealer_self|自營商自行買賣/i.test(name)) return '自營商(自行買賣)';
-    if (/Dealer_Hedging|自營商避險/i.test(name)) return '自營商(避險)';
-    if (/Dealer|自營商/i.test(name)) return '自營商';
-    return name || '法人';
-  };
 
   // Group institutional chips by date and aggregate Foreign, Trust, Dealer
   const dailyChips = useMemo(() => {

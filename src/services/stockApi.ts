@@ -231,23 +231,6 @@ export async function fetchWatchlistMorningBriefing(
 }
 
 /**
- * Fetch Watch Radar list (積極觀察清單)
- */
-export async function fetchWatchRadarList(): Promise<WatchRadarItem[] | null> {
-  try {
-    const res = await fetch('/api/user/watch-radar', {
-      headers: { Accept: 'application/json' },
-    });
-    if (!res.ok) return null;
-    const data = await res.json();
-    return Array.isArray(data?.watchRadarList) ? data.watchRadarList : [];
-  } catch (err) {
-    console.error('Failed to fetch watch radar list:', err);
-    return null;
-  }
-}
-
-/**
  * Persist Watch Radar list to server / Supabase
  */
 export async function saveWatchRadarListToServer(watchRadarList: WatchRadarItem[]): Promise<boolean> {

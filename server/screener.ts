@@ -456,13 +456,11 @@ export interface TurnaroundStockHistory {
 // In-Memory Caches & True Singleflight In-Flight Locks (prevents cold-start duplicate scans / 512MB OOM)
 export let screenerCache: { data: ScreenerResponse; cachedAt: number; expireAt: number } | null = null;
 export const SCREENER_CACHE_TTL_MS = 30 * 60 * 1000; // 30 minutes cache for screener
-let isScreenerRunning = false;
 let screenerInFlight: Promise<ScreenerResponse> | null = null;
 export let lastScreenerRunTime = 0;
 
 export let turnaroundCache: { data: TurnaroundScreenerResponse; cachedAt: number; expireAt: number } | null = null;
 export const TURNAROUND_CACHE_TTL_MS = 30 * 60 * 1000; // 30 minutes cache
-let isTurnaroundRunning = false;
 let turnaroundInFlight: Promise<TurnaroundScreenerResponse> | null = null;
 export let lastTurnaroundRunTime = 0;
 
@@ -1005,7 +1003,7 @@ export function calculateEntryTactic(params: {
   stopLossPrice: number;
   targetPrice: number;
 } {
-  const { price, ma5, ma10, ma20, weeklyLow, changePercent, bias20ma, isBullishMa, isVolumeExpanding } = params;
+  const { price, ma5, ma10, ma20, changePercent, bias20ma, isBullishMa, isVolumeExpanding } = params;
 
   let entryTactic: EntryTactic;
   let entryTacticLabel: string;
@@ -1345,7 +1343,6 @@ async function executeScanAllMarketTrustBuys(marketRegime?: MarketRegime): Promi
           ? 'FOREIGN_LOCKED'
           : 'TRUST_ADOPTED';
       const isChipQualified = ((c.trustNet10d ?? 0) >= 300 || isForeignLocked) && (c.instNet5d ?? 0) > 0;
-      const isAlphaResilient = alphaToday > 0;
       const isOverheated = bias20ma > 12.0;
 
       // v3.6.0 & v4.0.0 自動判定持有週期與出場線
@@ -1491,8 +1488,8 @@ async function executeScanAllMarketTrustBuys(marketRegime?: MarketRegime): Promi
       // v5.5.0 市場結構 (+8) 與週線距上週高點 (+6 / -8) 加減分（維持 0~100）
       let finalBuyRating = applyMarketStructureScoreAdjustment(buyRating, marketStructure, changePercent);
 
-      // v5.6.3 過熱封頂規則：OVERHEATED_WAIT（20MA 乖離 > 12%）評分封頂 69 分，嚴禁給出高分買進評級
-      if (momentumEval.status === 'OVERHEATED_WAIT' && finalBuyRating.score > 69) {
+      // v5.6.3 過熱封頂規則：OVERHEATED_WAIT 或 20MA 乖離 > 12%（含收黑K成 WATCH_ONLY）評分一律封頂 69 分，嚴禁給出高分買進評級
+      if ((momentumEval.status === 'OVERHEATED_WAIT' || bias20ma > 12.0) && finalBuyRating.score > 69) {
         const cappedScore = 69;
         const b = { ...finalBuyRating.breakdown };
         let excess = Math.max(0, b.chip + b.tech + b.safety + b.momentum - cappedScore);
@@ -1523,7 +1520,7 @@ async function executeScanAllMarketTrustBuys(marketRegime?: MarketRegime): Promi
           stars: '☆',
           breakdown: b,
         };
-      } else if (momentumEval.status === 'OVERHEATED_WAIT') {
+      } else if (momentumEval.status === 'OVERHEATED_WAIT' || bias20ma > 12.0) {
         finalBuyRating = {
           ...finalBuyRating,
           level: 'HOLD_WATCH',
@@ -2142,10 +2139,7 @@ export function classifyTurnaroundTier(params: {
       turnaroundTier: 'RIGHT_BUY',
       turnaroundTierLabel: '🟢 右側正式買點',
       holdingPeriodLabel: '🌊 波段 2~4 週',
-      trailingStopLabel:
-        atr20 && atr20 > 0
-          ? `2x ATR20 / -8% 硬停損 ($${hardStop.toFixed(1)})`
-          : `20MA-3% ($${(ma20 * 0.97).toFixed(1)}) / -8% 硬停損`,
+      trailingStopLabel: `2×ATR20 / -8% 硬停損 ($${hardStop.toFixed(1)})`,
       trailingStopPrice: hardStop,
       positionSizingHint: '標準波段倉位',
       isTurnaroundMatched: true,
@@ -2198,8 +2192,6 @@ export function classifyTurnaroundTier(params: {
     isSafeBottom: false,
   };
 }
-
-export const evaluateTurnaroundTier = classifyTurnaroundTier;
 
 /**
  * 依據 turnaroundTier 統一決定價值轉型卡片之進場戰術、買點、停損與行動建議文案，避免上下半部自相矛盾
@@ -2774,8 +2766,6 @@ export async function scanTurnaroundFallback(todayTaipeiDate: string, isIntraday
   return qualifiedResults;
 }
 
-export const scanTurnaroundStocksFallback = scanTurnaroundFallback;
-
 export async function scanTurnaroundStocks(): Promise<TurnaroundStockItem[]> {
   const {
     getTaipeiMarketStatus,
@@ -3299,7 +3289,6 @@ export async function getScreenerData(force = false): Promise<ScreenerResponse> 
     return screenerInFlight;
   }
 
-  isScreenerRunning = true;
   lastScreenerRunTime = now;
 
   screenerInFlight = (async () => {
@@ -3336,7 +3325,6 @@ export async function getScreenerData(force = false): Promise<ScreenerResponse> 
 
       return responseData;
     } finally {
-      isScreenerRunning = false;
       screenerInFlight = null;
     }
   })();
@@ -3364,7 +3352,6 @@ export async function getTurnaroundData(force = false): Promise<TurnaroundScreen
     return turnaroundInFlight;
   }
 
-  isTurnaroundRunning = true;
   lastTurnaroundRunTime = now;
 
   turnaroundInFlight = (async () => {
@@ -3430,7 +3417,6 @@ export async function getTurnaroundData(force = false): Promise<TurnaroundScreen
 
       return responseData;
     } finally {
-      isTurnaroundRunning = false;
       turnaroundInFlight = null;
     }
   })();
