@@ -251,6 +251,8 @@ export interface ScreenerStockItem {
   isKdGoldenCrossLow?: boolean;
   // v5.5.0 客觀量化市場結構 (HH/HL、結構破壞) 與週線距上週高點距離
   marketStructure?: MarketStructureResult;
+  // v5.6.2 最新已公告單月營收年增率 YoY%（強勢動能選股必要硬門檻：> 0%）
+  revenueYoY?: number;
 }
 
 export interface HotSectorItem {
@@ -987,6 +989,7 @@ export function calculateEntryTactic(params: {
   isVolumeExpanding: boolean;
   trustNetLots?: number;
   revenueYoY?: number;
+  atr20?: number;
 }): {
   entryTactic: EntryTactic;
   entryTacticLabel: string;
@@ -1062,8 +1065,8 @@ export function calculateEntryTactic(params: {
     entryActionNote = `均線區間整理蓄勢中，建議於 20MA ($${ma20.toFixed(1)}) 附近支撐位階分批佈局。`;
   }
 
-  // v5.2.0 全站唯一初始硬停損純函式（computeInitialStopLoss）
-  const stopLossPrice = computeInitialStopLoss({ price, ma20 });
+  // v5.6.1 全站唯一初始硬停損純函式（computeInitialStopLoss，納入 atr20 動態空間）
+  const stopLossPrice = computeInitialStopLoss({ price, ma20, atr20: params.atr20 });
   let targetPrice: number;
 
   if (entryTactic === 'EARLY_REBOUND') {
@@ -1127,16 +1130,36 @@ async function executeScanAllMarketTrustBuys(marketRegime?: MarketRegime): Promi
   const todayTaipeiDate = marketStatus.dateString;
   const isBearBrake = Boolean(marketRegime?.isBearMarketBrake);
 
-  // 1. 籌碼基底與官方處置股清單（並行讀取快取，處置股直接剔除不列入推薦與觀察池）
-  const [candidates, dispositionMap] = await Promise.all([
+  // 1. 籌碼基底、官方處置股清單與全市場最新單月營收快照（並行讀取快取，處置股直接剔除不列入推薦與觀察池）
+  const [candidates, dispositionMap, allMarketRevenueList] = await Promise.all([
     getCachedOrFreshTrustBuys(!isIntraday),
     fetchDispositionStockMap().catch(() => new Map<string, { symbol: string; period: string; reason: string }>()),
+    fetchAllMarketLatestRevenue().catch(() => [] as MarketRevenueSnapshot[]),
   ]);
 
-  // 【核心過濾 1】：嚴格剔除黑名單、官方處置股與金融保險個股，並排除假突破/法人倒貨股；v4.0.0 納入外資連續鎖碼候選池
+  const revenueSnapshotMap = new Map<string, MarketRevenueSnapshot>();
+  for (const rev of allMarketRevenueList) {
+    if (rev && rev.code) {
+      revenueSnapshotMap.set(rev.code, rev);
+    }
+  }
+
+  // 【核心過濾 1】：嚴格剔除黑名單、官方處置股與金融保險個股，並執行 v5.6.2「籌碼＋月營收」必要硬門檻
   const validCandidates = candidates.filter((c) => {
     if (isBlacklistedStock(c.code, c.name) || isFinancialStock(c.code, c.name)) return false;
     if (dispositionMap.has(c.code)) return false;
+    // v5.6.2 籌碼必要硬門檻：近 10 日投信淨買超 > 0 或 近 5 日外資淨買超 > 0
+    if (!((c.trustNet10d ?? 0) > 0 || (c.foreignNet5d ?? 0) > 0)) return false;
+    // v5.6.2 月營收必要硬門檻：最新已公告單月營收年增率必須 > 0%（查無營收資料則略過不入選）
+    const revSnap = revenueSnapshotMap.get(c.code);
+    if (
+      !revSnap ||
+      typeof revSnap.revenueYoY !== 'number' ||
+      !Number.isFinite(revSnap.revenueYoY) ||
+      revSnap.revenueYoY <= 0
+    ) {
+      return false;
+    }
     const isForeignLocked = (c.consecutiveForeignDays ?? 0) >= 2 && (c.foreignNet5d ?? 0) >= 1500;
     // 嚴格確保符合「投信買超/10日>=300張」或「外資連買>=2日且5日>=1,500張」
     if (c.day2TrustLots <= 0 && c.trustNet10d < 300 && !isForeignLocked) return false;
@@ -1384,6 +1407,9 @@ async function executeScanAllMarketTrustBuys(marketRegime?: MarketRegime): Promi
         curClose >= ma20 &&
         (isVolumeExpanding || (volRatioVal >= 1.5 && isRedCandlePositive));
 
+      const revSnap = revenueSnapshotMap.get(c.code);
+      const revenueYoY = revSnap && Number.isFinite(revSnap.revenueYoY) ? revSnap.revenueYoY : undefined;
+
       const entryInfo = calculateEntryTactic({
         price: curClose,
         ma5,
@@ -1395,6 +1421,8 @@ async function executeScanAllMarketTrustBuys(marketRegime?: MarketRegime): Promi
         isBullishMa,
         isVolumeExpanding,
         trustNetLots: c.day2TrustLots,
+        revenueYoY,
+        atr20,
       });
 
       const settledVolLots =
@@ -1515,6 +1543,7 @@ async function executeScanAllMarketTrustBuys(marketRegime?: MarketRegime): Promi
         kdD: kd9.d,
         isKdGoldenCrossLow: kd9.isKdGoldenCrossLow,
         marketStructure,
+        revenueYoY,
       };
 
       results.push(item);
@@ -1523,11 +1552,15 @@ async function executeScanAllMarketTrustBuys(marketRegime?: MarketRegime): Promi
     }
   }
 
-  // 核心安全過濾：剔除跌破 20MA (BEARISH_BROKEN)、空頭/結構破壞與評分低於 50 分的弱勢標的（保留 EARLY_REBOUND 早期反彈觀察標的）
+  // 核心安全過濾：剔除跌破 20MA (BEARISH_BROKEN)、空頭/結構破壞、評分低於 50 分，並雙重確認 v5.6.2「籌碼＋月營收 > 0%」必要硬門檻（保留 EARLY_REBOUND 早期反彈觀察標的）
   const qualifiedList = results.filter(
     (s) =>
       s.marketStructure?.state !== 'DOWNTREND' &&
       s.marketStructure?.state !== 'BREAKDOWN' &&
+      ((s.trustNet10d ?? 0) > 0 || (s.foreignNet5d ?? 0) > 0) &&
+      typeof s.revenueYoY === 'number' &&
+      Number.isFinite(s.revenueYoY) &&
+      s.revenueYoY > 0 &&
       (s.entryTactic === 'EARLY_REBOUND' || (s.entryTactic !== 'BEARISH_BROKEN' && s.price >= s.ma20)) &&
       (s.buyRatingScore ?? 0) >= 50
   );
@@ -1846,7 +1879,7 @@ export function saveTurnaroundHistCache() {
   }
 }
 
-// 核心主流流動性觀察池（涵蓋台股主流電子、重電、半導體與轉機題材的非黑名單代表股清單）
+// 核心主流流動性觀察池（v5.6.1：僅保留電子／半導體／AI 伺服器／重電綠能／光電零組件主流股，移除水泥、塑化、鋼鐵、紡織、汽車、航運與傳統製鞋自行車）
 export const TURNAROUND_FALLBACK_CANDIDATE_CODES = [
   // AI 伺服器與周邊
   '2317', '2382', '3231', '2356', '2308', '3037', '8046', '3017', '3324', '4938',
@@ -1854,14 +1887,12 @@ export const TURNAROUND_FALLBACK_CANDIDATE_CODES = [
   // 重電、電線電纜、儲能綠能
   '1513', '1519', '1504', '1514', '1605', '1609', '1503',
   // 半導體與關鍵零組件、封裝、IC 設計
-  '2344', '2337', '2408', '5347', '6488', '5483', '6770', '8069', '6176', '3533',
+  '2330', '2344', '2337', '2408', '5347', '6488', '5483', '6770', '8069', '6176', '3533',
   '3711', '2449', '6274', '3035', '3443', '6442', '3131', '3583', '6187', '6805',
   '8299', '2327', '2455', '3008', '2368', '6269', '3044', '6278', '1815', '2454',
   '3034', '2379', '3596', '3529', '4966', '6531', '3661',
-  // 光電面板、低基期傳產/轉機/航運
-  '2409', '3481', '6116', '1303', '1301', '1326', '2002', '1101', '1102',
-  '1402', '9904', '9914', '9921', '2201', '2204', '2603', '2609', '2615', '2605',
-  '2606', '1476', '1477', '9910', '9938', '2355', '3014', '2363', '4919', '6239'
+  // 光電面板與電子零組件
+  '2409', '3481', '6116', '2355', '3014', '2363', '4919', '6239',
 ];
 
 /**
@@ -1961,6 +1992,7 @@ export function classifyTurnaroundTier(params: {
   isAtrPass: boolean;
   foreignNet5d: number;
   trustNet5d: number;
+  atr20?: number;
 }): {
   turnaroundTier: TurnaroundTier;
   turnaroundTierLabel: string;
@@ -1988,6 +2020,7 @@ export function classifyTurnaroundTier(params: {
     isAtrPass,
     foreignNet5d,
     trustNet5d,
+    atr20,
   } = params;
 
   // 20MA 5日斜率 >= -0.3% (走平或翻揚)
@@ -2023,7 +2056,7 @@ export function classifyTurnaroundTier(params: {
   if (coreFundamentalsPass && curPrice >= ma20 && isMa20FlatOrRising5d) {
     // v4.2.0 乖離過熱防呆鐵律：凡 20MA 正乖離 > 10.0%，嚴禁標示為 RIGHT_BUY，強制降級為 WATCH_POOL
     if (bias20ma > 10.0) {
-      const hardStop = computeInitialStopLoss({ price: curPrice, ma20 });
+      const hardStop = computeInitialStopLoss({ price: curPrice, ma20, atr20 });
       return {
         turnaroundTier: 'WATCH_POOL',
         turnaroundTierLabel: '⚠️ 正乖離過大・嚴禁追高 (觀察池)',
@@ -2037,12 +2070,15 @@ export function classifyTurnaroundTier(params: {
     }
 
     // 第一級：🟢 右側正式買點
-    const hardStop = computeInitialStopLoss({ price: curPrice, ma20 });
+    const hardStop = computeInitialStopLoss({ price: curPrice, ma20, atr20 });
     return {
       turnaroundTier: 'RIGHT_BUY',
       turnaroundTierLabel: '🟢 右側正式買點',
       holdingPeriodLabel: '🌊 波段 2~4 週',
-      trailingStopLabel: `20MA-3% ($${(ma20 * 0.97).toFixed(1)}) / -8% 硬停損`,
+      trailingStopLabel:
+        atr20 && atr20 > 0
+          ? `2x ATR20 / -8% 硬停損 ($${hardStop.toFixed(1)})`
+          : `20MA-3% ($${(ma20 * 0.97).toFixed(1)}) / -8% 硬停損`,
       trailingStopPrice: hardStop,
       positionSizingHint: '標準波段倉位',
       isTurnaroundMatched: true,
@@ -2071,7 +2107,7 @@ export function classifyTurnaroundTier(params: {
 
   // 第三級：⏳ 基本面觀察池
   if (ma20 > 0 && curPrice >= ma20) {
-    const hardStop = computeInitialStopLoss({ price: curPrice, ma20 });
+    const hardStop = computeInitialStopLoss({ price: curPrice, ma20, atr20 });
     return {
       turnaroundTier: 'WATCH_POOL',
       turnaroundTierLabel: '⏳ 短線回檔測試中 (觀察池)',
@@ -2115,6 +2151,7 @@ export function calculateTurnaroundEntryTactic(params: {
   isBullishMa: boolean;
   isVolumeExpanding: boolean;
   revenueYoY?: number;
+  atr20?: number;
 }): {
   entryTactic: EntryTactic;
   entryTacticLabel: string;
@@ -2134,6 +2171,7 @@ export function calculateTurnaroundEntryTactic(params: {
     isBullishMa: params.isBullishMa,
     isVolumeExpanding: params.isVolumeExpanding,
     revenueYoY: params.revenueYoY,
+    atr20: params.atr20,
   });
 
   if (params.turnaroundTier === 'RIGHT_BUY') {
@@ -2450,6 +2488,7 @@ export async function scanTurnaroundFallback(todayTaipeiDate: string, isIntraday
         isAtrPass,
         foreignNet5d: inst5d.foreignNet5d,
         trustNet5d: inst5d.trustNet5d,
+        atr20: item.atr20,
       });
 
       const rsi14 = calculateRSI14(kCloses, item.curPrice);
@@ -2479,6 +2518,7 @@ export async function scanTurnaroundFallback(todayTaipeiDate: string, isIntraday
         isBullishMa,
         isVolumeExpanding: false,
         revenueYoY,
+        atr20: item.atr20,
       });
 
       const latestVol = item.klines.volumes[item.klines.volumes.length - 1] || item.volumeAvg5d;
@@ -2888,6 +2928,7 @@ export async function scanTurnaroundStocks(): Promise<TurnaroundStockItem[]> {
         isAtrPass,
         foreignNet5d: inst5d.foreignNet5d,
         trustNet5d: inst5d.trustNet5d,
+        atr20,
       });
 
       const ma10 = calculateMovingAverage(cached.closes, 10, curPrice, isIntraday, cached.lastDataDate, todayTaipeiDate);
@@ -2933,6 +2974,7 @@ export async function scanTurnaroundStocks(): Promise<TurnaroundStockItem[]> {
         isBullishMa,
         isVolumeExpanding,
         revenueYoY: cached.revenueYoY,
+        atr20,
       });
 
       const settledVolLots =

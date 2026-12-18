@@ -572,6 +572,14 @@ function isBlacklistedStock(code: string, rawName?: string): boolean {
   if (/建設|營造|地產|雋揚|潤隆|興富發|遠雄|冠德|華固|長虹|皇翔|基泰|達麗|欣陸|總太|櫻花建|國建|海悅/.test(name)) return true;
   if (/開發/.test(name) && !/電子|光電|半導體|通訊|電信|綠能|重電|科技/.test(officialIndustry)) return true;
 
+  // 5. 🚫 v5.6.1 排除傳統原物料與低動能傳產類股（2022–2026 五年回測驗證）：
+  //    水泥(11xx)、食品(12xx)、塑膠(13xx)、紡織(14xx)、造紙(19xx)、鋼鐵(20xx)、橡膠(21xx)、汽車(22xx)、航運(26xx)、傳統製鞋/自行車等(99xx)
+  const traditionalPrefixes = ['11', '12', '13', '14', '19', '20', '21', '22', '26', '99'];
+  if (traditionalPrefixes.some((p) => code.startsWith(p))) return true;
+  if (/水泥工業|食品工業|塑膠工業|紡織纖維|造紙工業|鋼鐵工業|橡膠工業|汽車工業|航運業/.test(officialIndustry)) {
+    return true;
+  }
+
   return false;
 }
 
@@ -3255,11 +3263,13 @@ app.post('/api/user/watch-radar', async (req: Request, res: Response) => {
       const stopLoss = Number(item?.stopLossPrice || 0);
       if (targetEntry > 0 && (stopLoss <= 0 || stopLoss >= targetEntry)) {
         const rawMa20 = Number(item?.ma20);
+        const rawAtr20 = Number(item?.atr20);
         return {
           ...item,
           stopLossPrice: computeInitialStopLoss({
             price: targetEntry,
             ma20: Number.isFinite(rawMa20) && rawMa20 > 0 ? rawMa20 : undefined,
+            atr20: Number.isFinite(rawAtr20) && rawAtr20 > 0 ? rawAtr20 : undefined,
           }),
         };
       }
@@ -3547,8 +3557,12 @@ app.get('/api/stocks/:symbol', async (req: Request, res: Response) => {
         : `⚠️ 高當沖/隔日沖籌碼凌亂（${shortTermBrokersSelling.join('、')}淨賣超${dayTradingRatio !== null ? `・當沖率 ${dayTradingRatio.toFixed(1)}%` : ''}）`
       : undefined;
 
-    // v5.2.0 全站唯一初始硬停損純函式
-    const unifiedStopLossPrice = computeInitialStopLoss({ price: curPrice, ma20 });
+    // v5.6.1 全站唯一初始硬停損純函式（納入 ATR20 動態空間與 -8% 硬下限）
+    const unifiedStopLossPrice = computeInitialStopLoss({
+      price: curPrice,
+      ma20,
+      atr20: atr20 > 0 ? atr20 : undefined,
+    });
     const officialDisposition = dispositionMap.get(symbol) || null;
 
     // v5.5.0 客觀量化市場結構 (HH/HL、結構破壞) 與週線距上週高點距離（完全重用已清洗日 K，零額外額度）
@@ -4207,7 +4221,7 @@ app.get('/api/line/test-taiex-levels', async (req: Request, res: Response) => {
 app.get('/api/health', (_req: Request, res: Response) => {
   res.json({
     status: 'ok',
-    version: '5.6.0',
+    version: '5.6.2',
     uptime: process.uptime(),
     timestamp: new Date().toISOString(),
   });

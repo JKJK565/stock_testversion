@@ -1,11 +1,12 @@
 // =========================================================================
-// 全站唯一出場規則純函式模組 (v5.2.0)
+// 全站唯一出場規則純函式模組 (v5.6.2)
 // 純數學計算、零網路請求、零全域狀態，前後端與未來回測共用
 // =========================================================================
 
 export interface InitialStopLossParams {
   price: number;
   ma20?: number | null;
+  atr20?: number | null;
 }
 
 export type ExitStopStage = 'INITIAL' | 'BREAKEVEN' | 'TRAILING';
@@ -33,23 +34,29 @@ export interface PositionExitEvaluation {
 }
 
 /**
- * 統一全站初始硬停損計算：
- * - 基準停損：ma20 > 0 ? Math.min(ma20 * 0.97, price * 0.95) : price * 0.95
- * - 硬性下限：不低於 price * 0.92（最大初始停損鎖死在 -8% 以內）
+ * 統一全站初始硬停損計算 (v5.6.1)：
+ * - 若傳入有效 atr20 > 0：Math.max(price * 0.92, price - 2 * atr20)（依個股波動度給空間，硬下限維持 -8%）
+ * - 若未傳入 atr20：退回原有 Math.max(Math.min(ma20 * 0.97, price * 0.95), price * 0.92)
  * - 防呆保證：回傳值永遠嚴格小於 price（四捨五入至小數第 2 位）
  */
-export function computeInitialStopLoss({ price, ma20 }: InitialStopLossParams): number {
+export function computeInitialStopLoss({ price, ma20, atr20 }: InitialStopLossParams): number {
   if (!Number.isFinite(price) || price <= 0) {
     return 0;
   }
 
-  const hasValidMa20 = typeof ma20 === 'number' && Number.isFinite(ma20) && ma20 > 0;
-  const rawStop = hasValidMa20
-    ? Math.min(ma20 * 0.97, price * 0.95)
-    : price * 0.95;
-
   const floor8Pct = price * 0.92;
-  let boundedStop = Math.max(rawStop, floor8Pct);
+  const hasValidAtr20 = typeof atr20 === 'number' && Number.isFinite(atr20) && atr20 > 0;
+
+  let boundedStop: number;
+  if (hasValidAtr20) {
+    boundedStop = Math.max(floor8Pct, price - 2 * atr20);
+  } else {
+    const hasValidMa20 = typeof ma20 === 'number' && Number.isFinite(ma20) && ma20 > 0;
+    const rawStop = hasValidMa20
+      ? Math.min(ma20 * 0.97, price * 0.95)
+      : price * 0.95;
+    boundedStop = Math.max(rawStop, floor8Pct);
+  }
 
   if (boundedStop >= price) {
     boundedStop = price * 0.95;
@@ -63,10 +70,10 @@ export function computeInitialStopLoss({ price, ma20 }: InitialStopLossParams): 
 }
 
 /**
- * 評估持股部位之動態防守價與出場訊號：
+ * 評估持股部位之動態防守價與出場訊號 (v5.6.2)：
  * - 保本上移 (Breakeven)：波段曾獲利達 +8% (highest >= entry * 1.08) → 防守價上移至至少 entry * 1.005
  * - 移動停利 (Trailing Stop)：波段曾獲利達 +15% (highest >= entry * 1.15) → 防守價上移至 max(entry * 1.005, highest * 0.93)
- * - 時間停損 (Time Stop)：持有 >= 7 交易日且在成本 ±2% 內盤整
+ * - 時間停損 (Time Stop)：持有 >= 15 個交易日且在成本 ±2% 內盤整
  */
 export function evaluatePositionExit({
   entryPrice,
@@ -131,7 +138,7 @@ export function evaluatePositionExit({
   }
 
   if (
-    safeDays >= 7 &&
+    safeDays >= 15 &&
     safeEntry > 0 &&
     Math.abs((safeCurrent - safeEntry) / safeEntry) <= 0.02
   ) {
@@ -139,7 +146,7 @@ export function evaluatePositionExit({
       effectiveStopPrice,
       stopStage,
       exitSignal: 'TIME_STOP',
-      exitReason: '持有滿 7 個交易日仍在成本 ±2% 內盤整，資金效率偏低建議換股',
+      exitReason: '持有滿 15 個交易日仍在成本 ±2% 內盤整，資金效率偏低建議換股',
     };
   }
 

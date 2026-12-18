@@ -182,6 +182,8 @@ export interface ScreenerStockItem {
   isKdGoldenCrossLow?: boolean;
   // v5.5.0 客觀量化市場結構與週線距上週高點距離
   marketStructure?: MarketStructureResult | null;
+  // v5.6.2 最新已公告單月營收年增率 YoY%
+  revenueYoY?: number;
 }
 
 export type MarketStructureState =

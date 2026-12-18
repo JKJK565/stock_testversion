@@ -873,7 +873,7 @@ export function WatchlistView({
                 const grossReturnPct = costTotal > 0 ? Number(((grossPL / costTotal) * 100).toFixed(2)) : 0;
                 const netReturnPct = costTotal > 0 ? Number(((netPL / costTotal) * 100).toFixed(2)) : 0;
 
-                // v5.0.0 時間停損提醒：持有 >= 7 天且未實現報酬率介於 -2% ~ +2%（僅紀律提示，不觸發自動賣出）
+                // v5.6.2 時間停損提醒：持有滿 15 個交易日且未實現報酬率介於 -2% ~ +2%（僅紀律提示，不觸發自動賣出）
                 const holdingCalendarDays = (() => {
                   if (item.entryDate) {
                     const parsed = new Date(item.entryDate).getTime();
@@ -883,8 +883,9 @@ export function WatchlistView({
                   }
                   return item.holdingTradingDays ?? 0;
                 })();
+                const holdingDaysForTimeStop = item.holdingTradingDays ?? holdingCalendarDays;
                 const isTimeStopStagnant =
-                  holdingCalendarDays >= 7 && netReturnPct >= -2 && netReturnPct <= 2;
+                  holdingDaysForTimeStop >= 15 && netReturnPct >= -2 && netReturnPct <= 2;
 
                 // v5.2.0 統一出場規則：動態保本上移 (+8%) 與移動停利 (+15%) 狀態計算
                 const exitEval = evaluatePositionExit({
@@ -1031,11 +1032,11 @@ export function WatchlistView({
                       </div>
                     </div>
 
-                    {/* v5.0.0 時間停損提醒標籤（僅紀律提醒，不自動賣出） */}
+                    {/* v5.6.2 時間停損提醒標籤（滿 15 交易日僅紀律提醒，不自動賣出） */}
                     {isTimeStopStagnant && (
                       <div className="px-3 py-2 rounded-xl bg-amber-500/15 border border-amber-500/50 text-amber-200 text-xs font-bold flex items-center gap-2">
                         <span>
-                          ⏳ 持有 {holdingCalendarDays} 天動能停滯（±2% 內）・建議評估換股提升資金效率
+                          ⏳ 持有滿 {holdingDaysForTimeStop} {item.holdingTradingDays ? '個交易日' : '天'}仍在成本 ±2% 內盤整（時間停損門檻 15 交易日）・建議評估換股提升資金效率
                         </span>
                       </div>
                     )}
