@@ -466,12 +466,17 @@ export function StockStrategyAuditModal({
                   </div>
                   <span
                     className={`text-xs px-2.5 py-0.5 rounded-full font-bold border ${
-                      data.turnaround.isMatched
+                      data.turnaround.turnaroundTier === 'RIGHT_BUY'
+                        ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-400'
+                        : data.turnaround.turnaroundTier === 'LEFT_PROBE'
+                        ? 'bg-amber-500/15 border-amber-500/40 text-amber-300'
+                        : data.turnaround.isMatched
                         ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-400'
                         : 'bg-slate-800 border-slate-700 text-slate-400'
                     }`}
                   >
-                    {data.turnaround.isMatched ? '✅ 符合策略標準' : '❌ 未達標'}
+                    {data.turnaround.turnaroundTierLabel ||
+                      (data.turnaround.isMatched ? '✅ 符合策略標準' : '❌ 未達標')}
                   </span>
                 </div>
 

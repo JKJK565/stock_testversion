@@ -49,6 +49,7 @@ export type {
 
 import { computeInitialStopLoss } from './server/exits';
 import { evaluateMomentumSignal } from './server/momentumEngine';
+import { evaluateTurnaroundSignal } from './server/turnaroundEngine';
 import {
   sanitizeAndAdjustKlines,
   type KlineSource,
@@ -56,6 +57,7 @@ import {
   type SanitizedKlineBar,
 } from './server/klineGuard';
 import { analyzeMarketStructure } from './server/marketStructure';
+import { registerSectorFlowDeps } from './server/sectorFlow';
 
 import {
   registerBriefingDeps,
@@ -174,6 +176,13 @@ registerBriefingDeps({
   estimateIntradayVolume,
   getTurnaroundCachedRevenueYoY: (symbol: string) => turnaroundHistCache.get(symbol)?.revenueYoY,
   fetchDispositionStockMap,
+});
+registerSectorFlowDeps({
+  getStockName,
+  isBlacklistedStock,
+  getStockIndustryTheme,
+  fetchWithTimeout,
+  safeParseJsonResponse,
 });
 registerLineNotifierDeps({
   getTaipeiDateString,
@@ -3801,6 +3810,12 @@ app.get('/api/stocks/:symbol/strategy-audit', async (req: Request, res: Response
         : (hasToday || !isIntraday) && lastBar && Number(lastBar.max || 0) > 0
         ? Math.max(Number(lastBar.max), curPrice)
         : curPrice;
+    const todayLow =
+      misQuote?.low && misQuote.low > 0
+        ? Math.min(misQuote.low, curPrice)
+        : (hasToday || !isIntraday) && lastBar && Number(lastBar.min || 0) > 0
+        ? Math.min(Number(lastBar.min), curPrice)
+        : curPrice;
 
     // 一年高低點與位階（統一四捨五入至小數第 2 位避免浮點殘留）
     const yearHigh = Number((histHighs.length > 0 ? Math.max(...histHighs, curPrice) : curPrice).toFixed(2));
@@ -3812,6 +3827,7 @@ app.get('/api/stocks/:symbol/strategy-audit', async (req: Request, res: Response
     let trustNetLotsToday = 0;
     let foreignNetLotsToday = 0;
     let trustNetLots10d = 0;
+    let trustNetLots5d = 0;
     let foreignNetLots5d = 0;
     const chipsRows = Array.isArray(chipsRes?.data) ? chipsRes.data : [];
 
@@ -3828,6 +3844,9 @@ app.get('/api/stocks/:symbol/strategy-audit', async (req: Request, res: Response
         if (r.name === 'Investment_Trust') {
           if (last10Dates.includes(r.date)) {
             trustNetLots10d += netLots;
+          }
+          if (last5Dates.includes(r.date)) {
+            trustNetLots5d += netLots;
           }
           if (r.date === latestDate) {
             trustNetLotsToday += netLots;
@@ -3946,52 +3965,43 @@ app.get('/api/stocks/:symbol/strategy-audit', async (req: Request, res: Response
     const momentumVerdict = momentumEval.verdict;
 
     // -------------------------------------------------------------------------
-    // 2. 低基期價值轉型策略審查
+    // 2. 低基期價值轉型策略審查（v5.6.5 統一呼叫 server/turnaroundEngine.ts）
     // -------------------------------------------------------------------------
     const isLowBase = positionPct <= 35.0;
-    const isSafeBottom = curPrice >= ma20 && (isMa20FlatOrRising || (curPrice >= ma5 && changePercent > 0));
-    const isRevGrowing = revenueYoY >= 8.0;
+    const isRevGrowing = hasMatchedRevenueYoY && revenueYoY >= 8.0;
     const isProfitable = eps4Q !== null && eps4Q > 0;
-    const isTurnaroundMatched = isLowBase && isSafeBottom && isRevGrowing && isProfitable;
+    const isLiquidityPass = passesLiquidityFilter(curPrice, volumeAvg5d);
+    const isAtrPass = atrPct >= 2.2;
 
-    const turnaroundChecks = [
-      {
-        name: '近一年價格位階',
-        target: '位階 <= 35% (近一年相對低檔區間)',
-        actual: `位階 ${positionPct}% (近一年最高 $${yearHigh} / 最低 $${yearLow})`,
-        passed: isLowBase,
-      },
-      {
-        name: '20MA 打底安全閥',
-        target: '現價站上 20MA 且均線走平或站上5MA反彈',
-        actual: `現價 $${curPrice} / 20MA $${ma20} (${curPrice >= ma20 ? '已站上' : '跌破'}，${isSafeBottom ? '符合打底閥' : isMa20FlatOrRising ? '均線走平微揚' : '均線扣高下彎'})`,
-        passed: isSafeBottom,
-      },
-      {
-        name: '最新單月營收年增率',
-        target: '營收 YoY >= +8% (脫離基本面谷底)',
-        actual: `最新單月營收 YoY ${revenueYoY >= 0 ? '+' : ''}${revenueYoY}%`,
-        passed: isRevGrowing,
-      },
-      {
-        name: '近四季累計獲利能力',
-        target: '近四季累計 EPS > 0 元 (賺錢無虧損)',
-        actual: eps4Q !== null ? `近四季累計 EPS ${eps4Q > 0 ? '+' : ''}${eps4Q} 元` : '查無虧損資訊 (無獲利警訊)',
-        passed: isProfitable,
-      },
-    ];
+    const turnaroundEval = evaluateTurnaroundSignal({
+      curPrice,
+      openPrice,
+      todayLow,
+      changePercent,
+      ma5,
+      ma20,
+      closes: histCloses,
+      lows: histLows,
+      hasTodayInHistory: hasToday,
+      isLowBase,
+      isProfitable,
+      isRevGrowing,
+      isLiquidityPass,
+      isAtrPass,
+      foreignNet5d: foreignNetLots5d,
+      trustNet5d: trustNetLots5d,
+      atr20,
+      positionPct,
+      yearHigh,
+      yearLow,
+      revenueYoY,
+      eps4Q,
+    });
 
-    let turnaroundVerdict = '';
-    if (isTurnaroundMatched) {
-      turnaroundVerdict = '✅ 完全符合低基期價值轉型：位階低檔打底成型、營收脫離谷底且站穩月線！';
-    } else {
-      const fails: string[] = [];
-      if (!isLowBase) fails.push(`近一年位階達 ${positionPct}% (超過 35% 低檔門檻)`);
-      if (!isSafeBottom) fails.push(curPrice < ma20 ? `現價跌破 20MA($${ma20}) 弱勢整理` : `20MA 下彎尚未打底成型`);
-      if (!isRevGrowing) fails.push(`單月營收 YoY ${revenueYoY}% (未達 +8% 成長門檻)`);
-      if (!isProfitable) fails.push(`近四季累計 EPS 為負數 (${eps4Q}元)`);
-      turnaroundVerdict = `❌ 未達低基期轉型標準：${fails.join('；')}`;
-    }
+    const isTurnaroundMatched = turnaroundEval.isTurnaroundMatched;
+    const isSafeBottom = turnaroundEval.isSafeBottom;
+    const turnaroundChecks = turnaroundEval.checks;
+    const turnaroundVerdict = turnaroundEval.verdict;
 
     // -------------------------------------------------------------------------
     // 3. 籌碼屬性定調
@@ -4049,6 +4059,9 @@ app.get('/api/stocks/:symbol/strategy-audit', async (req: Request, res: Response
         isBiasSafe,
       },
       turnaround: {
+        turnaroundTier: turnaroundEval.turnaroundTier,
+        turnaroundTierLabel: turnaroundEval.turnaroundTierLabel,
+        isTurnaroundMatched,
         isMatched: isTurnaroundMatched,
         verdict: turnaroundVerdict,
         checks: turnaroundChecks,
@@ -4057,10 +4070,15 @@ app.get('/api/stocks/:symbol/strategy-audit', async (req: Request, res: Response
         yearLow,
         isLowBase,
         isSafeBottom,
+        bias20ma: turnaroundEval.bias20ma,
         revenueYoY,
         eps4Q,
         isProfitable,
         isRevGrowing,
+        holdingPeriodLabel: turnaroundEval.holdingPeriodLabel,
+        trailingStopLabel: turnaroundEval.trailingStopLabel,
+        trailingStopPrice: turnaroundEval.trailingStopPrice,
+        positionSizingHint: turnaroundEval.positionSizingHint,
       },
       chipsAttribute: {
         badge,
@@ -4206,7 +4224,7 @@ app.get('/api/line/test-taiex-levels', async (req: Request, res: Response) => {
 app.get('/api/health', (_req: Request, res: Response) => {
   res.json({
     status: 'ok',
-    version: '5.6.3',
+    version: '5.6.5',
     uptime: process.uptime(),
     timestamp: new Date().toISOString(),
   });

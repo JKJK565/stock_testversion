@@ -25,6 +25,10 @@ import {
   evaluateMomentumSignal,
   type MomentumSignalStatus,
 } from './momentumEngine';
+import {
+  evaluateTurnaroundSignal,
+  type TurnaroundTier,
+} from './turnaroundEngine';
 
 // FinMind API Configuration: prioritized from environment variable
 const FINMIND_TOKEN = process.env.FINMIND_TOKEN || '';
@@ -305,7 +309,7 @@ export interface ScreenerResponse {
   lastUpdated?: string;
 }
 
-export type TurnaroundTier = 'RIGHT_BUY' | 'LEFT_PROBE' | 'WATCH_POOL';
+export type { TurnaroundTier };
 
 export interface TurnaroundStockItem {
   symbol: string;
@@ -2037,7 +2041,8 @@ export async function fetchStock5dInstMap(
 
 /**
  * 輔助：評估低基期價值轉型策略三大買點分級 (RIGHT_BUY / LEFT_PROBE / WATCH_POOL)
- * v3.6.3：收緊 LEFT_PROBE 即時止跌門檻，凡當日大跌 <= -3%、長黑破開盤 -2%、或未守住近5日低點且未站上 5MA，強制降級為 WATCH_POOL
+ * v5.6.5：完整委派給全站唯一引擎 server/turnaroundEngine.ts 的 evaluateTurnaroundSignal，
+ * 保留原匯出函式簽名作為薄包裝以相容既有呼叫點。
  */
 export function classifyTurnaroundTier(params: {
   curPrice: number;
@@ -2067,129 +2072,16 @@ export function classifyTurnaroundTier(params: {
   isTurnaroundMatched: boolean;
   isSafeBottom: boolean;
 } {
-  const {
-    curPrice,
-    openPrice,
-    todayLow,
-    changePercent,
-    ma5,
-    ma20,
-    closes,
-    lows,
-    hasTodayInHistory,
-    isLowBase,
-    isProfitable,
-    isRevGrowing,
-    isLiquidityPass,
-    isAtrPass,
-    foreignNet5d,
-    trustNet5d,
-    atr20,
-  } = params;
-
-  // 20MA 5日斜率 >= -0.3% (走平或翻揚)
-  const ma20_5dAgo =
-    closes.length >= 25
-      ? Number((closes.slice(-25, -5).reduce((a, b) => a + b, 0) / 20).toFixed(2))
-      : ma20;
-  const ma20SlopePct = ma20_5dAgo > 0 ? (ma20 - ma20_5dAgo) / ma20_5dAgo : 0;
-  const isMa20FlatOrRising5d = ma20SlopePct >= -0.003;
-
-  // 計算今日最低點與前 5 日低點（排除今日本身以檢驗是否跌破近 5 日低點）
-  const effectiveTodayLow =
-    todayLow !== undefined && todayLow > 0 ? Math.min(todayLow, curPrice) : curPrice;
-  const priorLowsSlice = hasTodayInHistory ? lows.slice(-6, -1) : lows.slice(-5);
-  const prior5dLow =
-    priorLowsSlice.length > 0 ? Math.min(...priorLowsSlice) : effectiveTodayLow;
-  const recent5dLow = Math.min(prior5dLow, effectiveTodayLow);
-
-  // v3.6.3 強制降級條款（正在殺盤或長黑出貨，嚴禁標為 LEFT_PROBE）：
-  // 1) 當日大跌超過 3% (changePercent <= -3.0)
-  // 2) 當日開高走低長黑超過 2% (curPrice < openPrice * 0.98)
-  // 3) 沒有守住「今日最低點 >= 近 5 日低點」且沒有守住「現價 >= 5MA」（至少要當日止跌不破近5日低 或 站回 5MA）
-  const isCrashToday = changePercent <= -3.0;
-  const isLongBlackCandle = openPrice !== undefined && openPrice > 0 && curPrice < openPrice * 0.98;
-  const holdsPrior5dLow = effectiveTodayLow >= prior5dLow;
-  const isAboveMa5 = curPrice >= ma5;
-  const isStabilized = !isCrashToday && !isLongBlackCandle && (holdsPrior5dLow || isAboveMa5);
-
-  const hasInstSupport = foreignNet5d > 0 || trustNet5d > 0;
-  const coreFundamentalsPass = isLowBase && isProfitable && isRevGrowing && isLiquidityPass && isAtrPass;
-  const bias20ma = ma20 > 0 ? Number((((curPrice - ma20) / ma20) * 100).toFixed(2)) : 0;
-
-  if (coreFundamentalsPass && curPrice >= ma20 && isMa20FlatOrRising5d) {
-    // v4.2.0 乖離過熱防呆鐵律：凡 20MA 正乖離 > 10.0%，嚴禁標示為 RIGHT_BUY，強制降級為 WATCH_POOL
-    if (bias20ma > 10.0) {
-      const hardStop = computeInitialStopLoss({ price: curPrice, ma20, atr20 });
-      return {
-        turnaroundTier: 'WATCH_POOL',
-        turnaroundTierLabel: '⚠️ 正乖離過大・嚴禁追高 (觀察池)',
-        holdingPeriodLabel: '⏳ 正乖離過大・待回測 5MA/10MA',
-        trailingStopLabel: '正乖離過大，嚴禁追高，待回測 5MA/10MA',
-        trailingStopPrice: hardStop,
-        positionSizingHint: '嚴禁追高，待拉回',
-        isTurnaroundMatched: false,
-        isSafeBottom: true,
-      };
-    }
-
-    // 第一級：🟢 右側正式買點
-    const hardStop = computeInitialStopLoss({ price: curPrice, ma20, atr20 });
-    return {
-      turnaroundTier: 'RIGHT_BUY',
-      turnaroundTierLabel: '🟢 右側正式買點',
-      holdingPeriodLabel: '🌊 波段 2~4 週',
-      trailingStopLabel: `2×ATR20 / -8% 硬停損 ($${hardStop.toFixed(1)})`,
-      trailingStopPrice: hardStop,
-      positionSizingHint: '標準波段倉位',
-      isTurnaroundMatched: true,
-      isSafeBottom: true,
-    };
-  }
-
-  if (coreFundamentalsPass && curPrice < ma20 && hasInstSupport && isStabilized) {
-    // 第二級：🟡 左側低接試單（1/3 倉位）
-    const low5d = recent5dLow > 0 ? recent5dLow : curPrice * 0.93;
-    const hardStop =
-      low5d > 0 && low5d < curPrice
-        ? Number(Math.max(low5d, curPrice * 0.93).toFixed(1))
-        : Number((curPrice * 0.93).toFixed(1));
-    return {
-      turnaroundTier: 'LEFT_PROBE',
-      turnaroundTierLabel: '🟡 左側試單點（僅限 1/3 倉位）',
-      holdingPeriodLabel: '🌱 中波段發酵 4~8 週（1/3 試單）',
-      trailingStopLabel: `近5日低 ($${low5d.toFixed(1)}) / -7% 硬停損`,
-      trailingStopPrice: hardStop,
-      positionSizingHint: '1/3 試單倉位',
-      isTurnaroundMatched: true,
-      isSafeBottom: isStabilized,
-    };
-  }
-
-  // 第三級：⏳ 基本面觀察池
-  if (ma20 > 0 && curPrice >= ma20) {
-    const hardStop = computeInitialStopLoss({ price: curPrice, ma20, atr20 });
-    return {
-      turnaroundTier: 'WATCH_POOL',
-      turnaroundTierLabel: '⏳ 短線回檔測試中 (觀察池)',
-      holdingPeriodLabel: '⏳ 短線回檔測試中',
-      trailingStopLabel: `短線回檔測試 20MA ($${ma20.toFixed(1)}) 支撐，待止穩再評估`,
-      trailingStopPrice: hardStop,
-      positionSizingHint: '觀察月線支撐，待止穩',
-      isTurnaroundMatched: false,
-      isSafeBottom: isMa20FlatOrRising5d,
-    };
-  }
-
+  const result = evaluateTurnaroundSignal(params);
   return {
-    turnaroundTier: 'WATCH_POOL',
-    turnaroundTierLabel: '⏳ 基本面觀察池',
-    holdingPeriodLabel: '⏳ 等待止跌訊號',
-    trailingStopLabel: '等待止跌或站上 20MA 再進場',
-    trailingStopPrice: Number((curPrice * 0.93).toFixed(1)),
-    positionSizingHint: '暫不建倉',
-    isTurnaroundMatched: false,
-    isSafeBottom: false,
+    turnaroundTier: result.turnaroundTier,
+    turnaroundTierLabel: result.turnaroundTierLabel,
+    holdingPeriodLabel: result.holdingPeriodLabel,
+    trailingStopLabel: result.trailingStopLabel,
+    trailingStopPrice: result.trailingStopPrice,
+    positionSizingHint: result.positionSizingHint,
+    isTurnaroundMatched: result.isTurnaroundMatched,
+    isSafeBottom: result.isSafeBottom,
   };
 }
 

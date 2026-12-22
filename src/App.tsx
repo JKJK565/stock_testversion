@@ -650,7 +650,7 @@ export default function App() {
   // 備份匯出 (JSON 下載)
   const handleExportBackup = useCallback(() => {
     const backupData = {
-      version: '5.6.3',
+      version: '5.6.5',
       exportedAt: new Date().toISOString(),
       initialCapital,
       portfolio,

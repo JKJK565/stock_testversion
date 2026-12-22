@@ -17,6 +17,11 @@ import {
   fetchTaiexKeyLevels,
   fetchTaifexForeignNetOI,
 } from './marketData';
+import {
+  fetchSectorCapitalFlow,
+  formatSectorFlowText,
+  type SectorCapitalFlowResult,
+} from './sectorFlow';
 
 const FINMIND_TOKEN = process.env.FINMIND_TOKEN || '';
 
@@ -233,20 +238,40 @@ export function getCachedMorningBriefing(todayTaipeiDate: string): MorningBriefi
   return null;
 }
 
+export interface InstitutionalPickItem {
+  code: string;
+  name: string;
+  lots: number;
+  netAmountBillion: number | null;
+  industry: string;
+}
+
 /**
- * 輔助 4：昨日三大法人重押前 5 名個股及主流板塊題材 (利用 fetchDayInstitutional)
+ * 輔助 4：昨日三大法人重押前 5 名個股及主流板塊題材 (v5.6.4 改以淨買超金額億元優先排序，避免低價股張數失真)
  */
-export async function fetchTopInstitutionalPicks(settledDate: string): Promise<{
-  topTrustBuys: Array<{ code: string; name: string; lots: number; industry: string }>;
-  topForeignBuys: Array<{ code: string; name: string; lots: number; industry: string }>;
+export async function fetchTopInstitutionalPicks(
+  settledDate: string,
+  closePriceMap?: Map<string, number> | null,
+  prefetchedInstMap?: Map<string, { trustNetLots: number; foreignNetLots: number | null; [key: string]: any }> | null
+): Promise<{
+  topTrustBuys: InstitutionalPickItem[];
+  topForeignBuys: InstitutionalPickItem[];
   focusThemes: string[];
 }> {
   const { fetchDayInstitutional, getStockName, isBlacklistedStock, getStockIndustryTheme } = getDeps();
-  const trustList: Array<{ code: string; name: string; lots: number; industry: string }> = [];
-  const foreignList: Array<{ code: string; name: string; lots: number; industry: string }> = [];
+  const trustList: InstitutionalPickItem[] = [];
+  const foreignList: InstitutionalPickItem[] = [];
+
+  const calcNetAmountBillion = (lots: number, code: string): number | null => {
+    const closePrice = closePriceMap?.get(code);
+    if (typeof closePrice === 'number' && Number.isFinite(closePrice) && closePrice > 0) {
+      return Number(((lots * 1000 * closePrice) / 1e8).toFixed(2));
+    }
+    return null;
+  };
 
   try {
-    const instMap = await fetchDayInstitutional(settledDate);
+    const instMap = prefetchedInstMap ?? (await fetchDayInstitutional(settledDate));
     for (const [code, item] of instMap.entries()) {
       if (!/^[1-9][0-9]{3}$/.test(code)) continue;
       const name = getStockName(code);
@@ -254,18 +279,44 @@ export async function fetchTopInstitutionalPicks(settledDate: string): Promise<{
       const { industryTheme } = getStockIndustryTheme(code, name);
 
       if (item.trustNetLots > 0) {
-        trustList.push({ code, name, lots: item.trustNetLots, industry: industryTheme });
+        trustList.push({
+          code,
+          name,
+          lots: item.trustNetLots,
+          netAmountBillion: calcNetAmountBillion(item.trustNetLots, code),
+          industry: industryTheme,
+        });
       }
       if (item.foreignNetLots !== null && item.foreignNetLots > 0) {
-        foreignList.push({ code, name, lots: item.foreignNetLots, industry: industryTheme });
+        foreignList.push({
+          code,
+          name,
+          lots: item.foreignNetLots,
+          netAmountBillion: calcNetAmountBillion(item.foreignNetLots, code),
+          industry: industryTheme,
+        });
       }
     }
   } catch (e: any) {
     console.warn('[TopInstitutional] Failed to extract top picks:', e?.message || e);
   }
 
-  trustList.sort((a, b) => b.lots - a.lots);
-  foreignList.sort((a, b) => b.lots - a.lots);
+  const sortByNetAmountThenLots = (a: InstitutionalPickItem, b: InstitutionalPickItem): number => {
+    const aHasAmt = a.netAmountBillion !== null;
+    const bHasAmt = b.netAmountBillion !== null;
+    if (aHasAmt && bHasAmt) {
+      if (b.netAmountBillion! !== a.netAmountBillion!) {
+        return b.netAmountBillion! - a.netAmountBillion!;
+      }
+      return b.lots - a.lots;
+    }
+    if (aHasAmt && !bHasAmt) return -1;
+    if (!aHasAmt && bHasAmt) return 1;
+    return b.lots - a.lots;
+  };
+
+  trustList.sort(sortByNetAmountThenLots);
+  foreignList.sort(sortByNetAmountThenLots);
 
   const topTrustBuys = trustList.slice(0, 5);
   const topForeignBuys = foreignList.slice(0, 5);
@@ -283,20 +334,50 @@ export async function fetchTopInstitutionalPicks(settledDate: string): Promise<{
   return { topTrustBuys, topForeignBuys, focusThemes };
 }
 
-/**
- * 輔助 5：抓取過去 24 小時台美產業重大訊息與外資評等即時新聞 (Google News 台灣繁體 RSS)
- */
-export async function fetchLatestIndustryNews(): Promise<string[]> {
-  const { fetchWithTimeout } = getDeps();
+export interface FetchIndustryNewsOptions {
+  isMonday?: boolean;
+  dynamicQueries?: string[];
+}
+
+export function buildIndustryNewsUrls(options?: FetchIndustryNewsOptions): string[] {
+  const timeWindow = options?.isMonday ? 'when:3d' : 'when:1d';
   const urls = [
-    `https://news.google.com/rss/search?q=${encodeURIComponent('台股 外資 目標價 OR 評等 OR 記憶體 OR 半導體 when:1d')}&hl=zh-TW&gl=TW&ceid=TW:zh-Hant`,
-    `https://news.google.com/rss/search?q=${encodeURIComponent('台股 重大訊息 OR 營收 OR 法說會 OR AI伺服器 when:1d')}&hl=zh-TW&gl=TW&ceid=TW:zh-Hant`,
+    `https://news.google.com/rss/search?q=${encodeURIComponent(`台股 外資 目標價 OR 評等 OR 記憶體 OR 半導體 ${timeWindow}`)}&hl=zh-TW&gl=TW&ceid=TW:zh-Hant`,
+    `https://news.google.com/rss/search?q=${encodeURIComponent(`台股 重大訊息 OR 營收 OR 法說會 OR AI伺服器 ${timeWindow}`)}&hl=zh-TW&gl=TW&ceid=TW:zh-Hant`,
     `https://news.google.com/rss/search?q=${encodeURIComponent('本週財經行事曆 OR 財報 OR FOMC OR 零售銷售 when:3d')}&hl=zh-TW&gl=TW&ceid=TW:zh-Hant`,
-    `https://news.google.com/rss/search?q=${encodeURIComponent('美股 科技巨頭 OR 量子電腦 OR 比特幣 OR BTC OR 資安 OR 聯準會 when:1d')}&hl=zh-TW&gl=TW&ceid=TW:zh-Hant`,
-    `https://news.google.com/rss/search?q=${encodeURIComponent('台股 PCB OR 低軌衛星 OR 機器人 OR CPO OR 資安 OR 散熱 when:1d')}&hl=zh-TW&gl=TW&ceid=TW:zh-Hant`,
-    'https://tw.stock.yahoo.com/rss?category=tw-market',
-    'https://tw.news.yahoo.com/rss/finance',
+    `https://news.google.com/rss/search?q=${encodeURIComponent(`美股 科技巨頭 OR 量子電腦 OR 比特幣 OR BTC OR 資安 OR 聯準會 ${timeWindow}`)}&hl=zh-TW&gl=TW&ceid=TW:zh-Hant`,
+    `https://news.google.com/rss/search?q=${encodeURIComponent(`台股 PCB OR 低軌衛星 OR 機器人 OR CPO OR 資安 OR 散熱 OR 網通 OR 光通訊 OR 後量子 OR PQC ${timeWindow}`)}&hl=zh-TW&gl=TW&ceid=TW:zh-Hant`,
   ];
+
+  // v5.6.4 依異常吸金族群代表股動態附加最多 2 組 Google News RSS 查詢
+  const extraQueries = Array.isArray(options?.dynamicQueries)
+    ? options!.dynamicQueries
+        .map((q) => String(q || '').trim())
+        .filter(Boolean)
+        .slice(0, 2)
+    : [];
+
+  for (const rawQ of extraQueries) {
+    const queryWithWindow = /\bwhen:\d+[dh]\b/i.test(rawQ) ? rawQ : `${rawQ} ${timeWindow}`;
+    urls.push(
+      `https://news.google.com/rss/search?q=${encodeURIComponent(queryWithWindow)}&hl=zh-TW&gl=TW&ceid=TW:zh-Hant`
+    );
+  }
+
+  urls.push(
+    'https://tw.stock.yahoo.com/rss?category=tw-market',
+    'https://tw.news.yahoo.com/rss/finance'
+  );
+
+  return urls;
+}
+
+/**
+ * 輔助 5：抓取台美產業重大訊息、外資評等與異常吸金族群動態反查新聞 (Google News 台灣繁體 RSS，週一自動放寬 when:3d)
+ */
+export async function fetchLatestIndustryNews(options?: FetchIndustryNewsOptions): Promise<string[]> {
+  const { fetchWithTimeout } = getDeps();
+  const urls = buildIndustryNewsUrls(options);
 
   const perUrlItems: string[][] = urls.map(() => []);
   const seenTitles = new Set<string>();
@@ -339,7 +420,7 @@ export async function fetchLatestIndustryNews(): Promise<string[]> {
     })
   );
 
-  // 交錯輪詢各來源標題，確保「本週財經行事曆 / 財報 / FOMC / 零售銷售」與產業新聞均能進入清單
+  // 交錯輪詢各來源標題，確保「本週財經行事曆 / 財報 / FOMC / 動態吸金族群」與產業新聞均能進入清單
   const newsList: string[] = [];
   const maxPerFeed = 5;
   for (let i = 0; i < maxPerFeed; i++) {
@@ -350,7 +431,7 @@ export async function fetchLatestIndustryNews(): Promise<string[]> {
     }
   }
 
-  return newsList.slice(0, 21);
+  return newsList.slice(0, 24);
 }
 
 export async function generateGeminiDeepMorningBriefing(force: boolean = false): Promise<MorningBriefingResponse> {
@@ -360,10 +441,12 @@ export async function generateGeminiDeepMorningBriefing(force: boolean = false):
     getUpcomingTxSettlementDate,
     getLatestSettledTradingDate,
     getSecondsUntilMidnightTaipei,
+    fetchDayInstitutional,
   } = getDeps();
 
   const todayTaipeiDate = getTaipeiDateString();
   const todayWeekday = getTaipeiWeekday();
+  const isMonday = todayWeekday === '週一';
   const rawTxSettlement = getUpcomingTxSettlementDate(todayTaipeiDate);
   const parseUtcDayMs = (isoDate: string): number => {
     const [y, m, d] = String(isoDate || '').split('-').map((n) => parseInt(n, 10));
@@ -397,8 +480,8 @@ export async function generateGeminiDeepMorningBriefing(force: boolean = false):
     }
   }
 
-  // 1. 並行取得全市場深度量化數據、外資台指期未平倉與過去 24 小時重大新聞（單一 API 逾時或失敗自動降級，絕不拖垮整份 08:55 早報）
-  const [market, inst, twdFx, marginData, topPicks, industryNews, foreignFuturesOI] = await Promise.all([
+  // 1. 第一波並行：全市場數據、籌碼明細 rawInstMap（單次抓取共用）、外資期貨未平倉（單一失敗自動降級）
+  const [market, inst, twdFx, marginData, rawInstMap, foreignFuturesOI] = await Promise.all([
     getMarketOverview(force).catch((err: any) => {
       console.warn('[MorningBriefing] getMarketOverview failed, using safe fallback:', err?.message || err);
       return {
@@ -436,17 +519,56 @@ export async function generateGeminiDeepMorningBriefing(force: boolean = false):
         marginMaintenanceDate: undefined,
       };
     }),
-    fetchTopInstitutionalPicks(settledDate).catch((err: any) => {
-      console.warn('[MorningBriefing] fetchTopInstitutionalPicks failed, using safe fallback:', err?.message || err);
-      return { topTrustBuys: [], topForeignBuys: [], focusThemes: [] };
-    }),
-    fetchLatestIndustryNews().catch((err: any) => {
-      console.warn('[MorningBriefing] fetchLatestIndustryNews failed, using safe fallback:', err?.message || err);
-      return [] as string[];
+    fetchDayInstitutional(settledDate).catch((err: any) => {
+      console.warn('[MorningBriefing] fetchDayInstitutional failed, using empty map:', err?.message || err);
+      return new Map<string, { trustNetLots: number; foreignNetLots: number | null; [key: string]: any }>();
     }),
     fetchTaifexForeignNetOI(force).catch((err: any) => {
       console.warn('[MorningBriefing] fetchTaifexForeignNetOI failed, using safe fallback:', err?.message || err);
       return null;
+    }),
+  ]);
+
+  // 2. 第二波：以共用 rawInstMap 計算族群資金流向與成交金額異常放大，同時取得 closePriceMap
+  const sectorFlow: SectorCapitalFlowResult = await fetchSectorCapitalFlow(settledDate, rawInstMap).catch(
+    (err: any) => {
+      console.warn('[MorningBriefing] fetchSectorCapitalFlow failed, using empty fallback:', err?.message || err);
+      return {
+        asOfDate: settledDate,
+        totalMarketValueBillion: 0,
+        marketTurnoverChangePct: null,
+        baselineDaysCount: 0,
+        allSectors: [],
+        inflowSectors: [],
+        outflowSectors: [],
+        closePriceMap: new Map<string, number>(),
+      };
+    }
+  );
+
+  // 由前 2 大異常吸金族群之代表股組出動態新聞反查關鍵字
+  const dynamicQueries: string[] = [];
+  for (const inflow of sectorFlow.inflowSectors.slice(0, 2)) {
+    const names = inflow.topStocks
+      .slice(0, 3)
+      .map((st) => String(st.name || '').trim())
+      .filter(Boolean);
+    if (names.length >= 2) {
+      dynamicQueries.push(`台股 (${names.join(' OR ')}) 漲停 OR 法說 OR 營收`);
+    } else if (names.length === 1) {
+      dynamicQueries.push(`台股 ${names[0]} 漲停 OR 法說 OR 營收`);
+    }
+  }
+
+  // 3. 第三波並行：以 closePriceMap + rawInstMap 產出淨買超金額排行，並抓取週一放寬/動態反查新聞
+  const [topPicks, industryNews] = await Promise.all([
+    fetchTopInstitutionalPicks(settledDate, sectorFlow.closePriceMap, rawInstMap).catch((err: any) => {
+      console.warn('[MorningBriefing] fetchTopInstitutionalPicks failed, using safe fallback:', err?.message || err);
+      return { topTrustBuys: [], topForeignBuys: [], focusThemes: [] };
+    }),
+    fetchLatestIndustryNews({ isMonday, dynamicQueries }).catch((err: any) => {
+      console.warn('[MorningBriefing] fetchLatestIndustryNews failed, using safe fallback:', err?.message || err);
+      return [] as string[];
     }),
   ]);
 
@@ -512,20 +634,27 @@ export async function generateGeminiDeepMorningBriefing(force: boolean = false):
   const resistance2 = levels.resistance2;
   const support1 = levels.support1;
 
+  const formatPickMetric = (s: InstitutionalPickItem): string =>
+    s.netAmountBillion !== null
+      ? `+${s.netAmountBillion.toFixed(2)}億 / +${s.lots.toLocaleString()}張`
+      : `+${s.lots.toLocaleString()}張`;
+
   const topTrustStr = topPicks.topTrustBuys.length > 0
-    ? topPicks.topTrustBuys.slice(0, 3).map((s, i) => `${i + 1}. ${s.name} (${s.code}) +${s.lots.toLocaleString()}張 [${s.industry}]`).join('\n')
+    ? topPicks.topTrustBuys.slice(0, 3).map((s, i) => `${i + 1}. ${s.name} (${s.code}) ${formatPickMetric(s)} [${s.industry}]`).join('\n')
     : '（官方籌碼明細暫未取得，請勿編造個股）';
 
   const topForeignStr = topPicks.topForeignBuys.length > 0
-    ? topPicks.topForeignBuys.slice(0, 3).map((s, i) => `${i + 1}. ${s.name} (${s.code}) +${s.lots.toLocaleString()}張 [${s.industry}]`).join('\n')
+    ? topPicks.topForeignBuys.slice(0, 3).map((s, i) => `${i + 1}. ${s.name} (${s.code}) ${formatPickMetric(s)} [${s.industry}]`).join('\n')
     : '（官方籌碼明細暫未取得，請勿編造個股）';
 
   const focusThemesStr = topPicks.focusThemes.length > 0
     ? topPicks.focusThemes.join('、')
     : '（官方盤後主流族群暫未取得）';
 
+  const sectorFlowText = formatSectorFlowText(sectorFlow);
+
   const industryNewsStr = industryNews.length > 0
-    ? industryNews.slice(0, 14).map((n, i) => `${i + 1}. ${n}`).join('\n')
+    ? industryNews.slice(0, 18).map((n, i) => `${i + 1}. ${n}`).join('\n')
     : '（過去 24 小時新聞暫未取得，請勿憑空編造新聞事件）';
 
   const twdFxPromptText =
@@ -598,13 +727,15 @@ ${marketGateSummary}
    - 全市場融資餘額：${marginData.marginTotalBillion > 0 ? marginData.marginTotalBillion + ' 億' : marginData.marginTotalLots.toLocaleString() + ' 張'}（單日 ${marginData.marginChangeBillion >= 0 ? '+' : ''}${marginData.marginChangeBillion} 億）
    - 上市大盤融資維持率：${marginData.marginMaintenanceRatio !== null ? `${marginData.marginMaintenanceRatio}%（資料日 ${marginData.marginMaintenanceDate || settledDate}；<166% 警戒、135%~140% 斷頭高風險）` : `暫無直連值，請透過 Google Search 查證 ${settledDate} 最新上市融資維持率%`}
    - 美元兌新台幣匯率：${twdFxPromptText}
-   - 投信鎖碼買超 Top 3：
+   - 投信鎖碼買超 Top 3（淨買超金額排行）：
 ${topTrustStr}
-   - 外資買超 Top 3：
+   - 外資買超 Top 3（淨買超金額排行）：
 ${topForeignStr}
    - 法人主流板塊：${focusThemesStr}
+   - 產業族群資金流向與成交金額異常放大雷達（證交所盤後全市場統計）：
+${sectorFlowText}
 
-4. 行事曆與近 24 小時重點新聞（真實來源）：
+4. 行事曆與近 ${isMonday ? '72 小時（含週末）' : '24 小時'}重點新聞（含異常吸金族群動態反查，真實來源）：
    - ${txSettlement.isWithinNext7Days ? `台指期月結算（距今 ${txSettlement.daysAway} 天，屬未來一週內事件）：${txSettlement.label}` : `下次台指期月結算為 ${txSettlement.mmdd}（${txSettlement.label}，距今 ${txSettlement.daysAway} 天，已超過 7 天，【禁止列入「未來一週關鍵事件」清單】，僅可作為一般備註或省略）`}
 ${industryNewsStr}
 
@@ -639,7 +770,8 @@ ${industryNewsStr}
 - 一行看懂三大法人現貨合計（${inst.totalNetTwdBillion >= 0 ? '+' : ''}${inst.totalNetTwdBillion} 億；外資 vs 投信對作或同步）並對照 **外資台指期未平倉淨口數（${foreignFuturesOIText}）**，明確點出外資是否「現貨買超但期貨滿手空單避險」。
 - 明確解讀 **VIX 恐慌指數（${vixPromptText}）**、**美國 10 年債殖利率（${tnxPromptText}）**${isBtcExtreme ? ` 與 **${btcAlertLine}**` : ''} 對台股開盤風險胃納的影響。
 - 明確列出大盤融資餘額、單日消長與 **上市大盤融資維持率（${marginData.marginMaintenanceRatio !== null ? marginData.marginMaintenanceRatio + '%' : '聯網補查最新%'}）**，判讀與 166% 警戒線／135%~140% 斷頭線距離，並解讀台幣匯率（**${twdFxPromptText}**）對外資動向的影響。
-- 點名投信買超前 3 檔焦點股（${topPicks.topTrustBuys.slice(0, 3).map(s => `${s.name}(${s.code})`).join('、') || '官方籌碼明細暫未取得，請勿編造'}）${isNotStabilized ? '——務必加註「大盤未止跌，僅列觀察清單、嚴禁追價」' : '，點出內資鎖碼保護傘'}。
+- **產業資金流向與量能異常雷達**：直接引用上方「產業族群資金流向雷達」之 **異常吸金 Top 3 族群**（成交額、占比變化與代表股）與 **明顯撤出族群**，一句話點破資金輪動主軸。
+- 點名投信買超前 3 檔焦點股（${topPicks.topTrustBuys.slice(0, 3).map(s => `${s.name}(${s.code}) ${formatPickMetric(s)}`).join('、') || '官方籌碼明細暫未取得，請勿編造'}）${isNotStabilized ? '——務必加註「大盤未止跌，僅列觀察清單、嚴禁追價」' : '，點出內資鎖碼保護傘'}。
 
 ### 5. 今日產業與重點個股重大新聞（3～5 條深度重點）
 - 嚴格依據上述近 24 小時 RSS 新聞與 Google Search 即時聯網查證結果，精選最影響今日盤面強弱的 **3～5 條深度重點新聞**（嚴禁憑空捏造假消息）：
@@ -662,6 +794,9 @@ ${industryNewsStr}
       .trim();
 
   const inferNewsSectorAndLeaders = (headline: string): { sector: string; leaders: string } => {
+    if (/網通|後量子|PQC|Wi-?Fi|5G\s*FWA|中磊|啟碁|智易|合勤控|普萊德/i.test(headline)) {
+      return { sector: '網通／後量子通訊', leaders: '啟碁(6285)、中磊(5388)' };
+    }
     if (/資安|軟體|駭客|雲端防護|資訊服務/i.test(headline)) {
       return { sector: '資訊服務／資安軟體', leaders: '安碁資訊(6690)、零壹(3029)' };
     }
@@ -835,7 +970,7 @@ ${industryNewsStr}
       : `目前量能比為 ${volRatioText}。實戰檢核法則：若早盤開高卻**價漲量縮**，屬反彈逃命或短線誘多，逢高調節不追價；若回測守穩 **${support1} 點** 且呈**價跌量縮**惜售，待出量紅 K 轉強方可分批承接；若**價跌量增**失守月線則屬法人倒貨，立即收手。`;
 
     const trustTop3Names =
-      topPicks.topTrustBuys.slice(0, 3).map((s) => `${s.name}(${s.code}) +${s.lots.toLocaleString()}張`).join('、') ||
+      topPicks.topTrustBuys.slice(0, 3).map((s) => `${s.name}(${s.code}) ${formatPickMetric(s)}`).join('、') ||
       '（官方籌碼明細暫未取得）';
 
     generatedMarkdown = `⚠️【AI 生成失敗，目前為靜態備援｜原因：${joinedErrors}】
@@ -865,7 +1000,9 @@ ${industryNewsStr}
 - **跨市場風險**：VIX **${vixPromptText}**｜美國 10 年債殖利率 **${tnxPromptText}**｜${btcAlertLine}。
 - **融資與維持率**：全市場融資餘額 ${marginData.marginTotalBillion > 0 ? marginData.marginTotalBillion + ' 億' : marginData.marginTotalLots.toLocaleString() + ' 張'}（單日 ${marginData.marginChangeBillion >= 0 ? '+' : ''}${marginData.marginChangeBillion} 億）${marginData.marginMaintenanceRatio !== null ? `；上市維持率 **${marginData.marginMaintenanceRatio}%**（${marginData.marginMaintenanceRatio < 140 ? '逼近 135%~140% 斷頭高風險區' : marginData.marginMaintenanceRatio < 166 ? '低於 166% 警戒線，留意追繳賣壓' : '維持於 166% 安全線之上'}）` : '（持續追蹤 166% 警戒線與 135%~140% 斷頭區）'}。
 - **台幣匯率**：美元兌新台幣 **${twdFxPromptText}**，影響外資權值股提款節奏。
-- **投信鎖碼 Top 3**：${trustTop3Names}${isNotStabilized ? '（⚠️ 大盤尚未出量止跌，僅列觀察名單、嚴禁追價）' : '（內資保護傘焦點）'}。
+- **產業族群資金流向與成交額異常雷達**：
+${sectorFlowText}
+- **投信鎖碼 Top 3（淨買超金額排行）**：${trustTop3Names}${isNotStabilized ? '（⚠️ 大盤尚未出量止跌，僅列觀察名單、嚴禁追價）' : '（內資保護傘焦點）'}。
 
 ${fallbackSection5}
 

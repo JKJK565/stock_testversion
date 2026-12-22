@@ -713,6 +713,9 @@ export interface StrategyAuditResponse {
   };
   // 2. 低基期價值轉型策略
   turnaround: {
+    turnaroundTier?: TurnaroundTier;
+    turnaroundTierLabel?: string;
+    isTurnaroundMatched?: boolean;
     isMatched: boolean;
     verdict: string;
     checks: StrategyCheckItem[];
@@ -721,10 +724,15 @@ export interface StrategyAuditResponse {
     yearLow: number;
     isLowBase: boolean;
     isSafeBottom: boolean;
+    bias20ma?: number;
     revenueYoY: number;
     eps4Q: number | null;
     isProfitable: boolean;
     isRevGrowing: boolean;
+    holdingPeriodLabel?: string;
+    trailingStopLabel?: string;
+    trailingStopPrice?: number;
+    positionSizingHint?: string;
   };
   // 3. 籌碼屬性定調
   chipsAttribute: {
