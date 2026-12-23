@@ -340,13 +340,15 @@ export interface FetchIndustryNewsOptions {
 }
 
 export function buildIndustryNewsUrls(options?: FetchIndustryNewsOptions): string[] {
-  const timeWindow = options?.isMonday ? 'when:3d' : 'when:1d';
+  const windowTag = options?.isMonday ? 'when:3d' : 'when:1d';
   const urls = [
-    `https://news.google.com/rss/search?q=${encodeURIComponent(`台股 外資 目標價 OR 評等 OR 記憶體 OR 半導體 ${timeWindow}`)}&hl=zh-TW&gl=TW&ceid=TW:zh-Hant`,
-    `https://news.google.com/rss/search?q=${encodeURIComponent(`台股 重大訊息 OR 營收 OR 法說會 OR AI伺服器 ${timeWindow}`)}&hl=zh-TW&gl=TW&ceid=TW:zh-Hant`,
+    `https://news.google.com/rss/search?q=${encodeURIComponent(`美股 (晶片 OR 出口管制 OR 川普 OR 輝達 OR 降評 OR 油價 OR 中東 OR PCE OR CPI OR 聯準會) ${windowTag}`)}&hl=zh-TW&gl=TW&ceid=TW:zh-Hant`,
+    `https://news.google.com/rss/search?q=${encodeURIComponent('US stocks (Nvidia OR chip export OR downgrade OR oil OR Middle East OR PCE OR CPI OR Fed) when:1d')}&hl=en-US&gl=US&ceid=US:en`,
+    `https://news.google.com/rss/search?q=${encodeURIComponent(`台股 外資 目標價 OR 評等 OR 記憶體 OR 半導體 ${windowTag}`)}&hl=zh-TW&gl=TW&ceid=TW:zh-Hant`,
+    `https://news.google.com/rss/search?q=${encodeURIComponent(`台股 重大訊息 OR 營收 OR 法說會 OR AI伺服器 ${windowTag}`)}&hl=zh-TW&gl=TW&ceid=TW:zh-Hant`,
     `https://news.google.com/rss/search?q=${encodeURIComponent('本週財經行事曆 OR 財報 OR FOMC OR 零售銷售 when:3d')}&hl=zh-TW&gl=TW&ceid=TW:zh-Hant`,
-    `https://news.google.com/rss/search?q=${encodeURIComponent(`美股 科技巨頭 OR 量子電腦 OR 比特幣 OR BTC OR 資安 OR 聯準會 ${timeWindow}`)}&hl=zh-TW&gl=TW&ceid=TW:zh-Hant`,
-    `https://news.google.com/rss/search?q=${encodeURIComponent(`台股 PCB OR 低軌衛星 OR 機器人 OR CPO OR 資安 OR 散熱 OR 網通 OR 光通訊 OR 後量子 OR PQC ${timeWindow}`)}&hl=zh-TW&gl=TW&ceid=TW:zh-Hant`,
+    `https://news.google.com/rss/search?q=${encodeURIComponent(`美股 科技巨頭 OR 量子電腦 OR 比特幣 OR BTC OR 資安 OR 聯準會 ${windowTag}`)}&hl=zh-TW&gl=TW&ceid=TW:zh-Hant`,
+    `https://news.google.com/rss/search?q=${encodeURIComponent(`台股 PCB OR 低軌衛星 OR 機器人 OR CPO OR 資安 OR 散熱 OR 網通 OR 光通訊 OR 後量子 OR PQC ${windowTag}`)}&hl=zh-TW&gl=TW&ceid=TW:zh-Hant`,
   ];
 
   // v5.6.4 依異常吸金族群代表股動態附加最多 2 組 Google News RSS 查詢
@@ -358,7 +360,7 @@ export function buildIndustryNewsUrls(options?: FetchIndustryNewsOptions): strin
     : [];
 
   for (const rawQ of extraQueries) {
-    const queryWithWindow = /\bwhen:\d+[dh]\b/i.test(rawQ) ? rawQ : `${rawQ} ${timeWindow}`;
+    const queryWithWindow = /\bwhen:\d+[dh]\b/i.test(rawQ) ? rawQ : `${rawQ} ${windowTag}`;
     urls.push(
       `https://news.google.com/rss/search?q=${encodeURIComponent(queryWithWindow)}&hl=zh-TW&gl=TW&ceid=TW:zh-Hant`
     );
@@ -431,7 +433,7 @@ export async function fetchLatestIndustryNews(options?: FetchIndustryNewsOptions
     }
   }
 
-  return newsList.slice(0, 24);
+  return newsList.slice(0, 28);
 }
 
 export async function generateGeminiDeepMorningBriefing(force: boolean = false): Promise<MorningBriefingResponse> {
@@ -696,10 +698,18 @@ export async function generateGeminiDeepMorningBriefing(force: boolean = false):
     ? '⚠️【風控前提】大盤跌破月線 20MA 且 5MA 下彎（偏空煞車狀態），操作以防守減碼或極輕倉（15%～25%）為主，嚴禁追高。'
     : '🟢【多頭環境】加權守穩月線 20MA 之上，依量價結構決定加碼或逢回承接節奏。';
 
+  const soxChangePct = market.usIndices.sox?.changePercent ?? 0;
+  const nasdaqChangePct = market.usIndices.nasdaq?.changePercent ?? 0;
+  const isUsShockOvernight = Math.abs(soxChangePct) >= 1.5 || Math.abs(nasdaqChangePct) >= 1.5;
+  const usShockDirective = isUsShockOvernight
+    ? `🚨【昨夜美股劇烈波動強制溯源指令】：昨夜費半 (${soxChangePct > 0 ? '+' : ''}${soxChangePct}%) 或那指 (${nasdaqChangePct > 0 ? '+' : ''}${nasdaqChangePct}%) 單日漲跌幅絕對值已達 >= 1.5%！第 1 節與第 5 節【必須優先】從上方英文／中文隔夜新聞與 Google Search 查出具體導火線事件（例如出口管制法案、信評降評、地緣政治、油價暴漲、權值股財報或總經數據），嚴禁只寫空泛的「美股重挫／走強」或自行推測成「外資下修目標價」。`
+    : `【隔夜美股導火線溯源原則】：若昨夜費半 (^SOX) 或那指 (^IXIC) 單日漲跌幅絕對值 >= 1.5%，第 1 節與第 5 節必須優先從英文／中文隔夜新聞與 Google Search 查出具體導火線事件（例如法案、信評降評、地緣政治、油價暴漲、權值股財報），嚴禁只寫空泛的「美股重挫」或自行推測成「外資下修目標價」。`;
+
   const prompt = `你是一位擁有 20 年實戰經驗的機構量化操盤手。你的風格是「極度精簡、一句入魂、全為實戰解讀」，**嚴禁冗長數據複述與官腔廢話**，讓投資人在 **1 分鐘內讀完** 就知道今天為什麼漲跌、反彈該逃還是該買、有哪些產業新聞與外資評等催化、以及開盤前 30 分鐘怎麼做！
 
 請根據以下【100% 真實即時市場大數據與新聞】，撰寫今日（${todayTaipeiDate} ${todayWeekday}）09:00 現貨開盤前的【每日操盤早報（6 大實戰完整版）】。
 ${marketGateSummary}
+${usShockDirective}
 
 ═════════════════════════════════════════════════════════════════
 【全市場真實即時量化數據】
@@ -708,7 +718,7 @@ ${marketGateSummary}
    - 臺灣加權指數 (TAIEX)：${taiexPrice} 點 (${(market.taiex?.change ?? 0) > 0 ? '+' : ''}${market.taiex?.change ?? 0} 點, ${taiexChangePct > 0 ? '+' : ''}${taiexChangePct}%)
    - 櫃買指數 (TPEx)：${market.tpex?.price ?? 0} 點 (${(market.tpex?.changePercent ?? 0) > 0 ? '+' : ''}${market.tpex?.changePercent ?? 0}%)
    - 台指期 (WTX&，08:45開盤)：${wtxPromptLine}
-   - 昨夜費半 (^SOX)：${(market.usIndices.sox?.changePercent ?? 0) > 0 ? '+' : ''}${market.usIndices.sox?.changePercent ?? 0}%｜台積電 ADR (TSM)：${(market.usIndices.tsm?.changePercent ?? 0) > 0 ? '+' : ''}${market.usIndices.tsm?.changePercent ?? 0}%｜道瓊：${(market.usIndices.dow?.changePercent ?? 0) > 0 ? '+' : ''}${market.usIndices.dow?.changePercent ?? 0}%｜那指：${(market.usIndices.nasdaq?.changePercent ?? 0) > 0 ? '+' : ''}${market.usIndices.nasdaq?.changePercent ?? 0}%
+   - 昨夜費半 (^SOX)：${soxChangePct > 0 ? '+' : ''}${soxChangePct}%｜台積電 ADR (TSM)：${(market.usIndices.tsm?.changePercent ?? 0) > 0 ? '+' : ''}${market.usIndices.tsm?.changePercent ?? 0}%｜道瓊：${(market.usIndices.dow?.changePercent ?? 0) > 0 ? '+' : ''}${market.usIndices.dow?.changePercent ?? 0}%｜那指：${nasdaqChangePct > 0 ? '+' : ''}${nasdaqChangePct}%
    - 恐慌指數 (^VIX)：${vixPromptText}｜美國 10 年期公債殖利率 (^TNX)：${tnxPromptText}
    - 加密貨幣跨市場流動性風向：${btcAlertLine}
 
@@ -735,19 +745,20 @@ ${topForeignStr}
    - 產業族群資金流向與成交金額異常放大雷達（證交所盤後全市場統計）：
 ${sectorFlowText}
 
-4. 行事曆與近 ${isMonday ? '72 小時（含週末）' : '24 小時'}重點新聞（含異常吸金族群動態反查，真實來源）：
+4. 行事曆與近 ${isMonday ? '72 小時（含週末）' : '24 小時'}重點新聞（含英文美股即時頭條、地緣政治與異常吸金族群動態反查，真實來源）：
    - ${txSettlement.isWithinNext7Days ? `台指期月結算（距今 ${txSettlement.daysAway} 天，屬未來一週內事件）：${txSettlement.label}` : `下次台指期月結算為 ${txSettlement.mmdd}（${txSettlement.label}，距今 ${txSettlement.daysAway} 天，已超過 7 天，【禁止列入「未來一週關鍵事件」清單】，僅可作為一般備註或省略）`}
 ${industryNewsStr}
 
 ═════════════════════════════════════════════════════════════════
-【強制格式要求】：必須完整輸出全部 6 個編號模組（總字數精煉於 1,100~1,600 字，每個模組精簡有力），**嚴禁遺漏第 5 節新聞與第 6 節未來一週事件，嚴禁變更編號標題**！
+【強制格式要求】：必須完整輸出全部 6 個編號模組（總字數精煉於 1,400~2,400 字，每個模組精簡有力），**嚴禁遺漏第 5 節新聞與第 6 節未來一週事件，嚴禁變更編號標題**！
 ═════════════════════════════════════════════════════════════════
 
 # 🎯 今日操盤早報（6 大實戰精華）
 
 ### 1. 今日盤勢一句話定調與漲跌原因
 - 第一行直接給出「一句話定調」（例：【空頭弱彈逃命格局】或【多頭量增攻擊格局】）。
-- 用 2~3 點精簡條列拆解今日真正漲跌驅動源：昨夜費半 / TSM ADR 傳導、08:45 台指期正逆價差（${basisText}）、外資期貨淨口數壓力（${foreignFuturesOIText}）、VIX (${vix ? vix.price : 'N/A'}) / 美債殖利率 (${tnx ? tnx.price + '%' : 'N/A'})${isBtcExtreme ? '與 BTC 極端波動引發之跨市場 Risk-Off 傳導' : ''}。
+- 用 2~3 點精簡條列拆解今日真正漲跌驅動源：昨夜費半 / 那指 / TSM ADR 傳導、08:45 台指期正逆價差（${basisText}）、外資期貨淨口數壓力（${foreignFuturesOIText}）、VIX (${vix ? vix.price : 'N/A'}) / 美債殖利率 (${tnx ? tnx.price + '%' : 'N/A'})${isBtcExtreme ? '與 BTC 極端波動引發之跨市場 Risk-Off 傳導' : ''}。
+- **強制導火線查證**：若昨夜費半 (^SOX) 或那指 (^IXIC) 漲跌幅絕對值 >= 1.5%，必須優先從英文／中文隔夜新聞與 Google Search 點出**具體事件導火線**（例如出口管制、法案、信評降評、地緣政治、油價暴漲或權值股財報），嚴禁只寫空泛的「美股重挫」或自行臆測為「外資下修目標價」。
 
 ### 2. 量價結構與反彈性質判別
 - 運用實戰量價鐵律診斷目前結構：
@@ -774,16 +785,19 @@ ${industryNewsStr}
 - 點名投信買超前 3 檔焦點股（${topPicks.topTrustBuys.slice(0, 3).map(s => `${s.name}(${s.code}) ${formatPickMetric(s)}`).join('、') || '官方籌碼明細暫未取得，請勿編造'}）${isNotStabilized ? '——務必加註「大盤未止跌，僅列觀察清單、嚴禁追價」' : '，點出內資鎖碼保護傘'}。
 
 ### 5. 今日產業與重點個股重大新聞（3～5 條深度重點）
-- 嚴格依據上述近 24 小時 RSS 新聞與 Google Search 即時聯網查證結果，精選最影響今日盤面強弱的 **3～5 條深度重點新聞**（嚴禁憑空捏造假消息）：
-  * **必含 1～2 條國際科技／加密貨幣／資安／量子電腦／AI 財報／總經等重大風險或催化脈動**。
-  * **必含 2～3 條台股強勢輪動族群（如 PCB、低軌衛星、機器人、CPO、散熱、記憶體、資安、AI）與外資評等／目標價變動**。
-- **強制精簡格式（嚴禁保留媒體名稱如 \`- Yahoo股市\`、\`- 三立新聞\` 與官腔廢話）**：每條嚴格遵循下列單行格式，開頭只能用 **\`【利多】\`** 或 **\`【利空】\`**：
+- 嚴格依據上述近 24 小時中文／英文 RSS 新聞與 Google Search 即時聯網查證結果，精選最影響今日盤面強弱的 **3～5 條深度重點新聞**（嚴禁憑空捏造假消息）：
+  * **必含 1～2 條隔夜國際美股突發／出口管制／降評／油價／中東地緣政治／PCE／CPI／AI 財報等具體導火線（若昨夜費半或那指漲跌幅絕對值 >= 1.5%，首條必須交代真實導火線，嚴禁自行推測成外資下修目標價）**。
+  * **必含 2～3 條台股強勢輪動族群（如 PCB、低軌衛星、機器人、CPO、散熱、記憶體、網通、資安、AI）與外資評等／目標價變動**。
+- **強制精簡格式（英文新聞請翻成精準繁體中文，嚴禁保留媒體名稱如 \`- Yahoo股市\`、\`- Reuters\` 與官腔廢話）**：每條嚴格遵循下列單行格式，開頭只能用 **\`【利多】\`** 或 **\`【利空】\`**：
   \`- 【利多/利空】事件一句話核心 → 影響族群：XXX｜代表龍頭：名稱(代號)、名稱(代號)\`
 
 ### 6. 今日盤中作戰 SOP & 未來一週關鍵事件
 - **建議總倉位**：明確寫出單一明確區間（${isNotStabilized ? '大盤未出量止跌，請建議 0% 空手觀望或 <=10% 極輕倉防守' : '例如 40%~55%'}）。
 - **開盤前 30 分鐘作戰紀律**：明確分兩條寫清楚「什麼條件逢彈減碼／空手」與「什麼條件才可低接／進場」。
-- **未來一週關鍵事件（必列 2~3 個未來 7 天內真實日期事件）**：格式 📅【MM/DD (週X)】事件：一句影響。${txSettlement.isWithinNext7Days ? `必含台指期月結算（${txSettlement.label}，距今 ${txSettlement.daysAway} 天）與未來 7 天內真實重要總經／重量級法說財報` : `僅列未來 7 天內之真實重要總經／重量級法說財報；因下次台指期月結算為 ${txSettlement.mmdd}（距今 ${txSettlement.daysAway} 天，超過 7 天），**嚴禁將該結算日放進「未來一週關鍵事件」清單**（僅可於清單下方以一般備註「下次台指期月結算為 ${txSettlement.mmdd}」帶過或直接省略）`}，嚴禁編造過去日期、超過 7 天後的遠期日期或臆測已過時資訊。
+- **未來一週關鍵事件（必列 2~3 個未來 7 天內真實日期事件，強制以台灣時間 UTC+8 核對）**：
+  * 格式：\`📅【MM/DD (週X) 台灣時間 HH:MM】事件：一句影響\`（若為全天事件可省略時間）。
+  * **台灣時間（UTC+8）強制核對鐵律**：必須嚴格核對今晚至未來 7 天內的真實公布日期與時間——例如美東時間週三 08:30 公布之美國 CPI / PCE / 零售銷售，對應**台灣時間同日週三 21:30**（夏令 20:30），**嚴禁將當晚事件錯算成隔天週四**；美東週三 14:00 FOMC 利率決議則為台灣時間週四 02:00/03:00。
+  * ${txSettlement.isWithinNext7Days ? `必含台指期月結算（${txSettlement.label}，距今 ${txSettlement.daysAway} 天）與未來 7 天內真實重要總經／重量級法說財報` : `僅列未來 7 天內之真實重要總經／重量級法說財報；因下次台指期月結算為 ${txSettlement.mmdd}（距今 ${txSettlement.daysAway} 天，超過 7 天），**嚴禁將該結算日放進「未來一週關鍵事件」清單**（僅可於清單下方以一般備註「下次台指期月結算為 ${txSettlement.mmdd}」帶過或直接省略）`}，嚴禁編造過去日期、超過 7 天後的遠期日期或臆測已過時資訊。
 `;
 
   // v4.5.0 靜態備援新聞清洗與族群／龍頭對照輔助（移除媒體來源與冗詞，改為【利多/利空】格式）

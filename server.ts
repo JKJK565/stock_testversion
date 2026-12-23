@@ -4224,7 +4224,7 @@ app.get('/api/line/test-taiex-levels', async (req: Request, res: Response) => {
 app.get('/api/health', (_req: Request, res: Response) => {
   res.json({
     status: 'ok',
-    version: '5.6.5',
+    version: '5.6.6',
     uptime: process.uptime(),
     timestamp: new Date().toISOString(),
   });
@@ -4367,7 +4367,7 @@ function setupQuantCronSchedulers() {
   };
 
   if (isTelegramEnabled()) {
-    console.log('[Cron] 📲 Telegram Bot mode enabled — scheduling intraday screener every 30 min (09:20 ~ 12:50, unlimited daily pushes).');
+    console.log('[Cron] 📲 Telegram Bot mode enabled — scheduling intraday screener every 30 min (09:20 ~ 12:50) + 13:05/13:15 closing probe confirmation.');
     const telegramSlots: Array<[string, string]> = [
       ['20 9 * * 1-5', '09:20'],
       ['50 9 * * 1-5', '09:50'],
@@ -4377,6 +4377,8 @@ function setupQuantCronSchedulers() {
       ['50 11 * * 1-5', '11:50'],
       ['20 12 * * 1-5', '12:20'],
       ['50 12 * * 1-5', '12:50'],
+      ['5 13 * * 1-5', '13:05 尾盤確認'],
+      ['15 13 * * 1-5', '13:15 尾盤確認'],
     ];
     for (const [expr, label] of telegramSlots) {
       cron.schedule(expr, () => runScheduledIntradayScreener(label), { timezone: 'Asia/Taipei' });
@@ -4386,6 +4388,7 @@ function setupQuantCronSchedulers() {
     cron.schedule('0 10 * * 1-5', () => runScheduledIntradayScreener('10:00'), { timezone: 'Asia/Taipei' });
     cron.schedule('0 11 * * 1-5', () => runScheduledIntradayScreener('11:00'), { timezone: 'Asia/Taipei' });
     cron.schedule('30 12 * * 1-5', () => runScheduledIntradayScreener('12:30'), { timezone: 'Asia/Taipei' });
+    cron.schedule('5 13 * * 1-5', () => runScheduledIntradayScreener('13:05 尾盤確認'), { timezone: 'Asia/Taipei' });
   }
 
   // 3. v5.6.0 台股盤後覆盤與明日預備晚報：21:00 主排程（確保抓齊證交所融資餘額）+ 21:01~21:45 每 5 分鐘防漏補跑保護（每日最多重試 2 次）
