@@ -2,6 +2,18 @@ import 'dotenv/config';
 import { getUserData, type WatchlistStockDiagnostic } from './storage';
 import type { EveningBriefingContext } from './briefing';
 import { evaluateMomentumSignal } from './momentumEngine';
+import {
+  getFuturesRadarSnapshot,
+  evaluateFuturesKeyLevelAlert,
+  evaluateFuturesTradingWindow,
+  futuresAlertCooldownState,
+  formatFuturesBattleCardForTelegram,
+  type FuturesAlertCooldownState,
+  type FuturesBattleCard,
+  type FuturesDailyDirection,
+  type FuturesSuddenMoveAlert,
+  type FuturesTradingWindowStatus,
+} from './futuresRadar';
 
 // -------------------------------------------------------------------------
 // 依賴注入介面 (避免與 server.ts 產生循環引用)
@@ -2465,3 +2477,171 @@ export async function checkTaiexKeyLevelsAndNotify(options?: { force?: boolean }
     preview: message,
   };
 }
+
+// =========================================================================
+// v5.7.0 微台指（TMF）關鍵價位與突發急動 Telegram 作戰卡推播引擎
+// =========================================================================
+export interface CheckFuturesNotifyOptions {
+  force?: boolean;
+  nowTime?: { isWeekday: boolean; hour: number; minute: number };
+  nowMs?: number;
+  cooldownState?: FuturesAlertCooldownState;
+  pushSender?: (text: string) => Promise<boolean>;
+}
+
+export interface CheckFuturesNotifyResult {
+  pushed: boolean;
+  alertType: 'KEY_LEVEL' | 'SUDDEN_MOVE' | 'BOTH' | 'NONE';
+  skippedReason?: string;
+  tradingWindow: FuturesTradingWindowStatus;
+  dailyDirection?: FuturesDailyDirection;
+  dailyDirectionLabel?: string;
+  currentPrice?: number;
+  keyLevelCard?: FuturesBattleCard | null;
+  suddenMove?: FuturesSuddenMoveAlert | null;
+  blockedByCooldownKeys: string[];
+  preview: string;
+}
+
+/**
+ * 檢查微台指（TMF / WTX&）關鍵價位觸發與 15 分鐘急動異動，並於有效監控時段推播 Telegram 作戰卡
+ * - 有效監控時段（台北時間 UTC+8）：
+ *   日盤 09:05 ~ 13:35｜夜盤黃金時段 15:00 ~ 23:30（週一至週五）
+ * - 自動靜音時段（除非 force = true）：
+ *   08:45 ~ 09:05（開盤假訊號）、22:30 ~ 22:45（美股開盤洗盤）、00:00 ~ 05:00（深夜免打擾）
+ */
+export async function checkFuturesKeyLevelAndNotify(
+  options?: CheckFuturesNotifyOptions
+): Promise<CheckFuturesNotifyResult> {
+  const { getTaipeiDateString, getTaipeiMarketStatus } = getDeps();
+  const force = Boolean(options?.force);
+  const nowMs = typeof options?.nowMs === 'number' ? options.nowMs : Date.now();
+  const marketStatus = getTaipeiMarketStatus();
+
+  const effectiveTime = options?.nowTime || {
+    isWeekday: Boolean(marketStatus?.isWeekday),
+    hour: Number(marketStatus?.hour ?? 0),
+    minute: Number(marketStatus?.minute ?? 0),
+  };
+
+  const tradingWindow = evaluateFuturesTradingWindow(effectiveTime);
+
+  // 1. 非手動測試時，嚴格遵守有效監控時段與自動靜音區間
+  if (!force && !tradingWindow.isActive) {
+    return {
+      pushed: false,
+      alertType: 'NONE',
+      skippedReason: tradingWindow.muteReason || tradingWindow.label,
+      tradingWindow,
+      blockedByCooldownKeys: [],
+      preview: '',
+    };
+  }
+
+  // 2. 取得即時微台指／台指期、日 K 關鍵線與 60 分 K 技術結構快照
+  const snapshot = await getFuturesRadarSnapshot(force);
+  if (!snapshot || snapshot.price <= 0) {
+    return {
+      pushed: false,
+      alertType: 'NONE',
+      skippedReason: 'NO_VALID_FUTURES_QUOTE',
+      tradingWindow,
+      blockedByCooldownKeys: [],
+      preview: '',
+    };
+  }
+
+  // 3. 執行純邏輯警戒帶（±60 點）＋15 分鐘急動（>=150 點）＋60 分鐘冷卻／80 點重武裝評估
+  const evalResult = evaluateFuturesKeyLevelAlert(
+    {
+      currentPrice: snapshot.price,
+      dailyClose: snapshot.dailyLevels.latestClose,
+      dailyMa20: snapshot.dailyLevels.ma20,
+      dailyPrevMa20: snapshot.dailyLevels.prevMa20,
+      dailyLevels: {
+        pivotPoint: snapshot.dailyLevels.pivotPoint,
+        resistance1: snapshot.dailyLevels.resistance1,
+        support1: snapshot.dailyLevels.support1,
+        prevHigh: snapshot.dailyLevels.prevHigh,
+        prevLow: snapshot.dailyLevels.prevLow,
+      },
+      indicators60m: {
+        ma5: snapshot.indicators60m.ma5,
+        ma20: snapshot.indicators60m.ma20,
+        ma60: snapshot.indicators60m.ma60,
+        atr14: snapshot.indicators60m.atr14,
+        volRatio: snapshot.indicators60m.volRatio,
+      },
+      nowMs,
+      force,
+    },
+    options?.cooldownState || futuresAlertCooldownState
+  );
+
+  if (!evalResult.triggered) {
+    return {
+      pushed: false,
+      alertType: 'NONE',
+      skippedReason:
+        evalResult.blockedByCooldownKeys.length > 0
+          ? `COOLDOWN_LOCKED:${evalResult.blockedByCooldownKeys.join(',')}`
+          : 'NO_KEY_LEVEL_IN_BAND',
+      tradingWindow,
+      dailyDirection: evalResult.dailyDirection,
+      dailyDirectionLabel: evalResult.dailyDirectionLabel,
+      currentPrice: snapshot.price,
+      keyLevelCard: null,
+      suddenMove: null,
+      blockedByCooldownKeys: evalResult.blockedByCooldownKeys,
+      preview: '',
+    };
+  }
+
+  const todayDate = getTaipeiDateString(new Date(nowMs));
+  const message = formatFuturesBattleCardForTelegram({
+    dateStr: todayDate,
+    timeStr: tradingWindow.taipeiTimeStr,
+    currentPrice: snapshot.price,
+    dailyDirectionLabel: evalResult.dailyDirectionLabel,
+    dailyMa20: snapshot.dailyLevels.ma20,
+    indicators60m: {
+      ma5: snapshot.indicators60m.ma5,
+      atr14: snapshot.indicators60m.atr14,
+      volRatio: snapshot.indicators60m.volRatio,
+    },
+    card: evalResult.keyLevelCard,
+    suddenMove: evalResult.suddenMove,
+    isManualTest: force,
+  });
+
+  const sender = options?.pushSender || sendLinePushMessage;
+  const pushed = await sender(message);
+
+  const alertType: CheckFuturesNotifyResult['alertType'] =
+    evalResult.keyLevelCard && evalResult.suddenMove
+      ? 'BOTH'
+      : evalResult.suddenMove
+      ? 'SUDDEN_MOVE'
+      : 'KEY_LEVEL';
+
+  if (pushed) {
+    console.log(
+      `[Futures Radar Notify] ⚡ Sent ${alertType} battle card (${snapshot.symbol} @ ${snapshot.price}, force=${force}).`
+    );
+  }
+
+  return {
+    pushed,
+    alertType,
+    skippedReason: pushed ? undefined : 'PUSH_SEND_FAILED',
+    tradingWindow,
+    dailyDirection: evalResult.dailyDirection,
+    dailyDirectionLabel: evalResult.dailyDirectionLabel,
+    currentPrice: snapshot.price,
+    keyLevelCard: evalResult.keyLevelCard,
+    suddenMove: evalResult.suddenMove,
+    blockedByCooldownKeys: evalResult.blockedByCooldownKeys,
+    preview: message,
+  };
+}
+

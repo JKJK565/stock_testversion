@@ -58,6 +58,10 @@ import {
 } from './server/klineGuard';
 import { analyzeMarketStructure } from './server/marketStructure';
 import { registerSectorFlowDeps } from './server/sectorFlow';
+import {
+  registerFuturesRadarDeps,
+  getFuturesRadarSnapshot,
+} from './server/futuresRadar';
 
 import {
   registerBriefingDeps,
@@ -120,6 +124,7 @@ import {
   checkIntradayScreenerAndNotify,
   checkWatchRadarAlertsAndNotify,
   checkTaiexKeyLevelsAndNotify,
+  checkFuturesKeyLevelAndNotify,
 } from './server/lineNotifier';
 
 registerStockNameResolver((code) => getStockName(code));
@@ -212,6 +217,13 @@ registerLineNotifierDeps({
   safeParseJsonResponse,
   estimateIntradayVolume,
   fetchDispositionStockMap,
+});
+registerFuturesRadarDeps({
+  getMarketOverview,
+  fetchTaiexKeyLevels,
+  fetchWithTimeout,
+  safeParseJsonResponse,
+  getTaipeiMarketStatus,
 });
 
 const app = express();
@@ -2421,6 +2433,30 @@ const handleMarketOverview = async (req: Request, res: Response) => {
 app.get('/api/market', handleMarketOverview);
 app.get('/api/market/overview', handleMarketOverview);
 
+// 1.5 v5.7.0 微台指（TMF）關鍵價位與順勢作戰雷達快照 API
+app.get('/api/futures/radar', async (req: Request, res: Response) => {
+  try {
+    const force = req.query.force === 'true' || req.query.force === '1';
+    const snapshot = await getFuturesRadarSnapshot(force);
+    return res.json(snapshot);
+  } catch (e: any) {
+    console.error('[Futures Radar API] Error:', e?.message || e);
+    return res.status(500).json({ error: 'Failed to retrieve futures radar snapshot', details: e?.message });
+  }
+});
+
+// 1.6 v5.7.0 微台指（TMF）關鍵價位手動檢查／測試推播 API
+app.post('/api/futures/radar/notify', async (req: Request, res: Response) => {
+  try {
+    const force = Boolean(req.body?.force) || req.query.force === 'true' || req.query.force === '1';
+    const result = await checkFuturesKeyLevelAndNotify({ force });
+    return res.json({ ok: true, force, ...result });
+  } catch (e: any) {
+    console.error('[Futures Radar Notify API] Error:', e?.message || e);
+    return res.status(500).json({ ok: false, pushed: false, error: e?.message || 'Unknown error' });
+  }
+});
+
 // 2. 旗艦版每日深度操盤早報 (08:55 自動排程定稿 + Supabase 雲端持久化 + 0秒秒開)
 app.get('/api/market/morning-briefing', async (req: Request, res: Response) => {
   try {
@@ -4224,7 +4260,7 @@ app.get('/api/line/test-taiex-levels', async (req: Request, res: Response) => {
 app.get('/api/health', (_req: Request, res: Response) => {
   res.json({
     status: 'ok',
-    version: '5.6.6',
+    version: '5.7.0',
     uptime: process.uptime(),
     timestamp: new Date().toISOString(),
   });
@@ -4341,8 +4377,31 @@ function setupQuantCronSchedulers() {
         if (totalMins >= 9 * 60 + 15 && totalMins <= 13 * 60 + 25) {
           await checkTaiexKeyLevelsAndNotify({ force: false });
         }
+        // v5.7.0 微台指（TMF）日盤關鍵價位順勢作戰卡巡檢（09:05 ~ 13:35）
+        if (totalMins >= 9 * 60 + 5 && totalMins <= 13 * 60 + 35) {
+          await checkFuturesKeyLevelAndNotify({ force: false });
+        }
       } catch (err: any) {
         console.error('[Cron Scheduler Intraday Alert] ❌ 盤中巡檢失敗:', err?.message || err);
+      }
+    },
+    {
+      timezone: 'Asia/Taipei',
+    }
+  );
+
+  // 2-0. v5.7.0 微台指（TMF）夜盤黃金時段巡檢排程（週一至週五 15:00 ~ 23:30 每 5 分鐘；22:30~22:45 由引擎內建自動靜音）
+  cron.schedule(
+    '*/5 15-23 * * 1-5',
+    async () => {
+      try {
+        const marketStatus = getTaipeiMarketStatus();
+        const totalMins = marketStatus.hour * 60 + marketStatus.minute;
+        if (totalMins >= 15 * 60 && totalMins <= 23 * 60 + 30) {
+          await checkFuturesKeyLevelAndNotify({ force: false });
+        }
+      } catch (err: any) {
+        console.error('[Cron Scheduler Night Futures Radar] ❌ 夜盤微台關鍵價位巡檢失敗:', err?.message || err);
       }
     },
     {
@@ -4505,7 +4564,7 @@ function setupQuantCronSchedulers() {
     }
   );
 
-  console.log('[Cron] ✅ Quant scheduled jobs registered for 08:55 (Market 6-Module + Telegram/LINE, with 08:56-09:25 auto-retry max 2/day), */5 08:00-13:55 (08:56-09:25 Briefing Catch-up + 09:00-13:35 Portfolio/WatchRadar/TAIEX Levels), Intraday Screener, and 21:00 (Evening Review & Watchlist, with 21:01-21:45 auto-retry max 2/day) Asia/Taipei.');
+  console.log('[Cron] ✅ Quant scheduled jobs registered for 08:55 (Market 6-Module + Telegram/LINE, with 08:56-09:25 auto-retry max 2/day), */5 08:00-13:55 (08:56-09:25 Briefing Catch-up + 09:00-13:35 Portfolio/WatchRadar/TAIEX Levels/TMF Day Radar), */5 15:00-23:30 (TMF Night Futures Radar), Intraday Screener, and 21:00 (Evening Review & Watchlist, with 21:01-21:45 auto-retry max 2/day) Asia/Taipei.');
 }
 
 // Start Server and Mount Vite

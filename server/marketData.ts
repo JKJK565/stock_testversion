@@ -1512,12 +1512,12 @@ export async function getMarketOverview(force = false): Promise<MarketOverviewRe
     return marketCache.data;
   }
 
-  // 臺灣證券交易所官方即時 API (tse_t00.tw|otc_o00.tw) + Yahoo WTX& + US Market + TWSE 漲跌家數與類股寬度
-  const [twseRes, wtxRes, usRes, breadthRes] = await Promise.allSettled([
+  // 臺灣證券交易所官方即時 API (tse_t00.tw|otc_o00.tw) + Yahoo WTX& + US Market
+  // v5.7.0：首頁改顯示微台指關鍵價位雷達，停用 fetchTWSEMarketBreadth 全市場請求以節省 Render 免費版記憶體與回應時間
+  const [twseRes, wtxRes, usRes] = await Promise.allSettled([
     fetchRealtimeTWSEIndices(),
     fetchYahooTaiwanIndexFutures(),
     fetchUSMarketData(),
-    fetchTWSEMarketBreadth(force),
   ]);
 
   const twseIndices =
@@ -1537,34 +1537,10 @@ export async function getMarketOverview(force = false): Promise<MarketOverviewRe
           tnx: null,
           btc: null,
         };
-  const rawBreadth = breadthRes.status === 'fulfilled' ? breadthRes.value : null;
 
   const taiex = twseIndices.taiex;
   const tpex = twseIndices.tpex;
-
-  // 僅在 asOfDate 與最新大盤日期一致時判斷「指數與漲跌家數背離警示」
-  let marketBreadth: MarketBreadthSummary | null = null;
-  if (rawBreadth) {
-    const taiexDate = resolveLatestTaiexDate(taiex, marketStatus);
-    const taiexChangePct = taiex?.changePercent;
-    let divergenceAlert: string | null = null;
-    if (
-      taiexDate &&
-      rawBreadth.asOfDate === taiexDate &&
-      typeof taiexChangePct === 'number' &&
-      !isNaN(taiexChangePct)
-    ) {
-      if (taiexChangePct > 0.3 && rawBreadth.upRatio < 40) {
-        divergenceAlert = '指數漲但多數個股跌（拉權值股）';
-      } else if (taiexChangePct < -0.3 && rawBreadth.upRatio > 55) {
-        divergenceAlert = '指數跌但中小型股抗跌';
-      }
-    }
-    marketBreadth = {
-      ...rawBreadth,
-      divergenceAlert,
-    };
-  }
+  const marketBreadth: MarketBreadthSummary | null = null;
 
   const morningReport = generateMorningReport(
     usIndices.sox,

@@ -749,3 +749,99 @@ export interface StrategyAuditResponse {
   timestamp: string;
 }
 
+// ---------------------------------------------------------------------------
+// v5.7.0 微台指（TMF）關鍵價位與順勢作戰卡雷達 (Futures Radar)
+// ---------------------------------------------------------------------------
+export type FuturesDailyDirection = 'LONG' | 'SHORT' | 'RANGE';
+export type FuturesKeyLevelSide = 'RESISTANCE' | 'SUPPORT';
+export type FuturesActionBias =
+  | 'SHORT_WATCH'
+  | 'LONG_WATCH'
+  | 'SHORT_TRIM_WATCH'
+  | 'LONG_TRIM_WATCH';
+
+export interface Futures60mIndicators {
+  available: boolean;
+  ma5: number | null;
+  ma20: number | null;
+  ma60: number | null;
+  atr14: number | null;
+  volRatio: number | null;
+  barCount: number;
+  fetchedAt: string | null;
+}
+
+export interface FuturesBattleCard {
+  levelKey: string;
+  levelName: string;
+  levelPrice: number;
+  side: FuturesKeyLevelSide;
+  diffPts: number;
+  absDistancePts: number;
+  dailyDirection: FuturesDailyDirection;
+  actionBias: FuturesActionBias;
+  actionLabel: string;
+  actionDetail: string;
+  entryZoneLow: number;
+  entryZoneHigh: number;
+  entryZoneText: string;
+  stopDistancePts: number;
+  stopLossPrice: number;
+  riskPerLotTwd: number;
+  isHighVolatilityWarning: boolean;
+  volatilityNote?: string;
+  target1Price: number;
+  target1Pts: number;
+  swingTargetPrice: number;
+  swingTargetName: string;
+  swingTargetNote: string;
+}
+
+export interface FuturesKeyLevelWithCard {
+  key: string;
+  name: string;
+  category: '60M_MA' | 'DAILY_PIVOT' | 'PREV_DAY_HL';
+  price: number;
+  diffPts: number;
+  absDistancePts: number;
+  side: FuturesKeyLevelSide;
+  battleCard: FuturesBattleCard;
+}
+
+export interface FuturesTradingWindowStatus {
+  isActive: boolean;
+  isMutedZone: boolean;
+  session: 'DAY' | 'NIGHT' | 'MUTED' | 'CLOSED';
+  label: string;
+  muteReason?: string;
+  taipeiTimeStr: string;
+}
+
+export interface FuturesRadarResponse {
+  symbol: string;
+  name: string;
+  priceSource: string;
+  price: number;
+  change: number;
+  changePercent: number;
+  updateTime: string;
+  dailyDirection: FuturesDailyDirection;
+  dailyDirectionLabel: string;
+  dailyDirectionNote: string;
+  dailyLevels: {
+    latestClose: number;
+    ma20: number;
+    prevMa20: number;
+    pivotPoint: number;
+    resistance1: number;
+    support1: number;
+    prevHigh: number;
+    prevLow: number;
+  };
+  indicators60m: Futures60mIndicators;
+  triggerBandPts: number;
+  nearestResistances: FuturesKeyLevelWithCard[];
+  nearestSupports: FuturesKeyLevelWithCard[];
+  tradingWindow: FuturesTradingWindowStatus;
+  updatedAt: string;
+}
